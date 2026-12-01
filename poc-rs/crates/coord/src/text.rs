@@ -133,29 +133,29 @@ pub(crate) async fn handle_completions(State(s): State<Arc<Server>>, headers: He
         }
         let done = tokio::sync::watch::Sender::new(false);
         let rx = done.subscribe();
-        st.jobs.insert(
-            job_id.clone(),
-            Job {
-                id: job_id.clone(),
-                provider_id: chosen.provider.id.clone(),
-                session_id: chosen.provider.session_id.clone(),
-                owner: me,
-                meta: Vec::new(),
-                parsed: meta.clone(),
-                request_digest: String::new(),
-                state: "queued",
-                step: 0,
-                total: 0,
-                chunks: Some(Vec::new()),
-                size: 0,
-                receipt: Vec::new(),
-                receipt_sig: Vec::new(),
-                err: String::new(),
-                created: now,
-                created_at: Instant::now(),
-                done,
-            },
-        );
+        st.add_job(Job {
+            id: job_id.clone(),
+            provider_id: chosen.provider.id.clone(),
+            session_id: chosen.provider.session_id.clone(),
+            owner: me,
+            meta: Vec::new(),
+            parsed: meta.clone(),
+            request_digest: String::new(),
+            state: "queued",
+            step: 0,
+            total: 0,
+            chunks: Some(Vec::new()),
+            size: 0,
+            receipt: Vec::new(),
+            receipt_sig: Vec::new(),
+            err: String::new(),
+            created: now,
+            created_at: Instant::now(),
+            dispatched: None,
+            finished_at: None,
+            units: wire::Units::default(),
+            done,
+        });
         (chosen, meta, rx)
     };
     let mut job = Abandon { s: s.clone(), job_id: job_id.clone(), provider: chosen.provider.clone(), armed: true };

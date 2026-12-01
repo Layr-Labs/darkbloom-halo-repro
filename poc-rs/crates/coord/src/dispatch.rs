@@ -95,6 +95,7 @@ mod tests {
             min_tier: Some(Tier::DevSimulated),
             max_result_bytes: 0,
             capture_attestation: None,
+            live: crate::LiveConfig::default(),
             logger: Logger::discard(),
         })
         .unwrap();
@@ -148,6 +149,9 @@ mod tests {
                     err: String::new(),
                     created: GoTime::now_utc(),
                     created_at: std::time::Instant::now(),
+                    dispatched: None,
+                    finished_at: None,
+                    units: wire::Units::default(),
                     done: tokio::sync::watch::Sender::new(false),
                 },
             );

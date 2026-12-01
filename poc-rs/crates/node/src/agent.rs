@@ -14,6 +14,8 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use futures_util::{SinkExt as _, StreamExt as _};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
@@ -34,6 +36,8 @@ const READ_LIMIT: usize = 40 << 20;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Per-job deadline.
 const JOB_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// GPU telemetry interval (display only).
+const TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Reports firmware/kernel/GPU status for statements.
 pub type StatusFn = Arc<dyn Fn() -> Status + Send + Sync>;
@@ -52,6 +56,10 @@ pub struct Config {
     pub job_kem: String,
     /// Status source (default [`collect_status`]).
     pub status: Option<StatusFn>,
+    /// Directory for the kiosk's `live.json` (normally
+    /// [`crate::live::DISPLAY_DIR`]). Snapshots are dropped while it does
+    /// not exist; `None` drops them always.
+    pub display_dir: Option<PathBuf>,
     /// Logger.
     pub logger: Logger,
 }
@@ -182,6 +190,7 @@ impl Agent {
             receipt_key: SigningKey::from_bytes(&*random32().map_err(SessionError::other)?),
             bound: Mutex::new(None),
             tasks: TaskTracker::new(),
+            display_warned: AtomicBool::new(false),
         });
         let result = session.clone().serve(&mut stream).await;
         // The session's TPM-bound key dies with the session, but only after
@@ -273,6 +282,8 @@ struct Session {
     bound: Mutex<Option<Arc<BoundKey>>>,
     /// In-flight job tasks, joined before the bound key is flushed.
     tasks: TaskTracker,
+    /// Whether a failed `live.json` write was logged this session.
+    display_warned: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -418,9 +429,14 @@ impl Session {
             }
             wire::msg::LEASE => match record_lease(&self.release, data) {
                 None => logf!(a.log, "ignoring malformed lease"),
-                Some((l, true)) => logf!(a.log, "lease granted: tier={} release={} until {}", l.tier, l.release, l.expires_at.rfc3339()),
+                Some((l, true)) => {
+                    logf!(a.log, "lease granted: tier={} release={} until {}", l.tier, l.release, l.expires_at.rfc3339());
+                    // Enrollment is over, so the coordinator now reads any frame type.
+                    self.clone().start_telemetry();
+                }
                 Some(_) => {}
             },
+            wire::msg::LIVE => self.on_live(data).await,
             wire::msg::JOB => {
                 let j: wire::Job = db_gojson::from_slice(data).map_err(SessionError::other)?;
                 // Bound the work a coordinator can queue on this machine, and
@@ -469,6 +485,43 @@ impl Session {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Sends GPU telemetry every [`TELEMETRY_INTERVAL`] until the session
+    /// ends. A report that cannot be queued at once is dropped.
+    fn start_telemetry(self: Arc<Self>) {
+        let token = self.token.clone();
+        self.tasks.clone().spawn(async move {
+            let mut tick = tokio::time::interval(TELEMETRY_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    () = token.cancelled() => return,
+                    _ = tick.tick() => {}
+                }
+                if let Some(t) = crate::live::read_gpu(Path::new(crate::live::DRM_CLASS)) {
+                    self.try_send(&t);
+                }
+            }
+        });
+    }
+
+    /// Writes the coordinator's live snapshot for the kiosk. Display only: a
+    /// malformed snapshot or a failed write never ends the session.
+    async fn on_live(&self, data: &[u8]) {
+        let a = &self.agent;
+        let Some(dir) = a.cfg.display_dir.clone() else { return };
+        let Ok(live) = db_gojson::from_slice::<wire::Live>(data) else {
+            logf!(a.log, "ignoring malformed live snapshot");
+            return;
+        };
+        let id = a.att.provider_id();
+        let written = tokio::task::spawn_blocking(move || crate::live::write_live(&dir, &id, live.snapshot)).await;
+        if let Ok(Err(e)) = written
+            && !self.display_warned.swap(true, Ordering::Relaxed)
+        {
+            logf!(a.log, "live display: {e}");
+        }
     }
 
     /// The statement is re-collected for every quote so status changes (for

@@ -13,6 +13,7 @@ mod consumer;
 mod dashboard;
 mod dispatch;
 mod generate;
+mod live;
 mod provider;
 mod text;
 mod tls;
@@ -68,8 +69,24 @@ pub struct Config {
     /// Optional private directory for pre-release TPM calibration evidence.
     /// Capturing never grants a lease or changes routing eligibility.
     pub capture_attestation: Option<PathBuf>,
+    /// The live booth feed.
+    pub live: LiveConfig,
     /// Logger.
     pub logger: Logger,
+}
+
+/// The live booth feed: `GET /v1/live` (always on, unauthenticated, like
+/// the dashboard) and the page at `/live`. Display data only.
+#[derive(Debug, Clone, Default)]
+pub struct LiveConfig {
+    /// Directory holding the live page (`index.html` and its assets). `None`
+    /// answers `/live` with a 404 hint.
+    pub assets: Option<PathBuf>,
+    /// Provider ID reported as `own_provider`.
+    pub own_provider: Option<String>,
+    /// Push the snapshot to every connected provider each second. It shows
+    /// each provider the other providers' job metadata: booth use only.
+    pub to_providers: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -79,6 +96,7 @@ impl std::fmt::Debug for Config {
             .field("challenge_interval", &self.challenge_interval)
             .field("lease_ttl", &self.lease_ttl)
             .field("min_tier", &self.min_tier)
+            .field("live", &self.live)
             .finish_non_exhaustive()
     }
 }
@@ -165,8 +183,15 @@ pub(crate) struct ProviderState {
     pub(crate) have_quote: bool,
     pub(crate) lease_until: GoTime,
     pub(crate) lease_id: String,
+    /// Start of the current lease (display only).
+    pub(crate) lease_since: Option<GoTime>,
     pub(crate) quotes: u64,
     pub(crate) close_reason: String,
+    /// Latest telemetry and its receive time (display only).
+    pub(crate) telemetry: Option<(wire::Telemetry, GoTime)>,
+    /// Completion tokens and GPU milliseconds of the latest verified text
+    /// receipt (display only).
+    pub(crate) last_text_usage: Option<(i64, i64)>,
 }
 
 pub(crate) struct Job {
@@ -189,6 +214,12 @@ pub(crate) struct Job {
     pub(crate) err: String,
     pub(crate) created: GoTime,
     pub(crate) created_at: Instant,
+    /// When the provider writer handed the job frame to the connection.
+    pub(crate) dispatched: Option<GoTime>,
+    /// When the job ended ([`State::end_job`]).
+    pub(crate) finished_at: Option<GoTime>,
+    /// Units billed from the verified receipt (set when done).
+    pub(crate) units: wire::Units,
     /// Set to true when the job reaches "done" or "error" (Go's done channel).
     pub(crate) done: tokio::sync::watch::Sender<bool>,
 }
@@ -204,6 +235,26 @@ impl Job {
     }
 }
 
+/// How a job ends ([`State::end_job`]).
+pub(crate) enum End {
+    /// A verified receipt, and the ledger entry billed from it.
+    Done { receipt: Vec<u8>, receipt_sig: Vec<u8>, entry: LedgerEntry },
+    /// No result; the coordinator's own message (provider codes only).
+    Failed(String),
+}
+
+/// Counters since start. They live outside the job map, so evicting
+/// finished jobs never lowers them.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Totals {
+    pub(crate) requests: u64,
+    pub(crate) delivered: u64,
+    pub(crate) failed: u64,
+    pub(crate) prompt_tokens: i64,
+    pub(crate) completion_tokens: i64,
+    pub(crate) billed_micro_usd: i64,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     /// Connections by ID: facts and mutable state.
@@ -214,11 +265,74 @@ pub(crate) struct State {
     pub(crate) ledger: Vec<LedgerEntry>,
     pub(crate) stored_bytes: i64,
     pub(crate) next_conn: u64,
+    /// Only [`State::add_job`] and [`State::end_job`] change these.
+    pub(crate) totals: Totals,
 }
 
 impl State {
-    /// Forgets a job and releases its ciphertext from the budget.
+    /// Registers a job accepted for routing (counts one request).
+    pub(crate) fn add_job(&mut self, j: Job) {
+        self.totals.requests += 1;
+        self.jobs.insert(j.id.clone(), j);
+    }
+
+    /// The one place a job becomes "done" or "error": it releases a failed
+    /// job's ciphertext, bills a done job, counts the end and wakes waiters.
+    /// Returns false (and changes nothing) for an unknown or ended job, so
+    /// a job is counted once whichever path ends it.
+    pub(crate) fn end_job(&mut self, id: &str, end: End) -> bool {
+        let Some(j) = self.jobs.get_mut(id) else { return false };
+        if j.finished() {
+            return false;
+        }
+        j.finished_at = Some(GoTime::now_utc());
+        match end {
+            End::Failed(err) => {
+                if j.chunks.take().is_some() {
+                    self.stored_bytes -= j.size;
+                }
+                j.state = "error";
+                j.err = err;
+                self.totals.failed += 1;
+            }
+            End::Done { receipt, receipt_sig, entry } => {
+                j.state = "done";
+                j.receipt = receipt;
+                j.receipt_sig = receipt_sig;
+                j.units = entry.units.clone();
+                let t = &mut self.totals;
+                t.delivered += 1;
+                t.prompt_tokens = t.prompt_tokens.saturating_add(entry.units.prompt_tokens);
+                t.completion_tokens = t.completion_tokens.saturating_add(entry.units.completion_tokens);
+                t.billed_micro_usd = t.billed_micro_usd.saturating_add(entry.price_micro);
+                if j.parsed.kind == "text"
+                    && let Some(conn) = self.providers.get(&j.provider_id)
+                    && let Some((p, ps)) = self.conns.get_mut(conn)
+                    && p.session_id == j.session_id
+                {
+                    ps.last_text_usage = Some((entry.units.completion_tokens, entry.units.gpu_millis));
+                }
+                self.ledger.push(entry);
+                if self.ledger.len() > MAX_LEDGER {
+                    let excess = self.ledger.len() - MAX_LEDGER;
+                    self.ledger.drain(..excess);
+                }
+            }
+        }
+        j.mark_finished();
+        true
+    }
+
+    /// Jobs accepted but not yet ended.
+    pub(crate) fn in_flight(&self) -> u64 {
+        let t = &self.totals;
+        t.requests.saturating_sub(t.delivered).saturating_sub(t.failed)
+    }
+
+    /// Forgets a job and releases its ciphertext from the budget. A job
+    /// that has not ended is ended first (expired), so it is still counted.
     pub(crate) fn drop_job(&mut self, id: &str) {
+        self.end_job(id, End::Failed("job expired".to_owned()));
         if let Some(j) = self.jobs.remove(id)
             && j.chunks.is_some()
         {
@@ -246,6 +360,8 @@ pub struct Server {
     pub(crate) min_tier: Tier,
     pub(crate) state: Mutex<State>,
     pub(crate) started: GoTime,
+    /// The canonical live page directory.
+    pub(crate) live_assets: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Server {
@@ -290,10 +406,30 @@ impl Server {
             .map(|dir| capture::CaptureStore::new(dir.clone()).map(Arc::new))
             .transpose()
             .map_err(ConfigError)?;
+        let live_assets = cfg
+            .live
+            .assets
+            .as_ref()
+            .map(|dir| match std::fs::canonicalize(dir) {
+                Ok(d) if d.is_dir() => Ok(d),
+                _ => Err(ConfigError(format!("live assets {} is not a directory", dir.display()))),
+            })
+            .transpose()?;
         let verifier = Arc::new(cfg.verifier.clone());
-        let s = Arc::new(Self { cfg, verifier, capture, min_tier, state: Mutex::new(State::default()), started: GoTime::now_utc() });
-        let weak = Arc::downgrade(&s);
-        tokio::spawn(janitor(weak));
+        let to_providers = cfg.live.to_providers;
+        let s = Arc::new(Self {
+            cfg,
+            verifier,
+            capture,
+            min_tier,
+            state: Mutex::new(State::default()),
+            started: GoTime::now_utc(),
+            live_assets,
+        });
+        tokio::spawn(janitor(Arc::downgrade(&s)));
+        if to_providers {
+            tokio::spawn(live::push_to_providers(Arc::downgrade(&s)));
+        }
         Ok(s)
     }
 
@@ -318,6 +454,10 @@ impl Server {
             .route("/v1/videos/generations", post(generate::handle_videos))
             .route("/v1/completions", post(text::handle_completions))
             .route("/", get(dashboard::handle_dashboard))
+            .route("/v1/live", get(live::handle_snapshot))
+            .route("/live", get(live::handle_page_redirect))
+            .route("/live/", get(live::handle_page_index))
+            .route("/live/{*path}", get(live::handle_page_file))
             .with_state(self.clone())
     }
 
@@ -450,6 +590,7 @@ mod tests {
             min_tier,
             max_result_bytes: 0,
             capture_attestation: None,
+            live: LiveConfig::default(),
             logger: Logger::discard(),
         }
     }

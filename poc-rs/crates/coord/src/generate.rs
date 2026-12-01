@@ -11,7 +11,7 @@
 use crate::dispatch::DispatchGuard;
 use crate::provider::{send_frame, send_job_frame, units_from_meta};
 use crate::{
-    Job, MAX_ACTIVE_JOBS_PER_PROVIDER, MAX_JOBS_PER_CONSUMER, MAX_JOBS_TOTAL, Provider, Server, consumer_of, http_error, json_response,
+    End, Job, MAX_ACTIVE_JOBS_PER_PROVIDER, MAX_JOBS_PER_CONSUMER, MAX_JOBS_TOTAL, Provider, Server, consumer_of, http_error, json_response,
 };
 use axum::body::Body;
 use axum::extract::State;
@@ -183,29 +183,29 @@ async fn generate(s: Arc<Server>, headers: HeaderMap, body: Body, kind: &'static
         }
         let done = tokio::sync::watch::Sender::new(false);
         let rx = done.subscribe();
-        st.jobs.insert(
-            job_id.clone(),
-            Job {
-                id: job_id.clone(),
-                provider_id: c.provider.id.clone(),
-                session_id: c.provider.session_id.clone(),
-                owner: me,
-                meta: Vec::new(),
-                parsed: meta.clone(),
-                request_digest: String::new(),
-                state: "queued",
-                step: 0,
-                total: 0,
-                chunks: Some(Vec::new()),
-                size: 0,
-                receipt: Vec::new(),
-                receipt_sig: Vec::new(),
-                err: String::new(),
-                created: now,
-                created_at: Instant::now(),
-                done,
-            },
-        );
+        st.add_job(Job {
+            id: job_id.clone(),
+            provider_id: c.provider.id.clone(),
+            session_id: c.provider.session_id.clone(),
+            owner: me,
+            meta: Vec::new(),
+            parsed: meta.clone(),
+            request_digest: String::new(),
+            state: "queued",
+            step: 0,
+            total: 0,
+            chunks: Some(Vec::new()),
+            size: 0,
+            receipt: Vec::new(),
+            receipt_sig: Vec::new(),
+            err: String::new(),
+            created: now,
+            created_at: Instant::now(),
+            dispatched: None,
+            finished_at: None,
+            units: wire::Units::default(),
+            done,
+        });
         (c, meta, rx)
     };
     // From here on, an abandoned job is cancelled on the provider and its
@@ -325,14 +325,7 @@ impl Abandon {
     /// Marks the job failed (it never reached the provider, or was refused
     /// before dispatch) and answers with `msg`.
     pub(crate) fn fail(&mut self, code: StatusCode, msg: &str) -> Response {
-        let mut guard = self.s.lock();
-        let st = &mut *guard;
-        if let Some(j) = st.jobs.get_mut(&self.job_id) {
-            j.state = "error";
-            j.err = msg.to_owned();
-            j.mark_finished();
-        }
-        drop(guard);
+        self.s.lock().end_job(&self.job_id, End::Failed(msg.to_owned()));
         http_error(code, msg)
     }
 }
@@ -346,14 +339,12 @@ impl Drop for Abandon {
         let st = &mut *guard;
         let Some(j) = st.jobs.get_mut(&self.job_id) else { return };
         let running = !j.finished();
-        if j.chunks.take().is_some() {
+        if running {
+            // Ending the job also releases its ciphertext.
+            st.end_job(&self.job_id, End::Failed("consumer abandoned".to_owned()));
+        } else if j.chunks.take().is_some() {
             let size = j.size;
             st.stored_bytes -= size;
-        }
-        if running {
-            j.state = "error";
-            j.err = "consumer abandoned".to_owned();
-            j.mark_finished();
         }
         drop(guard);
         if running && let Ok(rt) = tokio::runtime::Handle::try_current() {

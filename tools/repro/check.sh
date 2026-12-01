@@ -15,5 +15,7 @@ cargo test --locked -p db-engine --test llama
 cargo test --locked -p db-coord --test http
 cargo test --locked -p db-cli --test runtime_from
 cargo test --locked -p db-cli --test calibration
+# The swtpm flows need a software TPM; compile them so wire or config changes cannot break them unseen.
+cargo test --locked -p db-e2e --test flow --no-run
 cargo check --locked -p db-cli --bins
 printf '\nLocal source checks passed. Physical boot and hardware acceptance remain separate.\n'

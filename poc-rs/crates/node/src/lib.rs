@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agent;
+pub mod live;
 pub mod status;
 
 pub use agent::{Agent, Config, FatalError, StatusFn, VERSION};

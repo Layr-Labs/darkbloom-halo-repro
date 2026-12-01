@@ -3,7 +3,7 @@
 use crate::dispatch::{DispatchGuard, tier_allows};
 use crate::provider::{send_frame, send_job_frame};
 use crate::{
-    Attested, Job, LedgerEntry, MAX_ACTIVE_JOBS_PER_PROVIDER, MAX_JOBS_PER_CONSUMER, MAX_JOBS_TOTAL, MAX_SEALED_REQUEST, MAX_SUBMIT_BYTES,
+    Attested, End, Job, LedgerEntry, MAX_ACTIVE_JOBS_PER_PROVIDER, MAX_JOBS_PER_CONSUMER, MAX_JOBS_TOTAL, MAX_SEALED_REQUEST, MAX_SUBMIT_BYTES,
     Server, consumer_of, http_error, json_response,
 };
 use axum::body::{Body, Bytes};
@@ -331,9 +331,12 @@ pub(crate) async fn handle_submit(State(s): State<Arc<Server>>, headers: HeaderM
             err: String::new(),
             created: now,
             created_at: Instant::now(),
+            dispatched: None,
+            finished_at: None,
+            units: wire::Units::default(),
             done: tokio::sync::watch::Sender::new(false),
         };
-        st.jobs.insert(j.id.clone(), j);
+        st.add_job(j);
         let dispatch_guard = DispatchGuard::new(&p, &meta.job_id, &meta.kind, &stmt.job_kem, &stmt.job_public_key, bound_key);
         (p.tx.clone(), meta.job_id.clone(), dispatch_guard)
     };
@@ -341,11 +344,7 @@ pub(crate) async fn handle_submit(State(s): State<Arc<Server>>, headers: HeaderM
     // connection mid-frame: the frame is handed to the connection's writer.
     let frame = wire::Job { msg_type: wire::msg::JOB.to_owned(), job_id: job_id.clone(), meta: req.meta, sealed: req.sealed };
     if send_job_frame(&tx, &frame, dispatch_guard, Duration::from_secs(30)).await.is_err() {
-        if let Some(j) = s.lock().jobs.get_mut(&job_id) {
-            j.state = "error";
-            j.err = "dispatch failed".to_owned();
-            j.mark_finished();
-        }
+        s.lock().end_job(&job_id, End::Failed("dispatch failed".to_owned()));
         return http_error(StatusCode::BAD_GATEWAY, "dispatch failed");
     }
     let accepted: BTreeMap<&str, String> = [("job_id", job_id)].into_iter().collect();
