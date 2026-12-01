@@ -32,6 +32,18 @@ test provider pairing token. Keep build inputs and images in private storage.
 - `WIFI_MODE=embedded` includes the lab profile specified by `WIFI_PROFILE`
   and uses the direct shim path. This remains the builder's default.
 
+`DARKBLOOM_DISPLAY_ASSETS` is optional. It names a private directory that holds
+the booth display page (`index.html` and its scripts, fonts and images). The
+page is not in this repository. When the variable is set, `prepare` copies the
+directory to `/usr/share/darkbloom/display/` in the image and records the
+SHA-256 of each file in `build-inputs.json`. The image then also gets the
+pinned `cage`, `cog` and `seatd` packages and starts `dbnode-display.service`:
+a kiosk on the Halo's own monitor. It starts after the boot health census, uses
+software rendering only, has no network, no input devices and no inspector, and
+reads only the live feed that `dbnode` writes to `/run/darkbloom/display/`.
+Connect the monitor before boot. When the variable is unset, the image has no
+display packages and no page, and the kiosk unit does not start.
+
 The runbook sets `NODEOS_TEXT_WORK` to a private absolute directory. Read
 outputs in its `out/` subdirectory. The default is ignored
 `nodeos/text/.work/out/`. The builder hashes the entire model.

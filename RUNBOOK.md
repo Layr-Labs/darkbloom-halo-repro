@@ -343,6 +343,8 @@ export PAIRING_TOKEN_FILE="$PRIVATE_HALO_STAGE/pairing-token"
 export TEXT_MODEL="$PRIVATE_HALO_MODEL/model.gguf"
 export TEXT_MODEL_ID=qwen3-coder-30b-a3b-instruct-q4-k-m
 if [ "$WIFI_MODE" = tpm-sealed ]; then export RETURN_AFTER=5min; fi
+# Optional booth display: a private directory with index.html. Leave unset for no display.
+# export DARKBLOOM_DISPLAY_ASSETS="$PRIVATE_HALO_STAGE/display"
 bash nodeos/text/scripts/build-patched-systemd-core.sh "$PRIVATE_HALO_STAGE/systemd-build"
 bash nodeos/text/scripts/test-patched-systemd-core.sh "$PRIVATE_HALO_STAGE/systemd-build/artifacts/libsystemd-core-257.so"
 export SYSTEMD_CORE="$PRIVATE_HALO_STAGE/systemd-build/artifacts/libsystemd-core-257.so"
@@ -361,7 +363,9 @@ package versions; do not transplant a prior image. Review `$NODEOS_TEXT_WORK/out
 model hashes, image contents, `build-inputs.json`, and the unsigned UKI
 sections before signing. The initrd checker must find the signed SHA-384
 module and narrow early loader. Debug, external journal export, and free-form
-agent arguments are rejected by the text profile.
+agent arguments are rejected by the text profile. If you set
+`DARKBLOOM_DISPLAY_ASSETS`, also review `display_assets` in `build-inputs.json`;
+see the [text image README](nodeos/text/README.md).
 
 ## 3. Sign, install, and take a calibration capture
 

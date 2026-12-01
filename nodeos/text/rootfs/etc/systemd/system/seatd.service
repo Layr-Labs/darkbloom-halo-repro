@@ -1,0 +1,52 @@
+[Unit]
+# Replaces Debian's seatd.service, whose socket group is video (dbengine is in
+# video). Here only the display kiosk user may connect, and seatd runs only
+# while the kiosk needs it.
+Description=Seat manager for the Darkbloom display kiosk only
+ConditionPathExists=/usr/share/darkbloom/display/index.html
+ConditionPathExists=/usr/sbin/seatd
+After=dbnode-gpu.service dbnode-boot-health.service
+StopWhenUnneeded=yes
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/seatd -g dbdisplay -l error
+Restart=on-failure
+RestartSec=2
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+# seatd creates its socket at the fixed path /run/seatd.sock.
+ReadWritePaths=/run
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+# seatd opens any /dev/dri node a client names. Hide the compute and render
+# nodes so it can hand out only the display (primary) node.
+InaccessiblePaths=/run/nodeos/host /run/darkbloom /run/dbnode-control /run/dbnode-engine -/dev/kfd -/dev/dri/renderD128
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+# DRM for KMS output and the VT for graphics mode. No input or hidraw device:
+# seatd cannot open a keyboard even if a client asks.
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+DeviceAllow=char-tty rw
+# CAP_CHOWN: socket group. CAP_SYS_TTY_CONFIG: VT mode ioctls.
+CapabilityBoundingSet=CAP_CHOWN CAP_SYS_TTY_CONFIG
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@debug @mount @module @raw-io @reboot @swap
+StandardOutput=null
+StandardError=null

@@ -5,6 +5,7 @@ ARG LLAMA_VERSION
 ARG GGML_VERSION
 ARG SYSTEMD_VERSION=257.13-1~deb13u1
 ARG WIFI_MODE=embedded
+ARG DISPLAY_KIOSK=0
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY build/apt/ /etc/apt/sources.list.d/
@@ -23,7 +24,8 @@ RUN test -n "$LLAMA_VERSION" && test -n "$GGML_VERSION" \
  && groupadd --system dbjobs \
  && (getent group render >/dev/null || groupadd --system render) \
  && useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --groups tss,dbjobs dbnode \
- && useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --gid dbjobs --groups render,video dbengine
+ && useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --gid dbjobs --groups render,video dbengine \
+ && useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --groups video dbdisplay
 
 # AMD PMF opens signed trusted applications through amdtee. The vendor bundles
 # those TA files in amd64-microcode, separately from the graphics firmware.
@@ -39,6 +41,21 @@ RUN case "$WIFI_MODE" in \
       embedded) ;; \
       tpm-sealed) apt-get update \
         && apt-get install -y --no-install-recommends tpm2-tools python3-cryptography mount util-linux \
+        && apt-get clean && rm -rf /var/lib/apt/lists/* ;; \
+      *) exit 1 ;; \
+    esac
+
+# Optional GridLive display kiosk (DARKBLOOM_DISPLAY_ASSETS): the cage Wayland
+# kiosk compositor, the cog WPE WebKit browser and the seatd seat manager.
+# Without the page, none of them enter the image.
+ARG CAGE_VERSION=0.2.0-2
+ARG COG_VERSION=0.18.4-1
+ARG SEATD_VERSION=0.9.1-1
+RUN case "$DISPLAY_KIOSK" in \
+      0) ;; \
+      1) apt-get update \
+        && apt-get install -y --no-install-recommends \
+             "cage=$CAGE_VERSION" "cog=$COG_VERSION" "seatd=$SEATD_VERSION" "libseat1=$SEATD_VERSION" \
         && apt-get clean && rm -rf /var/lib/apt/lists/* ;; \
       *) exit 1 ;; \
     esac
@@ -93,6 +110,20 @@ RUN chmod -R go-w /usr/share/darkbloom /usr/lib/darkbloom /etc/systemd /etc/sysc
  && test "$(stat -Lc %a /usr/lib/firmware/amdtee)" = 755 \
  && for firmware in /usr/lib/firmware/amdtee/*.bin; do \
       test "$(stat -Lc '%u:%g:%a' "$firmware")" = 0:0:644 || exit 1; done \
+ && test "$(id -nG dbdisplay | tr ' ' '\n' | sort | paste -sd' ')" = 'dbdisplay video' \
+ && if test "$DISPLAY_KIOSK" = 1; then \
+      test "$(dpkg-query -W -f='${Version}' cage)" = "$CAGE_VERSION" \
+      && test "$(dpkg-query -W -f='${Version}' cog)" = "$COG_VERSION" \
+      && test "$(dpkg-query -W -f='${Version}' seatd)" = "$SEATD_VERSION" \
+      && test -r /usr/share/darkbloom/display/index.html \
+      && sha256sum -c --quiet /usr/share/darkbloom/display-assets.sha256 \
+      && test "$(find /usr/share/darkbloom/display -type f | wc -l)" = "$(wc -l </usr/share/darkbloom/display-assets.sha256)" \
+      && test -z "$(find /usr/share/darkbloom/display ! -type f ! -type d -print -quit)" \
+      && rm -f /etc/systemd/system/multi-user.target.wants/seatd.service \
+      && systemctl enable dbnode-display.service; \
+    else \
+      test ! -e /usr/share/darkbloom/display && test ! -e /usr/bin/cage && test ! -e /usr/bin/cog; \
+    fi \
  && mkdir -p /usr/share/darkbloom/models \
  && systemctl enable dbnode.service dbnode-engine.service NetworkManager.service NetworkManager-wait-online.service \
       nftables.service nodeos-return.timer \

@@ -1,0 +1,83 @@
+[Unit]
+Description=Darkbloom GridLive display kiosk (cage + cog, software rendering, read-only feed)
+# Optional: the image has the page only when the build took DARKBLOOM_DISPLAY_ASSETS.
+ConditionPathExists=/usr/share/darkbloom/display/index.html
+ConditionPathExists=/usr/bin/cage
+ConditionPathExists=/usr/bin/cog
+# Start after the once-only pre-admission boot census and after the engine has
+# loaded its model. A kiosk fault can then never enter the census or block serving.
+BindsTo=seatd.service
+After=seatd.service dbnode-gpu.service dbnode-boot-health.service
+
+[Service]
+User=dbdisplay
+Group=dbdisplay
+SupplementaryGroups=video
+RuntimeDirectory=dbdisplay
+RuntimeDirectoryMode=0700
+UMask=0077
+Environment=HOME=/run/dbdisplay XDG_RUNTIME_DIR=/run/dbdisplay TMPDIR=/run/dbdisplay
+Environment=XDG_CACHE_HOME=/run/dbdisplay/cache XDG_DATA_HOME=/run/dbdisplay/data XDG_CONFIG_HOME=/run/dbdisplay/config
+# seatd hands cage the DRM primary node. Only the DRM backend is loaded: no
+# libinput backend, so cage opens no keyboard, pointer or touch device.
+Environment=LIBSEAT_BACKEND=seatd SEATD_SOCK=/run/seatd.sock WLR_BACKENDS=drm
+# Software rendering only. The compositor and WebKit submit no GPU work, so the
+# engine stays the only GPU client (amdgpu enforce_isolation serializes all GPU
+# clients and runs the cleaner shader between them).
+Environment=WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_SKIA_ENABLE_CPU_RENDERING=1
+Environment=COG_PLATFORM_WL_VIEW_FULLSCREEN=1
+UnsetEnvironment=WEBKIT_INSPECTOR_SERVER WEBKIT_INSPECTOR_HTTP_SERVER DISPLAY WAYLAND_DISPLAY
+# The page reads one other local file (the feed) with XHR. No inspector, no
+# automation, no console output. A crashed WebKit web process is restarted.
+ExecStart=/usr/bin/cage -- /usr/bin/cog --platform=wl --webprocess-failure=restart \
+  --allow-file-access-from-file-urls=true --allow-universal-access-from-file-urls=false \
+  --enable-developer-extras=false --enable-write-console-messages-to-stdout=false \
+  file:///usr/share/darkbloom/display/index.html?feed=file:///run/darkbloom/display/live.json
+# cage exits 0 when cog exits, so restart on every exit, not only on failure.
+Restart=always
+RestartSec=5
+TimeoutStopSec=5
+KillMode=control-group
+# The kiosk yields CPU and memory to the agent and engine.
+Nice=10
+CPUWeight=20
+MemoryMax=2G
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+# The kiosk sees only the feed directory, read-only, from /run/darkbloom.
+TemporaryFileSystem=/run/darkbloom:ro
+BindReadOnlyPaths=/run/darkbloom/display
+InaccessiblePaths=/run/nodeos/host /run/dbnode-control /run/dbnode-engine -/dev/kfd -/dev/dri/renderD128
+# Xwayland is a hard package dependency of cage. It must never run. The page
+# needs no D-Bus: cog's remote control interface stays unreachable.
+InaccessiblePaths=-/usr/bin/Xwayland -/run/dbus
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+# AF_NETLINK: the wlroots session needs a udev monitor socket. PrivateNetwork
+# keeps it in an empty network namespace.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@debug @mount @module @raw-io @reboot @swap
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target
