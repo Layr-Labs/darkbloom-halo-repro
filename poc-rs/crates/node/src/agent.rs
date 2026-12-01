@@ -68,6 +68,10 @@ pub struct Config {
     /// Its state is read-only queried and sent as `kiosk_active` and
     /// `kiosk_restarts` telemetry; `None`: not reported.
     pub display_unit: Option<String>,
+    /// The kiosk unit's stderr file (kiosk images:
+    /// `/run/darkbloom/display-diag/kiosk.err`). Its end is sent as
+    /// `kiosk_stderr_tail` with the kiosk state; `None`: not reported.
+    pub display_stderr: Option<PathBuf>,
     /// Logger.
     pub logger: Logger,
 }
@@ -533,6 +537,7 @@ impl Session {
                     (t.kiosk_result, t.kiosk_substate) = (kiosk.result, kiosk.substate);
                     (t.kiosk_exit_code, t.kiosk_exit_status) = (kiosk.exit_code, kiosk.exit_status);
                     t.display_device_active = device_active;
+                    t.kiosk_stderr_tail = self.agent.cfg.display_stderr.as_deref().and_then(crate::live::read_stderr_tail);
                 }
                 if let Some(t) = report {
                     self.try_send(&t);

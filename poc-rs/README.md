@@ -47,6 +47,7 @@ finished jobs. Every time is in unix milliseconds on the coordinator clock.
 | `dbcoord -live-to-providers` | Send the snapshot to each connected provider every second. Each provider then sees the job metadata of all providers. Use it only for a booth. Off by default. |
 | `dbnode run -display-dir DIR` | Write each received snapshot to `DIR/live.json`. The default is empty: off. Only kiosk images set it, to `/run/darkbloom/display`, through a generated `dbnode.service` drop-in. The agent does not create `DIR`; while it is absent, the agent writes nothing. |
 | `dbnode run -display-unit UNIT` | Kiosk images set it to `dbnode-display.service`: the agent reads the unit's state read-only with `systemctl show` (`ActiveState`, `NRestarts`, `SubState`, `Result`, `ExecMainCode`, `ExecMainStatus`, and the `ActiveState` of the device unit in its `BindsTo`) and sends it as `kiosk_*` and `display_device_active` telemetry. The default is empty: not reported. |
+| `dbnode run -display-stderr FILE` | Kiosk images set it to `/run/darkbloom/display-diag/kiosk.err`, the kiosk unit's `StandardError=` file: with the kiosk state, the agent sends its last 1024 bytes, printable ASCII and newlines only, as `kiosk_stderr_tail`. The default is empty: not reported. |
 | `dbnode run -display-manifest FILE` | When `FILE` exists (default `/usr/share/darkbloom/display-assets.sha256`, present only in kiosk images), the agent attests its SHA-256 as `runtime.display_sha256`. The verifier then requires a release that pins the same digest in `runtime.display`. |
 
 After its first lease, `dbnode` sends a `telemetry` frame every 2 s. It reads
@@ -58,7 +59,7 @@ true when a connected monitor has a mode set, by the kiosk or by the kernel
 console. On kiosk images (`-display-unit`) it adds `kiosk_active` (the kiosk
 unit's `ActiveState` is `active`), `kiosk_restarts` (`NRestarts`), and the
 diagnostics `kiosk_result`, `kiosk_exit_code`, `kiosk_exit_status`,
-`kiosk_substate` and `display_device_active` (see the
+`kiosk_substate`, `display_device_active` and `kiosk_stderr_tail` (see the
 [text image README](../nodeos/text/README.md) to read them). The coordinator
 keeps systemd state words and 8-bit statuses only, keeps the latest report per
 connection and shows them as `providers[].display` (`connected`, `lit` and the

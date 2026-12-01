@@ -171,6 +171,11 @@ fn run(args: &[String]) {
             "",
             "kiosk images: the kiosk's systemd unit, whose state (active, restarts) is sent as display telemetry; empty disables",
         )
+        .string(
+            "display-stderr",
+            "",
+            "kiosk images: the kiosk unit's stderr file, whose last 1024 printable bytes are sent with the kiosk state; empty disables",
+        )
         .string("kem", "", "job KEM (default X-Wing)");
     fs.parse_or_exit(args);
     let mut token = zeroize::Zeroizing::new(fs.str("token"));
@@ -256,6 +261,7 @@ fn run(args: &[String]) {
                 display_dir: Some(fs.str("display-dir")).filter(|d| !d.is_empty()).map(PathBuf::from),
                 display_manifest: Some(fs.str("display-manifest")).filter(|d| !d.is_empty()).map(PathBuf::from),
                 display_unit: Some(fs.str("display-unit")).filter(|u| !u.is_empty()),
+                display_stderr: Some(fs.str("display-stderr")).filter(|p| !p.is_empty()).map(PathBuf::from),
                 logger: logger.clone(),
             },
             att.clone(),

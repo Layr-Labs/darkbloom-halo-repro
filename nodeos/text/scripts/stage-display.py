@@ -20,9 +20,10 @@ image gets none of these files.
   KIOSK_DIR, the input of the Containerfile's kiosk-root stage, which builds
   the kiosk root tree from the packages that grants.allow lists.
 - A dbnode.service drop-in turns on the feed: it repeats the reviewed
-  ExecStart from PROFILE_DIR/rootfs with -display-dir and -display-unit
-  appended (dbnode reports the kiosk unit's state, read-only, in its
-  telemetry), and grants write access to the feed directory only.
+  ExecStart from PROFILE_DIR/rootfs with -display-dir, -display-unit and
+  -display-stderr appended (dbnode reports the kiosk unit's state and the
+  tail of its stderr file, read-only, in its telemetry), and grants write
+  access to the feed directory only.
 """
 import hashlib
 import json
@@ -35,6 +36,8 @@ import sys
 IMAGE_DIR = "/usr/share/darkbloom/display"
 FEED_DIR = "/run/darkbloom/display"
 KIOSK_UNIT = "dbnode-display.service"
+# The kiosk unit's StandardError= file (display/etc/systemd/system/dbnode-display.service).
+KIOSK_STDERR = "/run/darkbloom/display-diag/kiosk.err"
 DROP_IN = "etc/systemd/system/dbnode.service.d/30-display.conf"
 KIOSK_INPUTS = {"grants.allow": "display/grants.allow", "kiosk-root.py": "scripts/kiosk-root.py"}
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
@@ -134,7 +137,7 @@ def stage_units(profile, generated):
         "[Service]",
         "ExecStart=",
         *command,
-        f"  -display-dir {FEED_DIR} -display-unit {KIOSK_UNIT}",
+        f"  -display-dir {FEED_DIR} -display-unit {KIOSK_UNIT} -display-stderr {KIOSK_STDERR}",
         f"ReadWritePaths={FEED_DIR}",
         "",
     ])

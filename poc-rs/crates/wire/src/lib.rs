@@ -1073,6 +1073,23 @@ pub struct Telemetry {
     /// to, is active. Kiosk images only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_device_active: Option<bool>,
+    /// The end of the kiosk's stderr since its last start (cage's and cog's
+    /// error messages), at most [`KIOSK_STDERR_MAX`] bytes of printable
+    /// ASCII and newlines ([`kiosk_stderr_tail`]). Kiosk-written text.
+    /// Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiosk_stderr_tail: Option<String>,
+}
+
+/// The most kiosk stderr text a telemetry report carries ([`Telemetry::kiosk_stderr_tail`]).
+pub const KIOSK_STDERR_MAX: usize = 1024;
+
+/// The last [`KIOSK_STDERR_MAX`] bytes of `text` with only printable ASCII
+/// and newlines kept: the one rule for kiosk-written text, applied by the
+/// agent that reads it and again by the coordinator that receives it.
+pub fn kiosk_stderr_tail(text: &[u8]) -> String {
+    let start = text.len().saturating_sub(KIOSK_STDERR_MAX);
+    text.get(start..).unwrap_or_default().iter().filter(|b| b.is_ascii_graphic() || **b == b' ' || **b == b'\n').map(|b| char::from(*b)).collect()
 }
 
 /// The live feed snapshot version.
@@ -1184,6 +1201,9 @@ pub struct LiveDisplay {
     pub kiosk_substate: Option<String>,
     /// The display node's device unit is active; `null` on images without the kiosk.
     pub display_device_active: Option<bool>,
+    /// The end of the kiosk's stderr (kiosk-written, bounded and filtered by
+    /// [`kiosk_stderr_tail`]); `null` on images without the kiosk.
+    pub kiosk_stderr_tail: Option<String>,
 }
 
 /// A job on the live feed (metadata only).
@@ -1481,13 +1501,15 @@ mod tests {
             kiosk_exit_status: Some(159),
             kiosk_substate: Some("auto-restart".to_owned()),
             display_device_active: Some(true),
+            kiosk_stderr_tail: Some("[backend/drm] no outputs\n".to_owned()),
         };
         assert_eq!(
             String::from_utf8(marshal(&t).unwrap()).unwrap(),
             concat!(
                 r#"{"type":"telemetry","gpu_busy_pct":87,"mem_used_bytes":5,"mem_total_bytes":9,"display_connected":true,"#,
                 r#""display_lit":false,"kiosk_active":false,"kiosk_restarts":2,"kiosk_result":"exit-code","#,
-                r#""kiosk_exit_code":"exited","kiosk_exit_status":159,"kiosk_substate":"auto-restart","display_device_active":true}"#
+                r#""kiosk_exit_code":"exited","kiosk_exit_status":159,"kiosk_substate":"auto-restart","display_device_active":true,"#,
+                r#""kiosk_stderr_tail":"[backend/drm] no outputs\n"}"#
             )
         );
         let back: Telemetry = db_gojson::from_slice(marshal(&t).unwrap().as_slice()).unwrap();
@@ -1521,7 +1543,8 @@ mod tests {
             String::from_utf8(marshal(&display).unwrap()).unwrap(),
             concat!(
                 r#"{"connected":true,"lit":true,"kiosk_active":null,"kiosk_restarts":null,"kiosk_result":null,"#,
-                r#""kiosk_exit_code":null,"kiosk_exit_status":null,"kiosk_substate":null,"display_device_active":null}"#
+                r#""kiosk_exit_code":null,"kiosk_exit_status":null,"kiosk_substate":null,"display_device_active":null,"#,
+                r#""kiosk_stderr_tail":null}"#
             )
         );
         let kiosk = LiveDisplay {
@@ -1538,9 +1561,17 @@ mod tests {
             String::from_utf8(marshal(&kiosk).unwrap()).unwrap(),
             concat!(
                 r#"{"connected":true,"lit":true,"kiosk_active":false,"kiosk_restarts":3,"kiosk_result":"signal","#,
-                r#""kiosk_exit_code":"killed","kiosk_exit_status":31,"kiosk_substate":"auto-restart","display_device_active":true}"#
+                r#""kiosk_exit_code":"killed","kiosk_exit_status":31,"kiosk_substate":"auto-restart","display_device_active":true,"#,
+                r#""kiosk_stderr_tail":null}"#
             )
         );
+        // Kiosk text keeps only its last KIOSK_STDERR_MAX bytes of printable ASCII and newlines.
+        assert_eq!(kiosk_stderr_tail(b"ok \x1b[31mred\x1b[0m\r\n\xff\tend"), "ok [31mred[0m\nend");
+        let long = [b"x".repeat(2000), b"tail\n".to_vec()].concat();
+        let tail = kiosk_stderr_tail(&long);
+        assert_eq!(tail.len(), KIOSK_STDERR_MAX);
+        assert!(tail.ends_with("tail\n"));
+        assert_eq!(kiosk_stderr_tail(b""), "");
     }
 
     #[test]

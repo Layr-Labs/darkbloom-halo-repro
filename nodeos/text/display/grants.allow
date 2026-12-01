@@ -14,7 +14,8 @@
 # from exactly the `package` lines. A new grant is a reviewed change to this file.
 #
 # Guarded objects: /dev/dri, the display node /dev/darkbloom-display, /dev/char,
-# the feed directory /run/darkbloom/display, the page /usr/share/darkbloom/display,
+# the feed directory /run/darkbloom/display, the kiosk's stderr directory
+# /run/darkbloom/display-diag, the page /usr/share/darkbloom/display,
 # the kiosk tree /usr/lib/darkbloom/kiosk-root, and their parents /run/darkbloom,
 # /usr/share/darkbloom and /usr/lib/darkbloom.
 #
@@ -36,6 +37,8 @@ kiosk ExecPaths +/usr/bin/cog
 kiosk ExecPaths +/usr/lib/x86_64-linux-gnu
 kiosk RestrictAddressFamilies AF_UNIX
 kiosk RestrictAddressFamilies AF_NETLINK
+# Its stderr: a root-owned file outside its view (diagnostics, David 2026-12-01).
+kiosk StandardError truncate:/run/darkbloom/display-diag/kiosk.err
 # System calls: the @system-service set minus the denied sets, plus mincore
 # (Mesa EGL; David 2026-12-01).
 kiosk SystemCallFilter @system-service
@@ -84,6 +87,8 @@ path dbnode-boot-health.service ReadWritePaths /run/darkbloom
 # --- tmpfiles lines that name a guarded object ------------------------------
 tmpfiles darkbloom-display.conf d /run/darkbloom 0750 root dbnode - -
 tmpfiles darkbloom-display.conf d /run/darkbloom/display 2750 dbnode dbdisplay - -
+tmpfiles darkbloom-display.conf d /run/darkbloom/display-diag 0750 root dbnode - -
+tmpfiles darkbloom-display.conf f /run/darkbloom/display-diag/kiosk.err 0640 root dbnode - -
 
 # --- The DRM card node (udev) ----------------------------------------------
 # Every rule line a card node can reach (GOTO and LABEL followed) that sets an

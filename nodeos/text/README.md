@@ -103,6 +103,10 @@ Residual risks of a kiosk image, accepted for booth use:
   only for anonymous memory and for files the caller could write.
 - The kernel console stays on: before cage starts, and if it stops, the
   console can drive the monitor.
+- Diagnostics leave the box: the kiosk unit's systemd state (its exit status
+  is 8 bits the kiosk controls per exit) and the last 1024 printable bytes of
+  its stderr, written to a root-owned file outside its view. The kiosk sees no
+  secrets, so it can send only what it can already see.
 
 ### Kiosk troubleshooting
 
@@ -119,6 +123,7 @@ telemetry, read-only from systemd, and the booth feed shows it as
 | `kiosk_exit_code` | `ExecMainCode` | How cage last ended: `exited`, `killed` or `dumped`. |
 | `kiosk_exit_status` | `ExecMainStatus` | With `exited` the exit status, with `killed` or `dumped` the signal number. |
 | `display_device_active` | the display node's device unit `ActiveState` | `false`: udev has not named the card node, so the kiosk cannot start. |
+| `kiosk_stderr_tail` | the unit's `StandardError=` file | The last 1024 bytes cage and cog wrote to stderr since the last start (printable ASCII only): wlroots and WebKit name their errors here. |
 
 Read `kiosk_exit_code` and `kiosk_exit_status` together:
 
@@ -129,7 +134,9 @@ Read `kiosk_exit_code` and `kiosk_exit_status` together:
   returns its client's status). 159 is SIGSYS in cog or a WebKit library it
   loaded, 139 SIGSEGV, 134 SIGABRT.
 - `exited` with 1: cage or cog failed to start (no output, no display node,
-  no Wayland socket), or cog exited with an error.
+  no Wayland socket), or cog exited with an error. `kiosk_stderr_tail` names
+  which: cage's wlroots messages start with a time and `[backend/...]` or
+  `[render/...]`; cog's start with `cog` or a GLib domain.
 - `exited` with 200 to 245: systemd could not set the unit up, before cage
   ran. Common ones: 200 `CHDIR`, 203 `EXEC` (the program is missing or not
   executable in the tree, see `ExecPaths=`), 210 `CHROOT` (`RootDirectory=`),

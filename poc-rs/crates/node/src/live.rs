@@ -130,6 +130,22 @@ pub struct KioskState {
 /// The kiosk properties dbnode reads.
 const KIOSK_PROPERTIES: &str = "--property=ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,NRestarts,BindsTo";
 
+/// Undoes systemd's quoting of one array word in `systemctl show` output
+/// (`shell_maybe_quote`: a word with a backslash, such as the `\x2d` of a
+/// device unit name, is printed in double quotes with `"`, `\`, `` ` `` and
+/// `$` backslash-escaped).
+fn unquote_show_word(word: &str) -> Option<String> {
+    let Some(inner) = word.strip_prefix('"').and_then(|w| w.strip_suffix('"')) else {
+        return Some(word.to_owned());
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' { chars.next()? } else { c });
+    }
+    Some(out)
+}
+
 /// The name of a `siginfo` `si_code` for a child (`ExecMainCode`).
 fn exit_code_name(code: &str) -> Option<&'static str> {
     match code {
@@ -159,7 +175,8 @@ pub fn parse_kiosk_state(text: &str) -> Option<KioskState> {
             "ExecMainCode" => state.exit_code = exit_code_name(v.trim()).map(str::to_owned),
             "ExecMainStatus" => status = v.trim().parse::<i64>().ok(),
             "BindsTo" => {
-                state.device = v.split_whitespace().find(|u| valid_unit_name(u, ".device", b"\\")).map(str::to_owned);
+                state.device =
+                    v.split_whitespace().filter_map(unquote_show_word).find(|u| valid_unit_name(u, ".device", b"\\"));
             }
             _ => {}
         }
@@ -200,6 +217,20 @@ pub async fn read_kiosk(unit: &str) -> Option<(KioskState, Option<bool>)> {
         None => None,
     };
     Some((state, device_active))
+}
+
+/// The end of the kiosk's stderr file (`StandardError=truncate:` of the kiosk
+/// unit): its last [`wire::KIOSK_STDERR_MAX`] bytes, printable ASCII and
+/// newlines only. `None` when the file is unreadable.
+pub fn read_stderr_tail(path: &Path) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let max = u64::try_from(wire::KIOSK_STDERR_MAX).unwrap_or(u64::MAX);
+    file.seek(SeekFrom::Start(len.saturating_sub(max))).ok()?;
+    let mut tail = Vec::new();
+    file.take(max).read_to_end(&mut tail).ok()?;
+    Some(wire::kiosk_stderr_tail(&tail))
 }
 
 /// The kiosk's `live.json`.
@@ -324,6 +355,12 @@ mod tests {
         assert_eq!(parse_kiosk_state("ActiveState=active\n"), None, "missing NRestarts");
         assert_eq!(parse_kiosk_state("NRestarts=x\nActiveState=active\n"), None, "unparsable NRestarts");
         assert_eq!(parse_kiosk_state(""), None);
+        // systemctl quotes a name with a backslash (`shell_maybe_quote`); the
+        // hardware run's display_device_active stayed null until this was undone.
+        let quoted = parse_kiosk_state("ActiveState=active\nNRestarts=0\nBindsTo=\"dev-darkbloom\\\\x2ddisplay.device\"\n").unwrap();
+        assert_eq!(quoted.device.as_deref(), Some("dev-darkbloom\\x2ddisplay.device"));
+        assert_eq!(unquote_show_word("\"a\\\"b\\$c\""), Some("a\"b$c".to_owned()));
+        assert_eq!(unquote_show_word("\"dangling\\\""), None);
         // Only a plain device unit name is kept (it is queried next).
         let odd = parse_kiosk_state("ActiveState=active\nNRestarts=0\nBindsTo=x.service --all.device a;b.device\n").unwrap();
         assert_eq!(odd.device, None);
@@ -335,6 +372,23 @@ mod tests {
         for bad in ["", ".service", "dbnode-display", "-x.service", "a b.service", "a.service;b", "--all.service", "x.socket"] {
             assert!(!valid_unit(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn stderr_tail_is_the_bounded_printable_end_of_the_file() {
+        let dir = scratch("stderr");
+        let file = dir.join("kiosk.err");
+        assert_eq!(read_stderr_tail(&file), None, "missing file");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(read_stderr_tail(&file).as_deref(), Some(""));
+        let mut body = b"\x1b[0mstart\n".to_vec();
+        body.extend(std::iter::repeat_n(b'z', 3000));
+        body.extend(b"\n00:00:01.000 [render/allocator/allocator.c:133] Failed to create allocator\r\n");
+        std::fs::write(&file, &body).unwrap();
+        let tail = read_stderr_tail(&file).unwrap();
+        assert!(tail.len() <= db_wire::KIOSK_STDERR_MAX);
+        assert!(tail.ends_with("Failed to create allocator\n"), "{tail:?}");
+        assert!(!tail.contains("start") && !tail.contains('\r'));
     }
 
     #[tokio::test]

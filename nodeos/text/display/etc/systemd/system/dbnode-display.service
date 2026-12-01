@@ -108,7 +108,12 @@ SystemCallFilter=~@debug @mount @module @raw-io @reboot @swap @clock
 # only for anonymous memory and files the caller could write.
 SystemCallFilter=mincore
 StandardOutput=null
-StandardError=null
+# Diagnostics (David, 2026-12-01): cage's and cog's error messages go to a
+# root-owned file outside the kiosk's view, emptied at each start. systemd
+# opens it on the host, as root, before it enters RootDirectory=; the kiosk
+# holds only the write descriptor. tmpfiles creates it root:dbnode 0640, and
+# O_TRUNC keeps that owner and mode, so dbnode can read it for telemetry.
+StandardError=truncate:/run/darkbloom/display-diag/kiosk.err
 
 [Install]
 WantedBy=multi-user.target

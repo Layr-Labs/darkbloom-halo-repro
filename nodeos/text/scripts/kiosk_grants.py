@@ -31,7 +31,7 @@ TMPFILES_DIRS = ("etc/tmpfiles.d", "usr/lib/tmpfiles.d", f"{TREE}/etc/tmpfiles.d
 UNIT_TYPES = ("service", "socket", "mount", "automount", "swap", "target", "path", "timer", "slice", "scope", "device")
 # Objects of the display stack. A setting names one if it is the object, is
 # under it, or is one of the parent directories below the top level.
-GUARDED = ("/dev/dri", "/dev/darkbloom-display", "/dev/char", "/run/darkbloom/display",
+GUARDED = ("/dev/dri", "/dev/darkbloom-display", "/dev/char", "/run/darkbloom/display", "/run/darkbloom/display-diag",
            "/usr/share/darkbloom/display", "/usr/lib/darkbloom/kiosk-root")
 PARENTS = ("/run/darkbloom", "/usr/share/darkbloom", "/usr/lib/darkbloom")
 # Relative directory settings and the directory they live under.
@@ -45,14 +45,15 @@ PATH_KEYS = ("ReadWritePaths", "ReadOnlyPaths", "InaccessiblePaths", "ExecPaths"
              "BindReadOnlyPaths", "TemporaryFileSystem", "RootDirectory", "RootImage", "MountImages",
              "WorkingDirectory", "RuntimeDirectory", "StateDirectory", "CacheDirectory", "LogsDirectory",
              "ConfigurationDirectory", "What", "Where", "ListenStream", "ListenSequentialPacket",
-             "ListenFIFO", "ListenSpecial", "PathExists", "PathChanged", "PathModified", "DirectoryNotEmpty")
+             "ListenFIFO", "ListenSpecial", "PathExists", "PathChanged", "PathModified", "DirectoryNotEmpty",
+             "StandardInput", "StandardOutput", "StandardError")
 UDEV_GRANT_KEYS = ("OWNER", "GROUP", "MODE", "TAG", "SYMLINK", "RUN", "SECLABEL")
 CARD_NAMES = tuple(f"card{n}" for n in range(256))
 
 # The kiosk unit. Identity (User=, Group=, SupplementaryGroups=) and devices
 # are rows of their own; every other key must be a grant key, a fixed
 # confinement setting or a neutral setting, or the check fails.
-GRANT_KEYS = ("SystemCallFilter", "DynamicUser", "CapabilityBoundingSet", "AmbientCapabilities", "RootDirectory", "RootImage",
+GRANT_KEYS = ("SystemCallFilter", "StandardError", "DynamicUser", "CapabilityBoundingSet", "AmbientCapabilities", "RootDirectory", "RootImage",
               "MountImages", "BindPaths", "BindReadOnlyPaths", "ReadWritePaths", "TemporaryFileSystem", "ExecPaths",
               "RestrictAddressFamilies", "RuntimeDirectory", "StateDirectory", "CacheDirectory", "LogsDirectory",
               "ConfigurationDirectory", "LoadCredential", "ImportCredential", "SetCredential", "JoinsNamespaceOf",
@@ -67,7 +68,7 @@ FIXED = {
     "ProtectHostname": ["yes"], "ProtectProc": ["invisible"], "LockPersonality": ["yes"],
     "RestrictRealtime": ["yes"], "RestrictSUIDSGID": ["yes"], "RestrictNamespaces": ["yes"],
     "SystemCallArchitectures": ["native"],
-    "StandardOutput": ["null"], "StandardError": ["null"], "KillMode": ["control-group"], "UMask": ["0077"],
+    "StandardOutput": ["null"], "KillMode": ["control-group"], "UMask": ["0077"],
     "LimitCORE": ["0"],
 }
 NEUTRAL = {"User", "Group", "SupplementaryGroups", "Environment", "UnsetEnvironment", "ExecStart", "Restart",

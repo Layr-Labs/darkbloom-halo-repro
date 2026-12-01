@@ -443,6 +443,26 @@ class KioskUnitTests(unittest.TestCase):
         self.assertIn(f"WLR_DRM_DEVICES={destination}", words(self.service["Environment"]))
         self.assertTrue(destination.startswith("/dev/dri/"))
 
+    def test_stderr_goes_to_the_file_dbnode_reads_outside_the_kiosk_view(self):
+        # systemd opens the file on the host, as root, before RootDirectory=;
+        # tmpfiles makes it root:dbnode 0640 and truncate: keeps that.
+        self.assertEqual(self.service["StandardOutput"], ["null"])
+        (stderr,) = self.service["StandardError"]
+        kind, _, path = stderr.partition(":")
+        self.assertEqual(kind, "truncate")
+        stage = load("stage_display", STAGE)
+        self.assertEqual(path, stage.KIOSK_STDERR)
+        tmpfiles = [l.split() for l in (DISPLAY / "etc/tmpfiles.d/darkbloom-display.conf").read_text().splitlines()
+                    if l and not l.startswith("#")]
+        self.assertIn(["f", path, "0640", "root", "dbnode", "-", "-"], tmpfiles)
+        self.assertIn(["d", str(Path(path).parent), "0750", "root", "dbnode", "-", "-"], tmpfiles)
+        # Not in the kiosk's view: no bind, and not inside its tree.
+        binds = words(self.service["BindReadOnlyPaths"]) | words(self.service["BindPaths"])
+        for bind in binds:
+            source = bind.split(":")[0]
+            self.assertFalse(path.startswith(source.rstrip("/") + "/") or path == source, bind)
+        self.assertFalse(path.startswith(KIOSK_TREE + "/"))
+
     def test_system_calls_are_the_service_set_plus_mincore(self):
         # David, 2026-12-01: Mesa's EGL calls mincore, which @system-service lacks.
         self.assertEqual(self.service["SystemCallFilter"],
@@ -605,7 +625,9 @@ class FeedDirectoryTests(unittest.TestCase):
         lines = [l.split() for l in (DISPLAY / "etc/tmpfiles.d/darkbloom-display.conf").read_text().splitlines()
                  if l and not l.startswith("#")]
         self.assertEqual(lines, [["d", "/run/darkbloom", "0750", "root", "dbnode", "-", "-"],
-                                 ["d", "/run/darkbloom/display", "2750", "dbnode", "dbdisplay", "-", "-"]])
+                                 ["d", "/run/darkbloom/display", "2750", "dbnode", "dbdisplay", "-", "-"],
+                                 ["d", "/run/darkbloom/display-diag", "0750", "root", "dbnode", "-", "-"],
+                                 ["f", "/run/darkbloom/display-diag/kiosk.err", "0640", "root", "dbnode", "-", "-"]])
         health = unit(TEXT / "rootfs/etc/systemd/system/dbnode-boot-health.service")["Service"]
         self.assertEqual((health["User"], health["Group"], health["RuntimeDirectory"], health["RuntimeDirectoryMode"]),
                          (["root"], ["dbnode"], ["darkbloom"], ["0750"]))
@@ -774,7 +796,8 @@ class StagingTests(unittest.TestCase):
         drop_in = KG.parse((generated / "etc/systemd/system/dbnode.service.d/30-display.conf").read_text())["Service"]
         self.assertEqual(drop_in["ExecStart"][0], "")
         self.assertEqual(drop_in["ExecStart"][1].split(),
-                         base.split() + ["-display-dir", "/run/darkbloom/display", "-display-unit", KIOSK_UNIT])
+                         base.split() + ["-display-dir", "/run/darkbloom/display", "-display-unit", KIOSK_UNIT,
+                                         "-display-stderr", "/run/darkbloom/display-diag/kiosk.err"])
         self.assertEqual(len(drop_in["ExecStart"]), 2)
         self.assertEqual(drop_in["ReadWritePaths"], ["/run/darkbloom/display"])
 
