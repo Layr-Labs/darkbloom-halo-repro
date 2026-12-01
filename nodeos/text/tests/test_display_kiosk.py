@@ -270,6 +270,10 @@ class GrantsTests(unittest.TestCase):
         source = (TEXT / "Containerfile").read_text()
         stage = source.split("FROM ${BASE} AS kiosk-root", 1)[1].split("\nFROM ${BASE}\n", 1)[0]
         self.assertIn("python3 -I /kiosk-build/kiosk-root.py /kiosk-build/grants.allow /out", stage)
+        # The script imports tempfile, which python3-minimal does not ship.
+        self.assertIn("import tempfile", (TEXT / "scripts/kiosk-root.py").read_text())
+        self.assertIn("--no-install-recommends ca-certificates python3 ;;", stage)
+        self.assertNotIn("python3-minimal", stage)
         self.assertIn('test -z "$(getcap -r /out)"', stage)
         self.assertEqual(source.count("COPY --from=kiosk-root"), 1)
         self.assertIn("COPY --from=kiosk-root /out/ /\n", source)

@@ -10,10 +10,13 @@ ARG BASE=docker.io/library/debian:trixie
 # /out stays empty and the stage installs nothing.
 FROM ${BASE} AS kiosk-root
 ARG DISPLAY_KIOSK=0
+# kiosk-root.py needs the full standard library (tempfile, shutil), so this
+# throwaway builder installs python3, not the minimal package. It never enters
+# the image.
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 RUN case "$DISPLAY_KIOSK" in \
       0) ;; \
-      1) apt-get update && apt-get install -y --no-install-recommends ca-certificates python3-minimal ;; \
+      1) apt-get update && apt-get install -y --no-install-recommends ca-certificates python3 ;; \
       *) exit 1 ;; \
     esac
 COPY build/apt/ /etc/apt/sources.list.d/
