@@ -37,12 +37,22 @@ fn device_label(device_id: &str) -> String {
 
 /// Parses a provider's telemetry frame and drops values out of range. A
 /// frame that does not parse gives `None`.
+/// Whether `v` is a systemd state word (`exit-code`, `auto-restart`, ...):
+/// the kiosk diagnostics carry systemd's enum values only, never free text.
+fn systemd_word(v: &str) -> bool {
+    (1..=32).contains(&v.len()) && v.starts_with(|c: char| c.is_ascii_lowercase()) && v.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 pub(crate) fn sane_telemetry(data: &[u8]) -> Option<wire::Telemetry> {
     let mut t: wire::Telemetry = db_gojson::from_slice(data).ok()?;
     t.gpu_busy_pct = t.gpu_busy_pct.filter(|v| (0..=100).contains(v));
     t.mem_used_bytes = t.mem_used_bytes.filter(|v| *v >= 0);
     t.mem_total_bytes = t.mem_total_bytes.filter(|v| *v >= 0);
     t.kiosk_restarts = t.kiosk_restarts.filter(|v| *v >= 0);
+    t.kiosk_exit_status = t.kiosk_exit_status.filter(|v| (0..=255).contains(v));
+    for word in [&mut t.kiosk_result, &mut t.kiosk_exit_code, &mut t.kiosk_substate] {
+        *word = word.take().filter(|v| systemd_word(v));
+    }
     Some(t)
 }
 
@@ -95,6 +105,11 @@ pub(crate) fn build(st: &State, started: &GoTime, own_provider: Option<String>, 
                         lit: t.display_lit?,
                         kiosk_active: t.kiosk_active,
                         kiosk_restarts: t.kiosk_restarts,
+                        kiosk_result: t.kiosk_result.clone(),
+                        kiosk_exit_code: t.kiosk_exit_code.clone(),
+                        kiosk_exit_status: t.kiosk_exit_status,
+                        kiosk_substate: t.kiosk_substate.clone(),
+                        display_device_active: t.display_device_active,
                     })
                 }),
                 last_tok_s: ps.last_text_usage.and_then(|(tokens, gpu_ms)| (gpu_ms > 0).then(|| tokens as f64 * 1000.0 / gpu_ms as f64)),
@@ -358,8 +373,7 @@ mod tests {
                     mem_total_bytes: Some(2),
                     display_connected: Some(true),
                     display_lit: Some(true),
-                    kiosk_active: None,
-                    kiosk_restarts: None,
+                    ..wire::Telemetry::default()
                 },
                 now,
             )),
@@ -429,7 +443,12 @@ mod tests {
         assert_eq!(keys(&p["gpu"]), set(&["busy_pct", "mem_used_bytes", "mem_total_bytes", "at_ms"]));
         assert_eq!(p["gpu"]["busy_pct"], 87);
         // feed-contract.md: the kiosk fields are null on images without the kiosk.
-        assert_eq!(p["display"], serde_json::json!({"connected": true, "lit": true, "kiosk_active": null, "kiosk_restarts": null}));
+        assert_eq!(
+            p["display"],
+            serde_json::json!({"connected": true, "lit": true, "kiosk_active": null, "kiosk_restarts": null,
+                "kiosk_result": null, "kiosk_exit_code": null, "kiosk_exit_status": null, "kiosk_substate": null,
+                "display_device_active": null})
+        );
         assert_eq!(p["last_tok_s"], 30.0);
         assert_eq!(p["serving"], serde_json::json!(["job-queued"]));
         let jobs = v["jobs"].as_array().unwrap();
@@ -545,11 +564,23 @@ mod tests {
         assert_eq!(p.display, Some(wire::LiveDisplay { connected: true, lit: false, ..wire::LiveDisplay::default() }));
         // A kiosk image's kiosk state is carried with the monitor state.
         let t = &mut st.conns.get_mut(&1).unwrap().1.telemetry.as_mut().unwrap().0;
-        (t.kiosk_active, t.kiosk_restarts) = (Some(true), Some(4));
+        (t.kiosk_active, t.kiosk_restarts) = (Some(false), Some(4));
+        (t.kiosk_result, t.kiosk_exit_code, t.kiosk_exit_status) = (Some("exit-code".to_owned()), Some("exited".to_owned()), Some(159));
+        (t.kiosk_substate, t.display_device_active) = (Some("auto-restart".to_owned()), Some(true));
         let p = build(&st, &GoTime::now_utc(), None, &GoTime::now_utc()).providers.remove(0);
         assert_eq!(
             p.display,
-            Some(wire::LiveDisplay { connected: true, lit: false, kiosk_active: Some(true), kiosk_restarts: Some(4) })
+            Some(wire::LiveDisplay {
+                connected: true,
+                lit: false,
+                kiosk_active: Some(false),
+                kiosk_restarts: Some(4),
+                kiosk_result: Some("exit-code".to_owned()),
+                kiosk_exit_code: Some("exited".to_owned()),
+                kiosk_exit_status: Some(159),
+                kiosk_substate: Some("auto-restart".to_owned()),
+                display_device_active: Some(true),
+            })
         );
         st.conns.get_mut(&1).unwrap().1.last_text_usage = None;
         // An expired lease shows no join time.
@@ -575,6 +606,21 @@ mod tests {
         let t = sane_telemetry(br#"{"type":"telemetry","kiosk_active":true,"kiosk_restarts":7}"#).unwrap();
         assert_eq!((t.kiosk_active, t.kiosk_restarts), (Some(true), Some(7)));
         assert!(sane_telemetry(br#"{"type":"telemetry","kiosk_active":"yes"}"#).is_none());
+        // Diagnostics are systemd words and an 8-bit status; anything else is dropped.
+        let t = sane_telemetry(
+            br#"{"type":"telemetry","kiosk_result":"core-dump","kiosk_exit_code":"dumped","kiosk_exit_status":11,"kiosk_substate":"auto-restart","display_device_active":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (t.kiosk_result.as_deref(), t.kiosk_exit_code.as_deref(), t.kiosk_exit_status, t.kiosk_substate.as_deref()),
+            (Some("core-dump"), Some("dumped"), Some(11), Some("auto-restart"))
+        );
+        assert_eq!(t.display_device_active, Some(false));
+        let t = sane_telemetry(
+            br#"{"type":"telemetry","kiosk_result":"<b>x</b>","kiosk_exit_code":"Exited","kiosk_exit_status":256,"kiosk_substate":"a very long text that is not a systemd state"}"#,
+        )
+        .unwrap();
+        assert_eq!((t.kiosk_result, t.kiosk_exit_code, t.kiosk_exit_status, t.kiosk_substate), (None, None, None, None));
     }
 
     #[tokio::test]

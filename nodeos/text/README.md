@@ -104,6 +104,40 @@ Residual risks of a kiosk image, accepted for booth use:
 - The kernel console stays on: before cage starts, and if it stops, the
   console can drive the monitor.
 
+### Kiosk troubleshooting
+
+Node OS has no console session. `dbnode` reports the kiosk unit's state in its
+telemetry, read-only from systemd, and the booth feed shows it as
+`providers[].display`:
+
+| Field | systemd property | Meaning |
+|---|---|---|
+| `kiosk_active` | `ActiveState` | `true`: the kiosk runs. |
+| `kiosk_restarts` | `NRestarts` | Restarts since boot; a rising count is a crash loop. |
+| `kiosk_substate` | `SubState` | For example `running`, or `auto-restart` between tries. |
+| `kiosk_result` | `Result` | `success`, `exit-code`, `signal`, `core-dump`, `timeout`, `resources` (systemd could not set the unit up). |
+| `kiosk_exit_code` | `ExecMainCode` | How cage last ended: `exited`, `killed` or `dumped`. |
+| `kiosk_exit_status` | `ExecMainStatus` | With `exited` the exit status, with `killed` or `dumped` the signal number. |
+| `display_device_active` | the display node's device unit `ActiveState` | `false`: udev has not named the card node, so the kiosk cannot start. |
+
+Read `kiosk_exit_code` and `kiosk_exit_status` together:
+
+- `killed` or `dumped` with signal 31 (SIGSYS): cage made a system call that
+  the unit's `SystemCallFilter=` denies; 11 (SIGSEGV) or 6 (SIGABRT): cage
+  crashed.
+- `exited` with 128 + N: cog, cage's client, was killed by signal N (cage
+  returns its client's status). 159 is SIGSYS in cog or a WebKit library it
+  loaded, 139 SIGSEGV, 134 SIGABRT.
+- `exited` with 1: cage or cog failed to start (no output, no display node,
+  no Wayland socket), or cog exited with an error.
+- `exited` with 200 to 245: systemd could not set the unit up, before cage
+  ran. Common ones: 200 `CHDIR`, 203 `EXEC` (the program is missing or not
+  executable in the tree, see `ExecPaths=`), 210 `CHROOT` (`RootDirectory=`),
+  216 `GROUP`, 217 `USER`, 218 `CAPABILITIES`, 219 `CGROUP`, 225 `NETWORK`,
+  226 `NAMESPACE` (a bind, tmpfs or `/dev` setup failed), 228 `SECCOMP`,
+  232 `ADDRESS_FAMILIES`, 233 `RUNTIME_DIRECTORY`, 245 `BPF`. The full list is
+  "Process Exit Codes" in systemd.exec(5).
+
 **Kiosk images serve booth or synthetic traffic only.** The kiosk adds a
 browser engine without Debian security support to the measured image, and it
 shares the CPU with the engine. Never send real consumer traffic to a kiosk

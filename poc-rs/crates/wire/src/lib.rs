@@ -1054,6 +1054,25 @@ pub struct Telemetry {
     /// Kiosk images only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kiosk_restarts: Option<i64>,
+    /// The kiosk unit's `Result` (`success`, `exit-code`, `signal`,
+    /// `core-dump`, `resources`, ...). Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiosk_result: Option<String>,
+    /// How the kiosk's main process last ended (`ExecMainCode`: `exited`,
+    /// `killed` or `dumped`). Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiosk_exit_code: Option<String>,
+    /// Its exit status or signal number (`ExecMainStatus`). Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiosk_exit_status: Option<i64>,
+    /// The kiosk unit's `SubState` (`running`, `auto-restart`, ...). Kiosk
+    /// images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiosk_substate: Option<String>,
+    /// Whether the display node's device unit, which the kiosk unit binds
+    /// to, is active. Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_device_active: Option<bool>,
 }
 
 /// The live feed snapshot version.
@@ -1143,7 +1162,7 @@ pub struct LiveGpu {
 }
 
 /// A provider's monitor and kiosk state from its latest [`Telemetry`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LiveDisplay {
     /// A monitor is connected to the amdgpu card.
@@ -1154,6 +1173,17 @@ pub struct LiveDisplay {
     pub kiosk_active: Option<bool>,
     /// Restarts of the kiosk unit since boot; `null` on images without the kiosk.
     pub kiosk_restarts: Option<i64>,
+    /// The kiosk unit's `Result`; `null` on images without the kiosk.
+    pub kiosk_result: Option<String>,
+    /// How its main process last ended (`exited`, `killed`, `dumped`); `null`
+    /// on images without the kiosk or before it first ended.
+    pub kiosk_exit_code: Option<String>,
+    /// That exit status or signal number; `null` as [`Self::kiosk_exit_code`].
+    pub kiosk_exit_status: Option<i64>,
+    /// The kiosk unit's `SubState`; `null` on images without the kiosk.
+    pub kiosk_substate: Option<String>,
+    /// The display node's device unit is active; `null` on images without the kiosk.
+    pub display_device_active: Option<bool>,
 }
 
 /// A job on the live feed (metadata only).
@@ -1444,12 +1474,21 @@ mod tests {
             mem_total_bytes: Some(9),
             display_connected: Some(true),
             display_lit: Some(false),
-            kiosk_active: Some(true),
+            kiosk_active: Some(false),
             kiosk_restarts: Some(2),
+            kiosk_result: Some("exit-code".to_owned()),
+            kiosk_exit_code: Some("exited".to_owned()),
+            kiosk_exit_status: Some(159),
+            kiosk_substate: Some("auto-restart".to_owned()),
+            display_device_active: Some(true),
         };
         assert_eq!(
             String::from_utf8(marshal(&t).unwrap()).unwrap(),
-            r#"{"type":"telemetry","gpu_busy_pct":87,"mem_used_bytes":5,"mem_total_bytes":9,"display_connected":true,"display_lit":false,"kiosk_active":true,"kiosk_restarts":2}"#
+            concat!(
+                r#"{"type":"telemetry","gpu_busy_pct":87,"mem_used_bytes":5,"mem_total_bytes":9,"display_connected":true,"#,
+                r#""display_lit":false,"kiosk_active":false,"kiosk_restarts":2,"kiosk_result":"exit-code","#,
+                r#""kiosk_exit_code":"exited","kiosk_exit_status":159,"kiosk_substate":"auto-restart","display_device_active":true}"#
+            )
         );
         let back: Telemetry = db_gojson::from_slice(marshal(&t).unwrap().as_slice()).unwrap();
         assert_eq!(back, t);
@@ -1480,12 +1519,27 @@ mod tests {
         let display = LiveDisplay { connected: true, lit: true, ..LiveDisplay::default() };
         assert_eq!(
             String::from_utf8(marshal(&display).unwrap()).unwrap(),
-            r#"{"connected":true,"lit":true,"kiosk_active":null,"kiosk_restarts":null}"#
+            concat!(
+                r#"{"connected":true,"lit":true,"kiosk_active":null,"kiosk_restarts":null,"kiosk_result":null,"#,
+                r#""kiosk_exit_code":null,"kiosk_exit_status":null,"kiosk_substate":null,"display_device_active":null}"#
+            )
         );
-        let kiosk = LiveDisplay { kiosk_active: Some(false), kiosk_restarts: Some(3), ..display };
+        let kiosk = LiveDisplay {
+            kiosk_active: Some(false),
+            kiosk_restarts: Some(3),
+            kiosk_result: Some("signal".to_owned()),
+            kiosk_exit_code: Some("killed".to_owned()),
+            kiosk_exit_status: Some(31),
+            kiosk_substate: Some("auto-restart".to_owned()),
+            display_device_active: Some(true),
+            ..display
+        };
         assert_eq!(
             String::from_utf8(marshal(&kiosk).unwrap()).unwrap(),
-            r#"{"connected":true,"lit":true,"kiosk_active":false,"kiosk_restarts":3}"#
+            concat!(
+                r#"{"connected":true,"lit":true,"kiosk_active":false,"kiosk_restarts":3,"kiosk_result":"signal","#,
+                r#""kiosk_exit_code":"killed","kiosk_exit_status":31,"kiosk_substate":"auto-restart","display_device_active":true}"#
+            )
         );
     }
 

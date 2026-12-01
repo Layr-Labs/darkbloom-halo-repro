@@ -90,36 +90,89 @@ pub fn read_telemetry(drm: &Path) -> Option<wire::Telemetry> {
     (t.gpu_busy_pct.is_some() || t.mem_used_bytes.is_some() || t.mem_total_bytes.is_some() || display.is_some()).then_some(t)
 }
 
-/// Whether `unit` is a plain service unit name (it is passed to systemctl).
-pub fn valid_unit(unit: &str) -> bool {
+/// Whether `unit` is a plain unit name with `suffix`, safe to pass to
+/// systemctl. Device unit names carry systemd's `\x2d` escapes.
+fn valid_unit_name(unit: &str, suffix: &str, extra: &[u8]) -> bool {
     unit.len() <= 128
-        && unit.strip_suffix(".service").is_some_and(|stem| {
-            !stem.is_empty() && !stem.starts_with('-') && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.@:".contains(&b))
+        && unit.strip_suffix(suffix).is_some_and(|stem| {
+            !stem.is_empty()
+                && !stem.starts_with('-')
+                && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.@:".contains(&b) || extra.contains(&b))
         })
 }
 
-/// Parses `systemctl show --property=ActiveState,NRestarts` output into
-/// (active, restarts). `None` unless both properties are present.
-pub fn parse_kiosk_state(text: &str) -> Option<(bool, i64)> {
-    let (mut active, mut restarts) = (None, None);
+/// Whether `unit` is a plain service unit name (it is passed to systemctl).
+pub fn valid_unit(unit: &str) -> bool {
+    valid_unit_name(unit, ".service", b"")
+}
+
+/// The kiosk unit's state as systemd reports it (`systemctl show`): facts
+/// systemd keeps, never text the kiosk writes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KioskState {
+    /// `ActiveState` is `active`.
+    pub active: bool,
+    /// `NRestarts`.
+    pub restarts: i64,
+    /// `SubState` (`running`, `auto-restart`, ...).
+    pub substate: Option<String>,
+    /// `Result` (`success`, `exit-code`, `signal`, ...).
+    pub result: Option<String>,
+    /// `ExecMainCode` as a name: `exited`, `killed` or `dumped`; `None`
+    /// before the main process first ended.
+    pub exit_code: Option<String>,
+    /// `ExecMainStatus`: the exit status or signal number, with `exit_code`.
+    pub exit_status: Option<i64>,
+    /// The first `.device` unit in `BindsTo` (the display node).
+    pub device: Option<String>,
+}
+
+/// The kiosk properties dbnode reads.
+const KIOSK_PROPERTIES: &str = "--property=ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,NRestarts,BindsTo";
+
+/// The name of a `siginfo` `si_code` for a child (`ExecMainCode`).
+fn exit_code_name(code: &str) -> Option<&'static str> {
+    match code {
+        "1" | "exited" => Some("exited"),
+        "2" | "killed" => Some("killed"),
+        "3" | "dumped" => Some("dumped"),
+        "4" | "trapped" => Some("trapped"),
+        "5" | "stopped" => Some("stopped"),
+        "6" | "continued" => Some("continued"),
+        _ => None,
+    }
+}
+
+/// Parses `systemctl show` output for [`KIOSK_PROPERTIES`]. `None` unless
+/// `ActiveState` and `NRestarts` are present.
+pub fn parse_kiosk_state(text: &str) -> Option<KioskState> {
+    let word = |v: &str| Some(v.trim().to_owned()).filter(|v| !v.is_empty());
+    let (mut active, mut restarts, mut state) = (None, None, KioskState::default());
+    let mut status = None;
     for line in text.lines() {
-        match line.split_once('=') {
-            Some(("ActiveState", v)) => active = Some(v.trim() == "active"),
-            Some(("NRestarts", v)) => restarts = v.trim().parse::<i64>().ok().filter(|n| *n >= 0),
+        let Some((key, v)) = line.split_once('=') else { continue };
+        match key {
+            "ActiveState" => active = Some(v.trim() == "active"),
+            "NRestarts" => restarts = v.trim().parse::<i64>().ok().filter(|n| *n >= 0),
+            "SubState" => state.substate = word(v),
+            "Result" => state.result = word(v),
+            "ExecMainCode" => state.exit_code = exit_code_name(v.trim()).map(str::to_owned),
+            "ExecMainStatus" => status = v.trim().parse::<i64>().ok(),
+            "BindsTo" => {
+                state.device = v.split_whitespace().find(|u| valid_unit_name(u, ".device", b"\\")).map(str::to_owned);
+            }
             _ => {}
         }
     }
-    Some((active?, restarts?))
+    state.exit_status = state.exit_code.as_ref().and(status);
+    (state.active, state.restarts) = (active?, restarts?);
+    Some(state)
 }
 
-/// The kiosk unit's state, read-only from systemd: whether it is active and
-/// how often it restarted. `None` when the query fails or times out.
-pub async fn read_kiosk(unit: &str) -> Option<(bool, i64)> {
-    if !valid_unit(unit) {
-        return None;
-    }
+/// Runs `systemctl show` read-only for `unit` with `properties`.
+async fn systemctl_show(unit: &str, properties: &str) -> Option<String> {
     let query = tokio::process::Command::new(SYSTEMCTL)
-        .args(["show", "--no-pager", "--property=ActiveState,NRestarts", "--", unit])
+        .args(["show", "--no-pager", properties, "--", unit])
         .env_clear()
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -129,7 +182,24 @@ pub async fn read_kiosk(unit: &str) -> Option<(bool, i64)> {
     if !out.status.success() {
         return None;
     }
-    parse_kiosk_state(std::str::from_utf8(&out.stdout).ok()?)
+    String::from_utf8(out.stdout).ok()
+}
+
+/// The kiosk unit's state, read-only from systemd, and whether the display
+/// node's device unit it binds to is active (`None` if it names none).
+/// `None` when the query fails or times out.
+pub async fn read_kiosk(unit: &str) -> Option<(KioskState, Option<bool>)> {
+    if !valid_unit(unit) {
+        return None;
+    }
+    let state = parse_kiosk_state(&systemctl_show(unit, KIOSK_PROPERTIES).await?)?;
+    let device_active = match state.device.as_deref() {
+        Some(device) => systemctl_show(device, "--property=ActiveState")
+            .await
+            .and_then(|text| text.lines().find_map(|l| l.strip_prefix("ActiveState=").map(|v| v.trim() == "active"))),
+        None => None,
+    };
+    Some((state, device_active))
 }
 
 /// The kiosk's `live.json`.
@@ -225,12 +295,38 @@ mod tests {
 
     #[test]
     fn kiosk_state_is_parsed_from_systemctl_show() {
-        assert_eq!(parse_kiosk_state("NRestarts=0\nActiveState=active\n"), Some((true, 0)));
-        assert_eq!(parse_kiosk_state("ActiveState=activating\nNRestarts=3\n"), Some((false, 3)));
-        assert_eq!(parse_kiosk_state("ActiveState=failed\nNRestarts=12"), Some((false, 12)));
+        let running = parse_kiosk_state(
+            "NRestarts=0\nActiveState=active\nSubState=running\nResult=success\nExecMainCode=0\nExecMainStatus=0\nBindsTo=dev-darkbloom\\x2ddisplay.device\n",
+        )
+        .unwrap();
+        assert_eq!(
+            running,
+            KioskState {
+                active: true,
+                restarts: 0,
+                substate: Some("running".to_owned()),
+                result: Some("success".to_owned()),
+                exit_code: None,
+                exit_status: None,
+                device: Some("dev-darkbloom\\x2ddisplay.device".to_owned()),
+            }
+        );
+        // A crash loop: cage returned its client's 128 + signal 31 (SIGSYS).
+        let looping = parse_kiosk_state(
+            "ActiveState=activating\nSubState=auto-restart\nResult=exit-code\nExecMainCode=1\nExecMainStatus=159\nNRestarts=13\nBindsTo=\n",
+        )
+        .unwrap();
+        assert_eq!((looping.active, looping.restarts), (false, 13));
+        assert_eq!((looping.exit_code.as_deref(), looping.exit_status), (Some("exited"), Some(159)));
+        assert_eq!((looping.result.as_deref(), looping.substate.as_deref(), looping.device), (Some("exit-code"), Some("auto-restart"), None));
+        let killed = parse_kiosk_state("ActiveState=failed\nNRestarts=1\nExecMainCode=2\nExecMainStatus=31\nResult=signal").unwrap();
+        assert_eq!((killed.exit_code.as_deref(), killed.exit_status, killed.result.as_deref()), (Some("killed"), Some(31), Some("signal")));
         assert_eq!(parse_kiosk_state("ActiveState=active\n"), None, "missing NRestarts");
         assert_eq!(parse_kiosk_state("NRestarts=x\nActiveState=active\n"), None, "unparsable NRestarts");
         assert_eq!(parse_kiosk_state(""), None);
+        // Only a plain device unit name is kept (it is queried next).
+        let odd = parse_kiosk_state("ActiveState=active\nNRestarts=0\nBindsTo=x.service --all.device a;b.device\n").unwrap();
+        assert_eq!(odd.device, None);
     }
 
     #[test]
