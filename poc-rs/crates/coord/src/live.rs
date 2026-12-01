@@ -428,7 +428,8 @@ mod tests {
         assert_eq!(p["models"], serde_json::json!(["model-a"]));
         assert_eq!(keys(&p["gpu"]), set(&["busy_pct", "mem_used_bytes", "mem_total_bytes", "at_ms"]));
         assert_eq!(p["gpu"]["busy_pct"], 87);
-        assert_eq!(p["display"], serde_json::json!({"connected": true, "lit": true}));
+        // feed-contract.md: the kiosk fields are null on images without the kiosk.
+        assert_eq!(p["display"], serde_json::json!({"connected": true, "lit": true, "kiosk_active": null, "kiosk_restarts": null}));
         assert_eq!(p["last_tok_s"], 30.0);
         assert_eq!(p["serving"], serde_json::json!(["job-queued"]));
         let jobs = v["jobs"].as_array().unwrap();
