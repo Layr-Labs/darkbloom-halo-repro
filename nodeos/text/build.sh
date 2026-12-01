@@ -187,10 +187,13 @@ DB_TEXT_CONTEXT_SIZE=$TEXT_CONTEXT_SIZE
 DB_TEXT_GPU_LAYERS=$TEXT_GPU_LAYERS
 DB_TEXT_THREADS=$TEXT_THREADS
 EOF
+    # Kiosk files enter the image only here. Without the page, the image has
+    # no kiosk unit, user, tmpfiles entry, udev rule or dbnode feed drop-in.
+    rm -f "$OUT/display-assets.sha256"
     if [[ $DISPLAY_KIOSK == 1 ]]; then
-        python3 -I "$PROFILE/scripts/stage-display-assets.py" "$DISPLAY_ASSETS" "$B/generated/usr/share/darkbloom" "$OUT/display-assets.json"
+        python3 -I "$PROFILE/scripts/stage-display.py" "$DISPLAY_ASSETS" "$PROFILE" "$B/generated" "$OUT/display-assets.json" "$OUT/display-assets.sha256"
     else
-        printf '[]\n' >"$OUT/display-assets.json"
+        printf 'null\n' >"$OUT/display-assets.json"
     fi
     mkdir -p "$B/generated/etc/systemd/system/nodeos-return.timer.d"
     printf '[Timer]\nOnBootSec=\nOnBootSec=%s\n' "$RETURN_AFTER" >"$B/generated/etc/systemd/system/nodeos-return.timer.d/after.conf"
@@ -235,13 +238,14 @@ rootfs)
         test -r /usr/share/darkbloom/agent.env
         test -r /usr/lib/darkbloom/engine/check-network.py
     '
-    podman run --rm --network=none --user=dbdisplay -e DISPLAY_KIOSK="$DISPLAY_KIOSK" "$ROOTFS" /bin/sh -eu -c '
-        if test "$DISPLAY_KIOSK" = 1; then
+    if [[ $DISPLAY_KIOSK == 1 ]]; then
+        podman run --rm --network=none --user=dbdisplay "$ROOTFS" /bin/sh -eu -c '
             test -r /usr/share/darkbloom/display/index.html
             test -x /usr/bin/cage && test -x /usr/bin/cog
-        fi
-        test ! -r /usr/share/darkbloom/pairing-token
-    '
+            test ! -r /usr/share/darkbloom/pairing-token
+            test -z "$(id -G | tr " " "\n" | grep -vx "$(id -g)")"
+        '
+    fi
     ctr=$(podman create "$ROOTFS" /bin/true)
     podman export -o "$OUT/rootfs.tar" "$ctr"
     podman rm "$ctr" >/dev/null

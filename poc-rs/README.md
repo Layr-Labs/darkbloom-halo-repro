@@ -45,7 +45,8 @@ finished jobs. Every time is in unix milliseconds on the coordinator clock.
 | `dbcoord -live-assets DIR` | Serve the page from `DIR`: `index.html` and its `.html`, `.js`, `.css`, `.json`, `.ttf`, `.woff2`, `.png` and `.svg` files. The coordinator refuses absolute paths, `..`, hidden names and symlinks that lead out of `DIR`. The page files are not in this repository. |
 | `dbcoord -live-own-provider ID` | Report `ID` as `own_provider`. |
 | `dbcoord -live-to-providers` | Send the snapshot to each connected provider every second. Each provider then sees the job metadata of all providers. Use it only for a booth. Off by default. |
-| `dbnode run -display-dir DIR` | Write each received snapshot to `DIR/live.json` (default `/run/darkbloom/display`). The agent does not create `DIR`; while it is absent, the agent writes nothing. An empty value turns this off. |
+| `dbnode run -display-dir DIR` | Write each received snapshot to `DIR/live.json`. The default is empty: off. Only kiosk images set it, to `/run/darkbloom/display`, through a generated `dbnode.service` drop-in. The agent does not create `DIR`; while it is absent, the agent writes nothing. |
+| `dbnode run -display-manifest FILE` | When `FILE` exists (default `/usr/share/darkbloom/display-assets.sha256`, present only in kiosk images), the agent attests its SHA-256 as `runtime.display_sha256`. The verifier then requires a release that pins the same digest in `runtime.display`. |
 
 After its first lease, `dbnode` sends a `telemetry` frame every 2 s. It reads
 `gpu_busy_percent` and VRAM plus GTT memory from the amdgpu card in

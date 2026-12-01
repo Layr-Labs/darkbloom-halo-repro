@@ -60,6 +60,10 @@ pub struct Config {
     /// [`crate::live::DISPLAY_DIR`]). Snapshots are dropped while it does
     /// not exist; `None` drops them always.
     pub display_dir: Option<PathBuf>,
+    /// The image's display asset manifest (normally
+    /// [`crate::live::DISPLAY_MANIFEST`]). When the file exists, its SHA-256
+    /// is attested as `runtime.display_sha256`; `None` or no file: no kiosk.
+    pub display_manifest: Option<PathBuf>,
     /// Logger.
     pub logger: Logger,
 }
@@ -98,6 +102,7 @@ pub struct Agent {
     att: Arc<Attester>,
     engine: Arc<dyn Engine>,
     agent_hash: String,
+    display_hash: String,
     log: Logger,
 }
 
@@ -113,6 +118,18 @@ fn self_hash() -> String {
     db_release::file_sha256(&exe).map(|(sum, _)| hex::encode(sum)).unwrap_or_default()
 }
 
+/// SHA-256 of the display asset manifest: empty when the image has none.
+/// A manifest that exists but cannot be read reports a value no release
+/// pins, so the verifier rejects it instead of seeing "no kiosk".
+fn display_hash(manifest: Option<&Path>) -> String {
+    let Some(path) = manifest else { return String::new() };
+    match db_release::file_sha256(path) {
+        Ok((sum, _)) => hex::encode(sum),
+        Err(_) if !path.exists() => String::new(),
+        Err(_) => "unreadable".to_owned(),
+    }
+}
+
 impl Agent {
     /// Creates an agent.
     pub fn new(mut cfg: Config, att: Arc<Attester>, engine: Arc<dyn Engine>) -> Arc<Self> {
@@ -121,7 +138,8 @@ impl Agent {
         }
         let status = cfg.status.clone().unwrap_or_else(|| Arc::new(collect_status));
         let log = cfg.logger.clone();
-        Arc::new(Self { cfg, status, att, engine, agent_hash: self_hash(), log })
+        let display_hash = display_hash(cfg.display_manifest.as_deref());
+        Arc::new(Self { cfg, status, att, engine, agent_hash: self_hash(), display_hash, log })
     }
 
     /// SHA-256 of the running agent binary.
@@ -546,6 +564,7 @@ impl Session {
                 engine: a.engine.name(),
                 workflows: a.engine.workflows(),
                 models: a.engine.models(),
+                display_sha256: a.display_hash.clone(),
             },
             bound_key: lock(&self.bound).as_ref().map(|bk| bk.public.clone()),
             created_at: GoTime::now_utc().truncate_secs(),
@@ -743,6 +762,19 @@ mod tests {
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll};
+
+    #[test]
+    fn display_hash_reports_only_a_present_manifest() {
+        use sha2::Digest as _;
+        assert_eq!(display_hash(None), "");
+        let dir = std::env::temp_dir().join(format!("dbnode-display-hash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("display-assets.sha256");
+        assert_eq!(display_hash(Some(&manifest)), "", "absent manifest must mean no kiosk");
+        std::fs::write(&manifest, b"aa  /usr/share/darkbloom/display/index.html\n").unwrap();
+        assert_eq!(display_hash(Some(&manifest)), hex::encode(Sha256::digest(b"aa  /usr/share/darkbloom/display/index.html\n")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A connection that never takes a frame (a stalled coordinator).
     struct Stalled;

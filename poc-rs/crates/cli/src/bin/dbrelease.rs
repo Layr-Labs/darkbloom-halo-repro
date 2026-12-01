@@ -8,6 +8,7 @@
 //! dbrelease build   -name N -version V -svn N -channel dev|production ... -out manifest.json
 //! dbrelease build   ... -text-model-id ID -text-model model.gguf -text-workflow workflow.json
 //! dbrelease build   ... -runtime-from reviewed-dev-manifest.json
+//! dbrelease build   ... -display-manifest out/display-assets.sha256   (booth kiosk images only)
 //! dbrelease sign    -key keys/release.key -in manifest.json -out release.dsse.json
 //! dbrelease verify  -pub keys/release.pub -in release.dsse.json
 //! dbrelease inspect-log -in /sys/kernel/security/tpm0/binary_bios_measurements
@@ -299,6 +300,9 @@ fn complete_runtime(runtime: &Runtime) -> Result<(), String> {
             pinned(file, "runtime model file")?;
         }
     }
+    if let Some(display) = &runtime.display {
+        pinned(display, "runtime display kiosk")?;
+    }
     Ok(())
 }
 
@@ -338,6 +342,7 @@ fn build(args: &[String]) {
         .string("text-model", "", "GGUF text model file to stream-hash and pin")
         .string("text-workflow", "", "reviewed llama.cpp text workflow JSON to hash and pin")
         .string("runtime-from", "", "operator-reviewed dev UKI manifest supplying only its pinned runtime")
+        .string("display-manifest", "", "kiosk images only: the build's display-assets.sha256, pinned as runtime.display")
         .boolean("require-boot-health", false, "require a clean bounded pre-admission boot health report")
         .string("notes", "", "release notes")
         .string("min-bios", "LFGB0.03.03", "minimum S-CRTM (BIOS) version, empty for none")
@@ -356,7 +361,8 @@ fn build(args: &[String]) {
         if fs.str("uki").is_empty() {
             fail("-runtime-from requires -uki so the target boot is independently measured");
         }
-        if let Some(flag) = ["agent", "engine", "models-dir", "hash-cache", "text-model-id", "text-model", "text-workflow"]
+        if let Some(flag) =
+            ["agent", "engine", "models-dir", "hash-cache", "text-model-id", "text-model", "text-workflow", "display-manifest"]
             .into_iter()
             .find(|name| explicit_flag(args, name))
         {
@@ -432,6 +438,14 @@ fn build(args: &[String]) {
     let engine = fs.str("engine");
     if !engine.is_empty() {
         m.runtime.engine = Artifact { name: engine, ..Artifact::default() };
+    }
+    let display_manifest = fs.str("display-manifest");
+    if !display_manifest.is_empty() {
+        let (sum, n) = db_release::file_sha256(Path::new(&display_manifest)).unwrap_or_else(|e| fail(e));
+        if n == 0 {
+            fail("-display-manifest is empty");
+        }
+        m.runtime.display = Some(Artifact { name: "gridlive-kiosk".to_owned(), sha256: hex::encode(sum), bytes: n as i64 });
     }
     let models_dir = fs.str("models-dir");
     let text_model_id = fs.str("text-model-id");

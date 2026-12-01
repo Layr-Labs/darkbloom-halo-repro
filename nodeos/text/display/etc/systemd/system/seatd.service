@@ -1,11 +1,10 @@
 [Unit]
-# Replaces Debian's seatd.service, whose socket group is video (dbengine is in
-# video). Here only the display kiosk user may connect, and seatd runs only
-# while the kiosk needs it.
+# Kiosk images only. Replaces Debian's seatd.service, whose socket group is
+# video. Here only the kiosk user may connect, seatd sees one DRM node and no
+# other part of /run, and it runs only while the kiosk needs it.
 Description=Seat manager for the Darkbloom display kiosk only
 ConditionPathExists=/usr/share/darkbloom/display/index.html
-ConditionPathExists=/usr/sbin/seatd
-After=dbnode-gpu.service dbnode-boot-health.service
+After=dbnode-gpu.service dbnode-boot-health.service systemd-tmpfiles-setup.service
 StopWhenUnneeded=yes
 
 [Service]
@@ -17,15 +16,19 @@ UMask=0077
 LimitCORE=0
 NoNewPrivileges=yes
 ProtectSystem=strict
-# seatd creates its socket at the fixed path /run/seatd.sock.
-ReadWritePaths=/run
+# seatd 0.9.1 binds its compiled-in path /run/seatd.sock (there is no flag or
+# variable for the server). Its whole /run is the kiosk-only directory
+# /run/seatd, so the socket is /run/seatd/seatd.sock on the host and seatd can
+# write nothing else under /run.
+BindPaths=/run/seatd:/run
+# seatd opens any /dev/dri path a client names. Its /dev/dri holds only the
+# amdgpu display node (udev name darkbloom-display), never a render node.
+TemporaryFileSystem=/dev/dri
+BindPaths=/dev/darkbloom-display:/dev/dri/display
 ProtectHome=yes
 PrivateTmp=yes
 PrivateNetwork=yes
 IPAddressDeny=any
-# seatd opens any /dev/dri node a client names. Hide the compute and render
-# nodes so it can hand out only the display (primary) node.
-InaccessiblePaths=/run/nodeos/host /run/darkbloom /run/dbnode-control /run/dbnode-engine -/dev/kfd -/dev/dri/renderD128
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

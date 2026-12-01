@@ -1,32 +1,36 @@
 [Unit]
+# Kiosk images only (the build took DARKBLOOM_DISPLAY_ASSETS).
 Description=Darkbloom GridLive display kiosk (cage + cog, software rendering, read-only feed)
-# Optional: the image has the page only when the build took DARKBLOOM_DISPLAY_ASSETS.
 ConditionPathExists=/usr/share/darkbloom/display/index.html
-ConditionPathExists=/usr/bin/cage
-ConditionPathExists=/usr/bin/cog
 # Start after the once-only pre-admission boot census and after the engine has
 # loaded its model. A kiosk fault can then never enter the census or block serving.
 BindsTo=seatd.service
-After=seatd.service dbnode-gpu.service dbnode-boot-health.service
+After=seatd.service dbnode-gpu.service dbnode-boot-health.service systemd-tmpfiles-setup.service
 
 [Service]
 User=dbdisplay
 Group=dbdisplay
-SupplementaryGroups=video
-RuntimeDirectory=dbdisplay
-RuntimeDirectoryMode=0700
 UMask=0077
-Environment=HOME=/run/dbdisplay XDG_RUNTIME_DIR=/run/dbdisplay TMPDIR=/run/dbdisplay
-Environment=XDG_CACHE_HOME=/run/dbdisplay/cache XDG_DATA_HOME=/run/dbdisplay/data XDG_CONFIG_HOME=/run/dbdisplay/config
-# seatd hands cage the DRM primary node. Only the DRM backend is loaded: no
-# libinput backend, so cage opens no keyboard, pointer or touch device.
-Environment=LIBSEAT_BACKEND=seatd SEATD_SOCK=/run/seatd.sock WLR_BACKENDS=drm
+# Runtime state lives in the private /tmp. /run is hidden.
+Environment=HOME=/tmp/kiosk XDG_RUNTIME_DIR=/tmp/kiosk TMPDIR=/tmp
+Environment=XDG_CACHE_HOME=/tmp/kiosk/cache XDG_DATA_HOME=/tmp/kiosk/data XDG_CONFIG_HOME=/tmp/kiosk/config
+# cage gets its only DRM file descriptor from seatd, for the one display node.
+# Only the DRM backend is loaded: no libinput backend, so no keyboard, pointer
+# or touch device is opened.
+Environment=LIBSEAT_BACKEND=seatd SEATD_SOCK=/run/seatd/seatd.sock WLR_BACKENDS=drm WLR_DRM_DEVICES=/dev/dri/display
 # Software rendering only. The compositor and WebKit submit no GPU work, so the
 # engine stays the only GPU client (amdgpu enforce_isolation serializes all GPU
 # clients and runs the cleaner shader between them).
 Environment=WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_SKIA_ENABLE_CPU_RENDERING=1
+# JavaScriptCore runs interpreted: no JIT and no WebAssembly.
+Environment=JSC_useJIT=false JSC_useWasm=false
+# WPE WebKit 2.48 (2.0 API) always asks for its bubblewrap sandbox, which needs
+# user namespaces and mount system calls that this unit forbids. This variable
+# is WebKit's only switch for it; the systemd sandbox below is the boundary.
+Environment=WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
 Environment=COG_PLATFORM_WL_VIEW_FULLSCREEN=1
 UnsetEnvironment=WEBKIT_INSPECTOR_SERVER WEBKIT_INSPECTOR_HTTP_SERVER DISPLAY WAYLAND_DISPLAY
+ExecStartPre=/usr/bin/mkdir -m 0700 /tmp/kiosk
 # The page reads one other local file (the feed) with XHR. No inspector, no
 # automation, no console output. A crashed WebKit web process is restarted.
 ExecStart=/usr/bin/cage -- /usr/bin/cog --platform=wl --webprocess-failure=restart \
@@ -47,15 +51,19 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+# No device nodes at all: no DRM, input, VT, TPM or compute node.
+PrivateDevices=yes
 PrivateNetwork=yes
+PrivateIPC=yes
 IPAddressDeny=any
-# The kiosk sees only the feed directory, read-only, from /run/darkbloom.
-TemporaryFileSystem=/run/darkbloom:ro
-BindReadOnlyPaths=/run/darkbloom/display
-InaccessiblePaths=/run/nodeos/host /run/dbnode-control /run/dbnode-engine -/dev/kfd -/dev/dri/renderD128
-# Xwayland is a hard package dependency of cage. It must never run. The page
-# needs no D-Bus: cog's remote control interface stays unreachable.
-InaccessiblePaths=-/usr/bin/Xwayland -/run/dbus
+# What file:// can reach: the page, the feed directory and the seatd socket
+# from Darkbloom state, and the public system files fonts, WebKit and Mesa use.
+TemporaryFileSystem=/run:ro /usr/share/darkbloom:ro /var:ro
+BindReadOnlyPaths=/run/darkbloom/display /run/seatd /usr/share/darkbloom/display
+InaccessiblePaths=-/etc/NetworkManager -/etc/darkbloom-nodeos-release -/usr/lib/darkbloom -/boot -/mnt -/media
+# Helpers that must never run in the kiosk: Xwayland (a hard dependency of
+# cage), WebKit's sandbox helpers (the sandbox is off) and seatd-launch.
+InaccessiblePaths=-/usr/bin/Xwayland -/usr/bin/bwrap -/usr/bin/xdg-dbus-proxy -/usr/bin/seatd-launch
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
@@ -71,7 +79,6 @@ RestrictNamespaces=yes
 # keeps it in an empty network namespace.
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
 DevicePolicy=closed
-DeviceAllow=char-drm rw
 CapabilityBoundingSet=
 SystemCallArchitectures=native
 SystemCallFilter=@system-service

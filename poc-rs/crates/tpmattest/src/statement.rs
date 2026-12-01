@@ -252,6 +252,10 @@ pub struct RuntimeReport {
     /// Models with verified file hashes.
     #[serde(with = "db_gojson::nil_vec")]
     pub models: Vec<ModelReport>,
+    /// SHA-256 of the image's display asset manifest when the image carries
+    /// the booth display kiosk; empty otherwise.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub display_sha256: String,
 }
 
 /// A model the agent verified before loading.

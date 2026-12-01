@@ -224,6 +224,7 @@ async fn start_flow_display(
             job_kem: String::new(),
             status: Some(Arc::new(test_status)),
             display_dir: display,
+            display_manifest: None,
             logger: agent_log,
         },
         att.clone(),

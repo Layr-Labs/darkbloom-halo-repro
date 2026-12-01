@@ -364,8 +364,8 @@ model hashes, image contents, `build-inputs.json`, and the unsigned UKI
 sections before signing. The initrd checker must find the signed SHA-384
 module and narrow early loader. Debug, external journal export, and free-form
 agent arguments are rejected by the text profile. If you set
-`DARKBLOOM_DISPLAY_ASSETS`, also review `display_assets` in `build-inputs.json`;
-see the [text image README](nodeos/text/README.md).
+`DARKBLOOM_DISPLAY_ASSETS`, also review `display_assets` in `build-inputs.json`
+and `out/display-assets.sha256`; see the [text image README](nodeos/text/README.md).
 
 ## 3. Sign, install, and take a calibration capture
 
@@ -495,8 +495,15 @@ PRIVATE_RUNTIME_TEMPLATE="$PRIVATE_HALO_STAGE/runtime-template.json"
   -shim "$FACTORY_SHIM" -uki "$SIGNED_EFI" -pcr9 "$ZERO64" \
   -agent "$AGENT" -text-model-id "$TEXT_MODEL_ID" \
   -text-model "$TEXT_MODEL" -text-workflow nodeos/text/workflow.json \
+  ${DARKBLOOM_DISPLAY_ASSETS:+-display-manifest "$NODEOS_TEXT_WORK/out/display-assets.sha256"} \
   -out "$PRIVATE_RUNTIME_TEMPLATE"
 ```
+
+A kiosk image (built with `DARKBLOOM_DISPLAY_ASSETS`) must be approved as one.
+`-display-manifest` pins the digest of its display asset list as
+`runtime.display`. The verifier rejects a kiosk image whose release lacks it,
+and a release with it whose image lacks the kiosk. Check that the reviewed
+template shows `runtime.display` only for a kiosk image.
 
 ### Approve the direct shim release on the Mac
 
@@ -674,6 +681,7 @@ python3 tools/halo-e2e/booth_load.py --rate 6 --max-tokens 64
 `--provider ID` sends all requests to one Halo. Without it, the client picks
 a leased text provider for each request.
 
-On the Halo, `dbnode` writes each snapshot to
-`/run/darkbloom/display/live.json`. It writes nothing while that directory is
-absent.
+On a Halo booted from a kiosk image (built with `DARKBLOOM_DISPLAY_ASSETS`),
+`dbnode` writes each snapshot to `/run/darkbloom/display/live.json` and the
+Halo's own monitor shows the page. Other images have no display directory and
+write nothing. Use kiosk images for booth or synthetic traffic only.

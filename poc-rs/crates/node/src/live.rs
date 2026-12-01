@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 pub const DRM_CLASS: &str = "/sys/class/drm";
 /// The kiosk's display directory (created by the Node OS, never by the agent).
 pub const DISPLAY_DIR: &str = "/run/darkbloom/display";
+/// The display asset manifest a kiosk image carries (sorted `sha256  path`
+/// lines). Its SHA-256 is reported in the attested runtime.
+pub const DISPLAY_MANIFEST: &str = "/usr/share/darkbloom/display-assets.sha256";
 /// The snapshot file in [`DISPLAY_DIR`].
 pub const LIVE_FILE: &str = "live.json";
 const LIVE_TMP: &str = ".live.json.tmp";

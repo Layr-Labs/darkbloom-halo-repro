@@ -158,8 +158,13 @@ fn run(args: &[String]) {
         .boolean("engine-warmup", true, "with -engine-recycle: one fixed warm-up generation after each restart (no consumer data)")
         .string(
             "display-dir",
-            db_node::live::DISPLAY_DIR,
-            "booth display directory: live snapshots are written to live.json there while it exists; empty disables",
+            "",
+            "booth display directory (kiosk images set /run/darkbloom/display): live snapshots are written to live.json there while it exists; empty disables",
+        )
+        .string(
+            "display-manifest",
+            db_node::live::DISPLAY_MANIFEST,
+            "display asset manifest; when it exists its SHA-256 is attested so the release must approve the kiosk",
         )
         .string("kem", "", "job KEM (default X-Wing)");
     fs.parse_or_exit(args);
@@ -244,6 +249,7 @@ fn run(args: &[String]) {
                 job_kem: fs.str("kem"),
                 status: None,
                 display_dir: Some(fs.str("display-dir")).filter(|d| !d.is_empty()).map(PathBuf::from),
+                display_manifest: Some(fs.str("display-manifest")).filter(|d| !d.is_empty()).map(PathBuf::from),
                 logger: logger.clone(),
             },
             att.clone(),

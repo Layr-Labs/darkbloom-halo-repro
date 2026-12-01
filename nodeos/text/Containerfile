@@ -24,8 +24,7 @@ RUN test -n "$LLAMA_VERSION" && test -n "$GGML_VERSION" \
  && groupadd --system dbjobs \
  && (getent group render >/dev/null || groupadd --system render) \
  && useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --groups tss,dbjobs dbnode \
- && useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --gid dbjobs --groups render,video dbengine \
- && useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --groups video dbdisplay
+ && useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --gid dbjobs --groups render,video dbengine
 
 # AMD PMF opens signed trusted applications through amdtee. The vendor bundles
 # those TA files in amd64-microcode, separately from the graphics firmware.
@@ -46,17 +45,37 @@ RUN case "$WIFI_MODE" in \
     esac
 
 # Optional GridLive display kiosk (DARKBLOOM_DISPLAY_ASSETS): the cage Wayland
-# kiosk compositor, the cog WPE WebKit browser and the seatd seat manager.
-# Without the page, none of them enter the image.
+# kiosk compositor, the cog WPE WebKit browser, the seatd seat manager and the
+# kiosk user, which has no supplementary group. Without the page, none of them
+# enter the image. The packages may add no enabled unit and no setuid or
+# setgid file: Debian's seatd enablement is removed (the kiosk unit pulls in
+# the kiosk-only seatd), and the SysV scripts they add have a native unit or
+# are masked.
 ARG CAGE_VERSION=0.2.0-2
 ARG COG_VERSION=0.18.4-1
 ARG SEATD_VERSION=0.9.1-1
 RUN case "$DISPLAY_KIOSK" in \
       0) ;; \
-      1) apt-get update \
+      1) snapshot() { \
+           find / -xdev -type f \( -perm -4000 -o -perm -2000 \) -print | sort >"/tmp/$1.setid"; \
+           find /etc/systemd/system /usr/lib/systemd/system /usr/lib/systemd/system-generators \
+             \( -path '*.wants/*' -o -path '*.requires/*' -o -path '*.upholds/*' -o -path '*/system-generators/*' \) \
+             -print | sort >"/tmp/$1.enabled"; \
+           ls -1 /etc/init.d | sort >"/tmp/$1.initd"; } \
+        && snapshot before \
+        && apt-get update \
         && apt-get install -y --no-install-recommends \
              "cage=$CAGE_VERSION" "cog=$COG_VERSION" "seatd=$SEATD_VERSION" "libseat1=$SEATD_VERSION" \
-        && apt-get clean && rm -rf /var/lib/apt/lists/* ;; \
+        && apt-get clean && rm -rf /var/lib/apt/lists/* \
+        && rm -f /etc/systemd/system/multi-user.target.wants/seatd.service \
+        && systemctl mask x11-common.service \
+        && snapshot after \
+        && diff /tmp/before.setid /tmp/after.setid \
+        && diff /tmp/before.enabled /tmp/after.enabled \
+        && for script in $(comm -13 /tmp/before.initd /tmp/after.initd); do \
+             test -e "/usr/lib/systemd/system/$script.service" || test -L "/etc/systemd/system/$script.service" || exit 1; done \
+        && rm -f /tmp/before.* /tmp/after.* \
+        && useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin dbdisplay ;; \
       *) exit 1 ;; \
     esac
 
@@ -110,19 +129,26 @@ RUN chmod -R go-w /usr/share/darkbloom /usr/lib/darkbloom /etc/systemd /etc/sysc
  && test "$(stat -Lc %a /usr/lib/firmware/amdtee)" = 755 \
  && for firmware in /usr/lib/firmware/amdtee/*.bin; do \
       test "$(stat -Lc '%u:%g:%a' "$firmware")" = 0:0:644 || exit 1; done \
- && test "$(id -nG dbdisplay | tr ' ' '\n' | sort | paste -sd' ')" = 'dbdisplay video' \
  && if test "$DISPLAY_KIOSK" = 1; then \
-      test "$(dpkg-query -W -f='${Version}' cage)" = "$CAGE_VERSION" \
+      test "$(id -nG dbdisplay)" = dbdisplay \
+      && test -s /etc/systemd/system/dbnode-display.service && test -s /etc/systemd/system/seatd.service \
+      && test -s /etc/systemd/system/dbnode.service.d/30-display.conf \
+      && test -s /etc/tmpfiles.d/darkbloom-display.conf && test -s /etc/udev/rules.d/90-darkbloom-display.rules \
+      && test "$(dpkg-query -W -f='${Version}' cage)" = "$CAGE_VERSION" \
       && test "$(dpkg-query -W -f='${Version}' cog)" = "$COG_VERSION" \
       && test "$(dpkg-query -W -f='${Version}' seatd)" = "$SEATD_VERSION" \
       && test -r /usr/share/darkbloom/display/index.html \
       && sha256sum -c --quiet /usr/share/darkbloom/display-assets.sha256 \
       && test "$(find /usr/share/darkbloom/display -type f | wc -l)" = "$(wc -l </usr/share/darkbloom/display-assets.sha256)" \
       && test -z "$(find /usr/share/darkbloom/display ! -type f ! -type d -print -quit)" \
-      && rm -f /etc/systemd/system/multi-user.target.wants/seatd.service \
       && systemctl enable dbnode-display.service; \
     else \
-      test ! -e /usr/share/darkbloom/display && test ! -e /usr/bin/cage && test ! -e /usr/bin/cog; \
+      ! getent passwd dbdisplay >/dev/null && ! getent group dbdisplay >/dev/null \
+      && for path in /usr/share/darkbloom/display /usr/share/darkbloom/display-assets.sha256 \
+           /etc/systemd/system/dbnode-display.service /etc/systemd/system/seatd.service \
+           /etc/systemd/system/dbnode.service.d/30-display.conf /etc/tmpfiles.d/darkbloom-display.conf \
+           /etc/udev/rules.d/90-darkbloom-display.rules /usr/bin/cage /usr/bin/cog /usr/sbin/seatd; do \
+           test ! -e "$path" || exit 1; done; \
     fi \
  && mkdir -p /usr/share/darkbloom/models \
  && systemctl enable dbnode.service dbnode-engine.service NetworkManager.service NetworkManager-wait-online.service \

@@ -774,6 +774,17 @@ fn runtime_policy(v: &mut Verdict, m: &Manifest, st: &Statement) -> bool {
             ok &= v.add("workflow", false, EFFECT, format!("workflow {:?} is not approved by the release", w.name));
         }
     }
+    // A kiosk image must be approved as one, and only a kiosk image may
+    // claim the release's display: absent on both sides, or the same digest.
+    let display = rt.display.as_ref().map(|d| d.sha256.to_lowercase()).unwrap_or_default();
+    if st.runtime.display_sha256.to_lowercase() != display {
+        let detail = match (display.is_empty(), st.runtime.display_sha256.is_empty()) {
+            (true, false) => "image carries a display kiosk the release does not approve".to_owned(),
+            (false, true) => "release approves a display kiosk the image does not report".to_owned(),
+            _ => format!("display assets {}…, release pins {}…", short(&st.runtime.display_sha256), short(&display)),
+        };
+        ok &= v.add("display", false, EFFECT, detail);
+    }
     for rm in &st.runtime.models {
         let Some(am) = m.model_by_id(&rm.id) else {
             ok &= v.add("model", false, EFFECT, format!("model {:?} is not approved by the release", rm.id));
@@ -1064,6 +1075,30 @@ mod tests {
             ..Statement::default()
         };
         assert!(!runtime_policy(&mut Verdict::default(), &m, &unknown), "unapproved model accepted");
+    }
+
+    // The display kiosk must be approved exactly: never added, dropped or
+    // swapped relative to the release.
+    #[test]
+    fn display_kiosk_must_match_the_release() {
+        let digest = "ab".repeat(32);
+        let kiosk = Manifest {
+            runtime: Runtime {
+                display: Some(Artifact { name: "gridlive-kiosk".to_owned(), sha256: digest.clone(), bytes: 1 }),
+                ..Runtime::default()
+            },
+            ..Manifest::default()
+        };
+        let plain = Manifest::default();
+        let report = |d: &str| Statement {
+            runtime: RuntimeReport { display_sha256: d.to_owned(), ..RuntimeReport::default() },
+            ..Statement::default()
+        };
+        assert!(runtime_policy(&mut Verdict::default(), &plain, &report("")), "plain image rejected");
+        assert!(runtime_policy(&mut Verdict::default(), &kiosk, &report(&digest.to_uppercase())), "approved kiosk rejected");
+        assert!(!runtime_policy(&mut Verdict::default(), &plain, &report(&digest)), "unapproved kiosk accepted");
+        assert!(!runtime_policy(&mut Verdict::default(), &kiosk, &report("")), "missing kiosk accepted");
+        assert!(!runtime_policy(&mut Verdict::default(), &kiosk, &report(&"cd".repeat(32))), "different kiosk accepted");
     }
 
     #[test]

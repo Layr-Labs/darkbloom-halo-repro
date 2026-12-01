@@ -22,8 +22,6 @@ MemoryDenyWriteExecute=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/run/dbnode-engine /run/dbnode-control
-# GridLive feed for the optional display kiosk (atomic tmp + rename).
-ReadWritePaths=-/run/darkbloom/display
 ProtectHome=yes
 InaccessiblePaths=/run/nodeos/host
 PrivateTmp=yes
