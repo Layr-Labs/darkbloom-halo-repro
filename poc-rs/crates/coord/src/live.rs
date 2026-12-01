@@ -75,18 +75,20 @@ pub(crate) fn build(st: &State, started: &GoTime, own_provider: Option<String>, 
             let mut serving: Vec<&Job> =
                 st.jobs.values().filter(|j| j.provider_id == p.id && j.session_id == p.session_id && !j.finished()).collect();
             serving.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+            let fresh = ps.telemetry.as_ref().filter(|(_, at)| now_ms.saturating_sub(ms(at)) <= GPU_FRESH_MS);
             wire::LiveProvider {
                 id: p.id.clone(),
                 device: device_label(&p.device_id),
                 leased,
                 joined_ms: if leased { ps.lease_since.as_ref().map(ms) } else { None },
                 models: p.hello.models.iter().map(|m| m.id.clone()).collect(),
-                gpu: ps.telemetry.as_ref().filter(|(_, at)| now_ms.saturating_sub(ms(at)) <= GPU_FRESH_MS).map(|(t, at)| wire::LiveGpu {
+                gpu: fresh.map(|(t, at)| wire::LiveGpu {
                     busy_pct: t.gpu_busy_pct,
                     mem_used_bytes: t.mem_used_bytes,
                     mem_total_bytes: t.mem_total_bytes,
                     at_ms: ms(at),
                 }),
+                display: fresh.and_then(|(t, _)| Some(wire::LiveDisplay { connected: t.display_connected?, lit: t.display_lit? })),
                 last_tok_s: ps.last_text_usage.and_then(|(tokens, gpu_ms)| (gpu_ms > 0).then(|| tokens as f64 * 1000.0 / gpu_ms as f64)),
                 serving: serving.into_iter().map(|j| j.id.clone()).collect(),
             }
@@ -346,6 +348,8 @@ mod tests {
                     gpu_busy_pct: Some(87),
                     mem_used_bytes: Some(1),
                     mem_total_bytes: Some(2),
+                    display_connected: Some(true),
+                    display_lit: Some(true),
                 },
                 now,
             )),
@@ -407,13 +411,14 @@ mod tests {
             serde_json::json!({"requests":3,"delivered":1,"failed":1,"in_flight":1,"prompt_tokens":4,"completion_tokens":30,"billed_micro_usd":0})
         );
         let p = &v["providers"][0];
-        assert_eq!(keys(p), set(&["id", "device", "leased", "joined_ms", "models", "gpu", "last_tok_s", "serving"]));
+        assert_eq!(keys(p), set(&["id", "device", "leased", "joined_ms", "models", "gpu", "display", "last_tok_s", "serving"]));
         assert_eq!((p["id"].as_str(), p["leased"].as_bool()), (Some("prov-1"), Some(true)));
         assert!(p["device"].as_str().unwrap().starts_with("pluton-"), "{p}");
         assert!(p["joined_ms"].is_i64());
         assert_eq!(p["models"], serde_json::json!(["model-a"]));
         assert_eq!(keys(&p["gpu"]), set(&["busy_pct", "mem_used_bytes", "mem_total_bytes", "at_ms"]));
         assert_eq!(p["gpu"]["busy_pct"], 87);
+        assert_eq!(p["display"], serde_json::json!({"connected": true, "lit": true}));
         assert_eq!(p["last_tok_s"], 30.0);
         assert_eq!(p["serving"], serde_json::json!(["job-queued"]));
         let jobs = v["jobs"].as_array().unwrap();
@@ -516,6 +521,17 @@ mod tests {
         let snap = build(&st, &GoTime::now_utc(), None, &later);
         let p = &snap.providers[0];
         assert_eq!(p.gpu, None, "telemetry older than 10 s shown");
+        assert_eq!(p.display, None, "monitor state older than 10 s shown");
+        // Telemetry without monitor fields (a card with no readable
+        // connector) gives a null display but keeps the GPU figures.
+        let t = &mut st.conns.get_mut(&1).unwrap().1.telemetry.as_mut().unwrap().0;
+        (t.display_connected, t.display_lit) = (None, None);
+        let p = build(&st, &GoTime::now_utc(), None, &GoTime::now_utc()).providers.remove(0);
+        assert_eq!((p.gpu.map(|g| g.busy_pct), p.display), (Some(Some(87)), None));
+        let t = &mut st.conns.get_mut(&1).unwrap().1.telemetry.as_mut().unwrap().0;
+        (t.display_connected, t.display_lit) = (Some(true), Some(false));
+        let p = build(&st, &GoTime::now_utc(), None, &GoTime::now_utc()).providers.remove(0);
+        assert_eq!(p.display, Some(wire::LiveDisplay { connected: true, lit: false }));
         st.conns.get_mut(&1).unwrap().1.last_text_usage = None;
         // An expired lease shows no join time.
         let much_later = GoTime::now_utc().add(chrono::Duration::minutes(5));
@@ -532,6 +548,9 @@ mod tests {
         assert_eq!(t.gpu_busy_pct, Some(0));
         assert!(sane_telemetry(b"{not json").is_none());
         assert!(sane_telemetry(br#"{"type":"telemetry","gpu_busy_pct":"busy"}"#).is_none());
+        let t = sane_telemetry(br#"{"type":"telemetry","display_connected":true,"display_lit":false}"#).unwrap();
+        assert_eq!((t.display_connected, t.display_lit), (Some(true), Some(false)));
+        assert!(sane_telemetry(br#"{"type":"telemetry","display_lit":"yes"}"#).is_none());
     }
 
     #[tokio::test]

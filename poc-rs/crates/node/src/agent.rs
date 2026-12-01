@@ -505,7 +505,7 @@ impl Session {
         Ok(())
     }
 
-    /// Sends GPU telemetry every [`TELEMETRY_INTERVAL`] until the session
+    /// Sends GPU and monitor telemetry every [`TELEMETRY_INTERVAL`] until the session
     /// ends. A report that cannot be queued at once is dropped.
     fn start_telemetry(self: Arc<Self>) {
         let token = self.token.clone();
@@ -517,7 +517,7 @@ impl Session {
                     () = token.cancelled() => return,
                     _ = tick.tick() => {}
                 }
-                if let Some(t) = crate::live::read_gpu(Path::new(crate::live::DRM_CLASS)) {
+                if let Some(t) = crate::live::read_telemetry(Path::new(crate::live::DRM_CLASS)) {
                     self.try_send(&t);
                 }
             }

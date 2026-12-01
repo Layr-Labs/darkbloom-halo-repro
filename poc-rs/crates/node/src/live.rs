@@ -1,5 +1,5 @@
-//! Display support for the booth screen: GPU telemetry read from amdgpu
-//! sysfs, and the coordinator's live snapshot written for the local kiosk
+//! Display support for the booth screen: GPU and monitor telemetry read
+//! from amdgpu sysfs, and the coordinator's live snapshot written for the local kiosk
 //! page. Display data only: nothing here changes what the agent serves.
 
 use db_wire as wire;
@@ -22,36 +22,66 @@ fn read_i64(path: &Path) -> Option<i64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// The PCI device of the first `cardN` whose driver is amdgpu.
-fn amdgpu_device(drm: &Path) -> Option<PathBuf> {
+/// The first `cardN` whose driver is amdgpu: its name and PCI device.
+fn amdgpu_card(drm: &Path) -> Option<(String, PathBuf)> {
     let is_card = |name: &str| name.strip_prefix("card").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    let mut cards: Vec<PathBuf> = std::fs::read_dir(drm)
+    let mut cards: Vec<(String, PathBuf)> = std::fs::read_dir(drm)
         .ok()?
         .filter_map(Result::ok)
-        .filter(|e| e.file_name().to_str().is_some_and(is_card))
-        .map(|e| e.path().join("device"))
+        .filter_map(|e| e.file_name().to_str().filter(|n| is_card(n)).map(|n| (n.to_owned(), e.path().join("device"))))
         .collect();
     cards.sort();
-    let amdgpu = |dev: &PathBuf| std::fs::read_link(dev.join("driver")).ok().is_some_and(|d| d.file_name().is_some_and(|n| n == "amdgpu"));
+    let amdgpu = |(_, dev): &(String, PathBuf)| {
+        std::fs::read_link(dev.join("driver")).ok().is_some_and(|d| d.file_name().is_some_and(|n| n == "amdgpu"))
+    };
     cards.into_iter().find(amdgpu)
 }
 
-/// Reads GPU load and memory under `drm` (normally [`DRM_CLASS`]). Memory
-/// is VRAM plus GTT, as the Halo has unified memory. Absent files are left
-/// out; `None` when there is no amdgpu card or it exposes none of them.
-pub fn read_gpu(drm: &Path) -> Option<wire::Telemetry> {
-    let dev = amdgpu_device(drm)?;
+fn read_word(path: &Path) -> Option<String> {
+    Some(std::fs::read_to_string(path).ok()?.trim().to_owned())
+}
+
+/// The monitor state of `card`'s connectors (`<card>-<type>-<n>` under
+/// `drm`): whether any has `status` `connected`, and whether any of those
+/// has `enabled` `enabled` (a CRTC drives it, so a mode was set). `None`
+/// when no connector status is readable.
+fn read_display(drm: &Path, card: &str) -> Option<(bool, bool)> {
+    let prefix = format!("{card}-");
+    let (mut readable, mut connected, mut lit) = (false, false, false);
+    for e in std::fs::read_dir(drm).ok()?.filter_map(Result::ok) {
+        if !e.file_name().to_str().is_some_and(|n| n.len() > prefix.len() && n.starts_with(&prefix)) {
+            continue;
+        }
+        let Some(status) = read_word(&e.path().join("status")) else { continue };
+        readable = true;
+        if status == "connected" {
+            connected = true;
+            lit |= read_word(&e.path().join("enabled")).is_some_and(|v| v == "enabled");
+        }
+    }
+    readable.then_some((connected, lit))
+}
+
+/// Reads GPU load, memory and monitor state of the amdgpu card under `drm`
+/// (normally [`DRM_CLASS`]). Memory is VRAM plus GTT, as the Halo has
+/// unified memory. Absent files are left out; `None` when there is no
+/// amdgpu card or it exposes none of them.
+pub fn read_telemetry(drm: &Path) -> Option<wire::Telemetry> {
+    let (card, dev) = amdgpu_card(drm)?;
     let sum = |a: &str, b: &str| match (read_i64(&dev.join(a)), read_i64(&dev.join(b))) {
         (None, None) => None,
         (x, y) => Some(x.unwrap_or(0).saturating_add(y.unwrap_or(0))),
     };
+    let display = read_display(drm, &card);
     let t = wire::Telemetry {
         msg_type: wire::msg::TELEMETRY.to_owned(),
         gpu_busy_pct: read_i64(&dev.join("gpu_busy_percent")),
         mem_used_bytes: sum("mem_info_vram_used", "mem_info_gtt_used"),
         mem_total_bytes: sum("mem_info_vram_total", "mem_info_gtt_total"),
+        display_connected: display.map(|(c, _)| c),
+        display_lit: display.map(|(_, l)| l),
     };
-    (t.gpu_busy_pct.is_some() || t.mem_used_bytes.is_some() || t.mem_total_bytes.is_some()).then_some(t)
+    (t.gpu_busy_pct.is_some() || t.mem_used_bytes.is_some() || t.mem_total_bytes.is_some() || display.is_some()).then_some(t)
 }
 
 /// The kiosk's `live.json`.
@@ -149,12 +179,12 @@ mod tests {
     #[test]
     fn telemetry_from_the_amdgpu_card() {
         let drm = scratch("drm");
-        assert_eq!(read_gpu(&drm), None, "no card");
+        assert_eq!(read_telemetry(&drm), None, "no card");
         // A connector entry and another vendor's card are skipped.
         card(&drm, "card0", "i915", &[("gpu_busy_percent", "99")]);
         card(&drm, "card0-eDP-1", "amdgpu", &[("gpu_busy_percent", "98")]);
         card(&drm, "card1", "amdgpu", &[]);
-        assert_eq!(read_gpu(&drm), None, "an amdgpu card without counters");
+        assert_eq!(read_telemetry(&drm), None, "an amdgpu card without counters");
         let dev = drm.join("card1/device");
         for (f, v) in [
             ("gpu_busy_percent", "87"),
@@ -165,16 +195,63 @@ mod tests {
         ] {
             std::fs::write(dev.join(f), format!("{v}\n")).unwrap();
         }
-        let t = read_gpu(&drm).unwrap();
+        let t = read_telemetry(&drm).unwrap();
         assert_eq!(t.msg_type, "telemetry");
         assert_eq!((t.gpu_busy_pct, t.mem_used_bytes, t.mem_total_bytes), (Some(87), Some(120), Some(3000)));
         // Absent or unreadable fields are left out.
         std::fs::remove_file(dev.join("mem_info_gtt_used")).unwrap();
         std::fs::remove_file(dev.join("mem_info_gtt_total")).unwrap();
         std::fs::write(dev.join("gpu_busy_percent"), "n/a\n").unwrap();
-        let t = read_gpu(&drm).unwrap();
+        let t = read_telemetry(&drm).unwrap();
         assert_eq!((t.gpu_busy_pct, t.mem_used_bytes, t.mem_total_bytes), (None, Some(100), Some(1000)));
         assert_eq!(String::from_utf8(wire::marshal(&t).unwrap()).unwrap(), r#"{"type":"telemetry","mem_used_bytes":100,"mem_total_bytes":1000}"#);
+        std::fs::remove_dir_all(&drm).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn connector(drm: &Path, name: &str, status: &str, enabled: Option<&str>) {
+        let dir = drm.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("status"), format!("{status}\n")).unwrap();
+        if let Some(e) = enabled {
+            std::fs::write(dir.join("enabled"), format!("{e}\n")).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn monitor_state_from_the_amdgpu_connectors() {
+        let drm = scratch("drm-display");
+        card(&drm, "card0", "i915", &[]);
+        card(&drm, "card1", "amdgpu", &[]);
+        // Another card's lit monitor and a card named card10 never count.
+        connector(&drm, "card0-HDMI-A-1", "connected", Some("enabled"));
+        connector(&drm, "card10-DP-1", "connected", Some("enabled"));
+        assert_eq!(read_telemetry(&drm), None, "no readable amdgpu connector and no counters");
+        // A connector without a status file is unreadable.
+        std::fs::create_dir_all(drm.join("card1-Writeback-1")).unwrap();
+        assert_eq!(read_telemetry(&drm), None);
+
+        connector(&drm, "card1-DP-1", "disconnected", Some("disabled"));
+        let t = read_telemetry(&drm).unwrap();
+        assert_eq!((t.gpu_busy_pct, t.display_connected, t.display_lit), (None, Some(false), Some(false)));
+        assert_eq!(
+            String::from_utf8(wire::marshal(&t).unwrap()).unwrap(),
+            r#"{"type":"telemetry","display_connected":false,"display_lit":false}"#
+        );
+
+        // Connected, but no mode set yet (the kiosk has not started).
+        connector(&drm, "card1-DP-3", "connected", Some("disabled"));
+        let t = read_telemetry(&drm).unwrap();
+        assert_eq!((t.display_connected, t.display_lit), (Some(true), Some(false)));
+        // A disconnected connector that reports enabled does not light it.
+        connector(&drm, "card1-DP-1", "disconnected", Some("enabled"));
+        assert_eq!(read_telemetry(&drm).unwrap().display_lit, Some(false));
+        // The kiosk set a mode on the connected monitor.
+        connector(&drm, "card1-DP-3", "connected", Some("enabled"));
+        std::fs::write(drm.join("card1/device/gpu_busy_percent"), "5\n").unwrap();
+        let t = read_telemetry(&drm).unwrap();
+        assert_eq!((t.gpu_busy_pct, t.display_connected, t.display_lit), (Some(5), Some(true), Some(true)));
         std::fs::remove_dir_all(&drm).unwrap();
     }
 

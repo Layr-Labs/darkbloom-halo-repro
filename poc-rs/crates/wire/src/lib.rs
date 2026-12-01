@@ -1017,9 +1017,10 @@ pub struct JobStatus {
     pub chunks: i64,
 }
 
-/// GPU load and memory from the provider's amdgpu sysfs, sent every 2 s
-/// after the first lease. Display data only: it never changes admission,
-/// routing or billing. A field the device does not expose is left out.
+/// GPU load, memory and monitor state from the provider's amdgpu sysfs,
+/// sent every 2 s after the first lease. Display data only: it never changes
+/// admission, routing or billing. A field the device does not expose is left
+/// out.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Telemetry {
@@ -1035,6 +1036,15 @@ pub struct Telemetry {
     /// VRAM plus GTT size.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mem_total_bytes: Option<i64>,
+    /// Whether a connector of the amdgpu card has a monitor (`status` is
+    /// `connected`). Absent when no connector is readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_connected: Option<bool>,
+    /// Whether a connected connector is driven by a CRTC (`enabled` is
+    /// `enabled`): something set a mode on the monitor. Absent with
+    /// [`Self::display_connected`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_lit: Option<bool>,
 }
 
 /// The live feed snapshot version.
@@ -1101,6 +1111,8 @@ pub struct LiveProvider {
     pub models: Vec<String>,
     /// Its latest telemetry, if fresh.
     pub gpu: Option<LiveGpu>,
+    /// Its monitor state from the same telemetry, if fresh and reported.
+    pub display: Option<LiveDisplay>,
     /// Generated tokens per GPU second from its latest verified text receipt.
     pub last_tok_s: Option<f64>,
     /// IDs of its unfinished jobs.
@@ -1119,6 +1131,16 @@ pub struct LiveGpu {
     pub mem_total_bytes: Option<i64>,
     /// Receive time.
     pub at_ms: i64,
+}
+
+/// A provider's monitor state from its latest [`Telemetry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveDisplay {
+    /// A monitor is connected to the amdgpu card.
+    pub connected: bool,
+    /// A connected monitor has a mode set (the kiosk lit it).
+    pub lit: bool,
 }
 
 /// A job on the live feed (metadata only).
@@ -1402,11 +1424,20 @@ mod tests {
 
     #[test]
     fn telemetry_and_live_shapes() {
-        let t = Telemetry { msg_type: msg::TELEMETRY.to_owned(), gpu_busy_pct: Some(87), mem_used_bytes: Some(5), mem_total_bytes: Some(9) };
+        let t = Telemetry {
+            msg_type: msg::TELEMETRY.to_owned(),
+            gpu_busy_pct: Some(87),
+            mem_used_bytes: Some(5),
+            mem_total_bytes: Some(9),
+            display_connected: Some(true),
+            display_lit: Some(false),
+        };
         assert_eq!(
             String::from_utf8(marshal(&t).unwrap()).unwrap(),
-            r#"{"type":"telemetry","gpu_busy_pct":87,"mem_used_bytes":5,"mem_total_bytes":9}"#
+            r#"{"type":"telemetry","gpu_busy_pct":87,"mem_used_bytes":5,"mem_total_bytes":9,"display_connected":true,"display_lit":false}"#
         );
+        let back: Telemetry = db_gojson::from_slice(marshal(&t).unwrap().as_slice()).unwrap();
+        assert_eq!(back, t);
         // Fields a device does not expose are left out, and parse back as absent.
         let partial = Telemetry { msg_type: msg::TELEMETRY.to_owned(), gpu_busy_pct: Some(3), ..Telemetry::default() };
         assert_eq!(String::from_utf8(marshal(&partial).unwrap()).unwrap(), r#"{"type":"telemetry","gpu_busy_pct":3}"#);
@@ -1426,7 +1457,7 @@ mod tests {
         let live = Live { msg_type: msg::LIVE.to_owned(), snapshot: snap.clone() };
         let text = String::from_utf8(marshal(&live).unwrap()).unwrap();
         assert!(text.starts_with(r#"{"type":"live","snapshot":{"v":1,"now_ms":2,"started_ms":1,"own_provider":null,"totals":{"requests":1,"#), "{text}");
-        assert!(text.contains(r#""gpu":null,"last_tok_s":null,"serving":[]"#), "{text}");
+        assert!(text.contains(r#""gpu":null,"display":null,"last_tok_s":null,"serving":[]"#), "{text}");
         assert!(text.contains(r#""started_ms":null,"finished_ms":null"#), "{text}");
         let back: Live = db_gojson::from_slice(text.as_bytes()).unwrap();
         assert_eq!(back.snapshot, snap);

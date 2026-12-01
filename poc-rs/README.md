@@ -50,9 +50,15 @@ finished jobs. Every time is in unix milliseconds on the coordinator clock.
 
 After its first lease, `dbnode` sends a `telemetry` frame every 2 s. It reads
 `gpu_busy_percent` and VRAM plus GTT memory from the amdgpu card in
-`/sys/class/drm`, and leaves out values that the card does not expose. The
-coordinator keeps the latest report per connection. This data never changes
-admission, routing or billing.
+`/sys/class/drm`, and leaves out values that the card does not expose. It
+also reads the card's connectors (`cardN-*/status` and `enabled`):
+`display_connected` is true when a monitor is connected, and `display_lit` is
+true when a connected monitor has a mode set, for example by the kiosk. The
+coordinator keeps the latest report per connection and shows the monitor state
+as `providers[].display` (`{"connected", "lit"}`, or `null` when the Halo did
+not report it). Node OS has no shell, so `display.lit` is the signal that the
+kiosk lit the monitor. It does not prove what the page shows. This data never
+changes admission, routing or billing.
 
 ## Local source checks
 
