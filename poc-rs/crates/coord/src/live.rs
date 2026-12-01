@@ -53,6 +53,7 @@ pub(crate) fn sane_telemetry(data: &[u8]) -> Option<wire::Telemetry> {
     for word in [&mut t.kiosk_result, &mut t.kiosk_exit_code, &mut t.kiosk_substate] {
         *word = word.take().filter(|v| systemd_word(v));
     }
+    t.display_node = t.display_node.filter(|v| wire::drm_node_name(v));
     // Kiosk-written text: the same bound and filter the agent applies.
     t.kiosk_stderr_tail = t.kiosk_stderr_tail.map(|s| wire::kiosk_stderr_tail(s.as_bytes()));
     Some(t)
@@ -112,6 +113,7 @@ pub(crate) fn build(st: &State, started: &GoTime, own_provider: Option<String>, 
                         kiosk_exit_status: t.kiosk_exit_status,
                         kiosk_substate: t.kiosk_substate.clone(),
                         display_device_active: t.display_device_active,
+                        display_node: t.display_node.clone(),
                         kiosk_stderr_tail: t.kiosk_stderr_tail.clone(),
                     })
                 }),
@@ -450,7 +452,7 @@ mod tests {
             p["display"],
             serde_json::json!({"connected": true, "lit": true, "kiosk_active": null, "kiosk_restarts": null,
                 "kiosk_result": null, "kiosk_exit_code": null, "kiosk_exit_status": null, "kiosk_substate": null,
-                "display_device_active": null, "kiosk_stderr_tail": null})
+                "display_device_active": null, "display_node": null, "kiosk_stderr_tail": null})
         );
         assert_eq!(p["last_tok_s"], 30.0);
         assert_eq!(p["serving"], serde_json::json!(["job-queued"]));
@@ -571,6 +573,7 @@ mod tests {
         (t.kiosk_result, t.kiosk_exit_code, t.kiosk_exit_status) = (Some("exit-code".to_owned()), Some("exited".to_owned()), Some(159));
         (t.kiosk_substate, t.display_device_active) = (Some("auto-restart".to_owned()), Some(true));
         t.kiosk_stderr_tail = Some("[render/allocator] Failed to create allocator\n".to_owned());
+        t.display_node = Some("card0".to_owned());
         let p = build(&st, &GoTime::now_utc(), None, &GoTime::now_utc()).providers.remove(0);
         assert_eq!(
             p.display,
@@ -584,6 +587,7 @@ mod tests {
                 kiosk_exit_status: Some(159),
                 kiosk_substate: Some("auto-restart".to_owned()),
                 display_device_active: Some(true),
+                display_node: Some("card0".to_owned()),
                 kiosk_stderr_tail: Some("[render/allocator] Failed to create allocator\n".to_owned()),
             })
         );
@@ -626,6 +630,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!((t.kiosk_result, t.kiosk_exit_code, t.kiosk_exit_status, t.kiosk_substate), (None, None, None, None));
+        // The display node is a DRM kernel name or nothing.
+        for (node, kept) in [("card0", true), ("renderD128", true), ("card", false), ("card0;x", false), ("../card0", false)] {
+            let t = sane_telemetry(format!(r#"{{"type":"telemetry","display_node":"{node}"}}"#).as_bytes()).unwrap();
+            assert_eq!(t.display_node.is_some(), kept, "{node}");
+        }
         // The kiosk's stderr tail is bounded and filtered again on arrival.
         let long = format!(r#"{{"type":"telemetry","kiosk_stderr_tail":"{}\u001b[1mend\r\n"}}"#, "y".repeat(3000));
         let t = sane_telemetry(long.as_bytes()).unwrap();

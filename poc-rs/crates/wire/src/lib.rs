@@ -1073,6 +1073,10 @@ pub struct Telemetry {
     /// to, is active. Kiosk images only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_device_active: Option<bool>,
+    /// The display node's kernel name (`card0`), from its device unit. The
+    /// kiosk binds the node at `/dev/dri/card0`. Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_node: Option<String>,
     /// The end of the kiosk's stderr since its last start (cage's and cog's
     /// error messages), at most [`KIOSK_STDERR_MAX`] bytes of printable
     /// ASCII and newlines ([`kiosk_stderr_tail`]). Kiosk-written text.
@@ -1090,6 +1094,14 @@ pub const KIOSK_STDERR_MAX: usize = 1024;
 pub fn kiosk_stderr_tail(text: &[u8]) -> String {
     let start = text.len().saturating_sub(KIOSK_STDERR_MAX);
     text.get(start..).unwrap_or_default().iter().filter(|b| b.is_ascii_graphic() || **b == b' ' || **b == b'\n').map(|b| char::from(*b)).collect()
+}
+
+/// Whether `name` is a DRM node's kernel name (`card0`, `renderD128`): the
+/// only form [`Telemetry::display_node`] takes, on both sides of the wire.
+pub fn drm_node_name(name: &str) -> bool {
+    ["card", "renderD"]
+        .iter()
+        .any(|p| name.strip_prefix(p).is_some_and(|n| (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())))
 }
 
 /// The live feed snapshot version.
@@ -1201,6 +1213,8 @@ pub struct LiveDisplay {
     pub kiosk_substate: Option<String>,
     /// The display node's device unit is active; `null` on images without the kiosk.
     pub display_device_active: Option<bool>,
+    /// The display node's kernel name (`card0`); `null` on images without the kiosk.
+    pub display_node: Option<String>,
     /// The end of the kiosk's stderr (kiosk-written, bounded and filtered by
     /// [`kiosk_stderr_tail`]); `null` on images without the kiosk.
     pub kiosk_stderr_tail: Option<String>,
@@ -1501,6 +1515,7 @@ mod tests {
             kiosk_exit_status: Some(159),
             kiosk_substate: Some("auto-restart".to_owned()),
             display_device_active: Some(true),
+            display_node: Some("card0".to_owned()),
             kiosk_stderr_tail: Some("[backend/drm] no outputs\n".to_owned()),
         };
         assert_eq!(
@@ -1509,7 +1524,7 @@ mod tests {
                 r#"{"type":"telemetry","gpu_busy_pct":87,"mem_used_bytes":5,"mem_total_bytes":9,"display_connected":true,"#,
                 r#""display_lit":false,"kiosk_active":false,"kiosk_restarts":2,"kiosk_result":"exit-code","#,
                 r#""kiosk_exit_code":"exited","kiosk_exit_status":159,"kiosk_substate":"auto-restart","display_device_active":true,"#,
-                r#""kiosk_stderr_tail":"[backend/drm] no outputs\n"}"#
+                r#""display_node":"card0","kiosk_stderr_tail":"[backend/drm] no outputs\n"}"#
             )
         );
         let back: Telemetry = db_gojson::from_slice(marshal(&t).unwrap().as_slice()).unwrap();
@@ -1544,7 +1559,7 @@ mod tests {
             concat!(
                 r#"{"connected":true,"lit":true,"kiosk_active":null,"kiosk_restarts":null,"kiosk_result":null,"#,
                 r#""kiosk_exit_code":null,"kiosk_exit_status":null,"kiosk_substate":null,"display_device_active":null,"#,
-                r#""kiosk_stderr_tail":null}"#
+                r#""display_node":null,"kiosk_stderr_tail":null}"#
             )
         );
         let kiosk = LiveDisplay {
@@ -1562,7 +1577,7 @@ mod tests {
             concat!(
                 r#"{"connected":true,"lit":true,"kiosk_active":false,"kiosk_restarts":3,"kiosk_result":"signal","#,
                 r#""kiosk_exit_code":"killed","kiosk_exit_status":31,"kiosk_substate":"auto-restart","display_device_active":true,"#,
-                r#""kiosk_stderr_tail":null}"#
+                r#""display_node":null,"kiosk_stderr_tail":null}"#
             )
         );
         // Kiosk text keeps only its last KIOSK_STDERR_MAX bytes of printable ASCII and newlines.
@@ -1572,6 +1587,9 @@ mod tests {
         assert_eq!(tail.len(), KIOSK_STDERR_MAX);
         assert!(tail.ends_with("tail\n"));
         assert_eq!(kiosk_stderr_tail(b""), "");
+        for (name, ok) in [("card0", true), ("card12", true), ("renderD128", true), ("card", false), ("card0000", false), ("cardx", false), ("dri/card0", false)] {
+            assert_eq!(drm_node_name(name), ok, "{name}");
+        }
     }
 
     #[test]

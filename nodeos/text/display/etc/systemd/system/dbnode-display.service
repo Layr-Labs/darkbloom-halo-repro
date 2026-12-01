@@ -20,9 +20,13 @@ UMask=0077
 # Bind sources are host paths; destinations are inside the tree.
 RootDirectory=/usr/lib/darkbloom/kiosk-root
 BindReadOnlyPaths=/usr/share/darkbloom/display /run/darkbloom/display
-# The one display node, under a real node path: libseat's noop backend opens
-# it with O_NOFOLLOW, so it cannot be a symlink.
-BindPaths=/dev/darkbloom-display:/dev/dri/display
+# The one display node, at its kernel name: libdrm tells a primary node from a
+# render node only by access("/dev/dri/card<minor>"), and wlroots' dumb
+# allocator refuses a node it cannot classify. A bind-mounted node is not a
+# symlink, so libseat's noop backend (O_NOFOLLOW) opens it. This assumes the
+# amdgpu card is card0, the Halo's only DRM card; dbnode reports the real name
+# as display_node (nodeos/text/README.md, kiosk troubleshooting).
+BindPaths=/dev/darkbloom-display:/dev/dri/card0
 # Runtime state lives in the private /tmp.
 Environment=HOME=/tmp XDG_RUNTIME_DIR=/tmp TMPDIR=/tmp
 Environment=XDG_CACHE_HOME=/tmp/cache XDG_DATA_HOME=/tmp/data XDG_CONFIG_HOME=/tmp/config
@@ -30,7 +34,7 @@ Environment=XDG_CACHE_HOME=/tmp/cache XDG_DATA_HOME=/tmp/data XDG_CONFIG_HOME=/t
 # opener (libseat noop backend: no seat manager, no VT handling). Only the DRM
 # backend is loaded: no libinput backend, so no keyboard, pointer or touch
 # device is opened.
-Environment=LIBSEAT_BACKEND=noop WLR_BACKENDS=drm WLR_DRM_DEVICES=/dev/dri/display
+Environment=LIBSEAT_BACKEND=noop WLR_BACKENDS=drm WLR_DRM_DEVICES=/dev/dri/card0
 # Software rendering only. The compositor and WebKit submit no GPU work, so the
 # engine stays the only GPU client (amdgpu enforce_isolation serializes all GPU
 # clients and runs the cleaner shader between them).

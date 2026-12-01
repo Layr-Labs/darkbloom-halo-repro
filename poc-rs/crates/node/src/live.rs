@@ -202,21 +202,45 @@ async fn systemctl_show(unit: &str, properties: &str) -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
-/// The kiosk unit's state, read-only from systemd, and whether the display
-/// node's device unit it binds to is active (`None` if it names none).
+/// The display node's device unit as systemd reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DisplayDevice {
+    /// `ActiveState` is `active`.
+    pub active: Option<bool>,
+    /// The node's kernel name (`card0`): the last part of `SysFSPath`. The
+    /// kiosk binds the node at `/dev/dri/card0`, so another name means the
+    /// kiosk cannot use it.
+    pub node: Option<String>,
+}
+
+/// Parses `systemctl show --property=ActiveState,SysFSPath` output.
+pub fn parse_display_device(text: &str) -> DisplayDevice {
+    let mut device = DisplayDevice::default();
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("ActiveState", v)) => device.active = Some(v.trim() == "active"),
+            Some(("SysFSPath", v)) => {
+                device.node = v.trim().rsplit('/').next().filter(|n| wire::drm_node_name(n)).map(str::to_owned);
+            }
+            _ => {}
+        }
+    }
+    device
+}
+
+/// The kiosk unit's state, read-only from systemd, and the state of the
+/// display node's device unit it binds to (`None` if it names none).
 /// `None` when the query fails or times out.
-pub async fn read_kiosk(unit: &str) -> Option<(KioskState, Option<bool>)> {
+pub async fn read_kiosk(unit: &str) -> Option<(KioskState, Option<DisplayDevice>)> {
     if !valid_unit(unit) {
         return None;
     }
     let state = parse_kiosk_state(&systemctl_show(unit, KIOSK_PROPERTIES).await?)?;
-    let device_active = match state.device.as_deref() {
-        Some(device) => systemctl_show(device, "--property=ActiveState")
-            .await
-            .and_then(|text| text.lines().find_map(|l| l.strip_prefix("ActiveState=").map(|v| v.trim() == "active"))),
+    let device = match state.device.as_deref() {
+        Some(device) => systemctl_show(device, "--property=ActiveState,SysFSPath").await.map(|t| parse_display_device(&t)),
         None => None,
     };
-    Some((state, device_active))
+    Some((state, device))
 }
 
 /// The end of the kiosk's stderr file (`StandardError=truncate:` of the kiosk
@@ -389,6 +413,19 @@ mod tests {
         assert!(tail.len() <= db_wire::KIOSK_STDERR_MAX);
         assert!(tail.ends_with("Failed to create allocator\n"), "{tail:?}");
         assert!(!tail.contains("start") && !tail.contains('\r'));
+    }
+
+    #[test]
+    fn display_device_names_its_kernel_node() {
+        let d = parse_display_device(
+            "ActiveState=active\nSysFSPath=/sys/devices/pci0000:00/0000:00:08.1/0000:c2:00.0/drm/card0\n",
+        );
+        assert_eq!(d, DisplayDevice { active: Some(true), node: Some("card0".to_owned()) });
+        let d = parse_display_device("SysFSPath=/sys/devices/x/drm/card1\nActiveState=inactive\n");
+        assert_eq!((d.active, d.node.as_deref()), (Some(false), Some("card1")));
+        assert_eq!(parse_display_device("ActiveState=active\nSysFSPath=\n").node, None);
+        assert_eq!(parse_display_device("SysFSPath=/sys/devices/x/not a node\n").node, None);
+        assert_eq!(parse_display_device("SysFSPath=/sys/devices/x/card01234\n").node, None);
     }
 
     #[tokio::test]

@@ -59,7 +59,7 @@ true when a connected monitor has a mode set, by the kiosk or by the kernel
 console. On kiosk images (`-display-unit`) it adds `kiosk_active` (the kiosk
 unit's `ActiveState` is `active`), `kiosk_restarts` (`NRestarts`), and the
 diagnostics `kiosk_result`, `kiosk_exit_code`, `kiosk_exit_status`,
-`kiosk_substate`, `display_device_active` and `kiosk_stderr_tail` (see the
+`kiosk_substate`, `display_device_active`, `display_node` and `kiosk_stderr_tail` (see the
 [text image README](../nodeos/text/README.md) to read them). The coordinator
 keeps systemd state words and 8-bit statuses only, keeps the latest report per
 connection and shows them as `providers[].display` (`connected`, `lit` and the

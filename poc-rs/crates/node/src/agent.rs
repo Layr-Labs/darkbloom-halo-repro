@@ -527,7 +527,7 @@ impl Session {
                 }
                 let mut report = crate::live::read_telemetry(Path::new(crate::live::DRM_CLASS));
                 if let Some(unit) = self.agent.cfg.display_unit.as_deref()
-                    && let Some((kiosk, device_active)) = crate::live::read_kiosk(unit).await
+                    && let Some((kiosk, device)) = crate::live::read_kiosk(unit).await
                 {
                     let t = report.get_or_insert_with(|| wire::Telemetry {
                         msg_type: wire::msg::TELEMETRY.to_owned(),
@@ -536,7 +536,8 @@ impl Session {
                     (t.kiosk_active, t.kiosk_restarts) = (Some(kiosk.active), Some(kiosk.restarts));
                     (t.kiosk_result, t.kiosk_substate) = (kiosk.result, kiosk.substate);
                     (t.kiosk_exit_code, t.kiosk_exit_status) = (kiosk.exit_code, kiosk.exit_status);
-                    t.display_device_active = device_active;
+                    (t.display_device_active, t.display_node) =
+                        device.map_or((None, None), |d| (d.active, d.node));
                     t.kiosk_stderr_tail = self.agent.cfg.display_stderr.as_deref().and_then(crate::live::read_stderr_tail);
                 }
                 if let Some(t) = report {

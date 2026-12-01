@@ -396,7 +396,7 @@ class ImageCheckTests(unittest.TestCase):
 
 ENVIRONMENT = {
     "HOME=/tmp", "XDG_RUNTIME_DIR=/tmp", "TMPDIR=/tmp", "XDG_CACHE_HOME=/tmp/cache", "XDG_DATA_HOME=/tmp/data",
-    "XDG_CONFIG_HOME=/tmp/config", "LIBSEAT_BACKEND=noop", "WLR_BACKENDS=drm", "WLR_DRM_DEVICES=/dev/dri/display",
+    "XDG_CONFIG_HOME=/tmp/config", "LIBSEAT_BACKEND=noop", "WLR_BACKENDS=drm", "WLR_DRM_DEVICES=/dev/dri/card0",
     "WLR_RENDERER=pixman", "LIBGL_ALWAYS_SOFTWARE=1", "WEBKIT_SKIA_ENABLE_CPU_RENDERING=1", "JSC_useJIT=false",
     "JSC_useWasm=false", "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1", "GST_REGISTRY_FORK=no",
     "GSETTINGS_BACKEND=memory", "COG_PLATFORM_WL_VIEW_FULLSCREEN=1",
@@ -441,7 +441,11 @@ class KioskUnitTests(unittest.TestCase):
         self.assertEqual(source, "/dev/" + symlink)
         self.assertIn(f"/dev/{symlink} rw", self.service["DeviceAllow"])
         self.assertIn(f"WLR_DRM_DEVICES={destination}", words(self.service["Environment"]))
-        self.assertTrue(destination.startswith("/dev/dri/"))
+        # libdrm classifies the node by access("/dev/dri/card<minor>"), so the
+        # node must sit at its kernel name (card0 on the Halo), the only name.
+        self.assertEqual(destination, "/dev/dri/card0")
+        unit_text = (UNITS / KIOSK_UNIT).read_text()
+        self.assertNotIn("/dev/dri/display", unit_text)
 
     def test_stderr_goes_to_the_file_dbnode_reads_outside_the_kiosk_view(self):
         # systemd opens the file on the host, as root, before RootDirectory=;

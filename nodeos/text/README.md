@@ -123,7 +123,19 @@ telemetry, read-only from systemd, and the booth feed shows it as
 | `kiosk_exit_code` | `ExecMainCode` | How cage last ended: `exited`, `killed` or `dumped`. |
 | `kiosk_exit_status` | `ExecMainStatus` | With `exited` the exit status, with `killed` or `dumped` the signal number. |
 | `display_device_active` | the display node's device unit `ActiveState` | `false`: udev has not named the card node, so the kiosk cannot start. |
+| `display_node` | the device unit's `SysFSPath` | The card node's kernel name. The kiosk expects `card0` (see below). |
 | `kiosk_stderr_tail` | the unit's `StandardError=` file | The last 1024 bytes cage and cog wrote to stderr since the last start (printable ASCII only): wlroots and WebKit name their errors here. |
+
+The kiosk binds the card node into its private `/dev` at its kernel name,
+`/dev/dri/card0`, because libdrm tells a primary node from a render node only
+by the name `/dev/dri/card<minor>`, and wlroots refuses a node it cannot
+classify ("Cannot use DRM dumb buffers with non-primary DRM FD"). The Halo has
+one DRM card, so the unit names `card0`. If `display_node` is another name, the
+kiosk cannot start: change `BindPaths=` and `WLR_DRM_DEVICES=` in
+`display/etc/systemd/system/dbnode-display.service` and `kiosk BindPaths` in
+`display/grants.allow` to that name. The general form, not built, is a
+template unit instantiated per kernel name by the udev rule
+(`ENV{SYSTEMD_WANTS}+="dbnode-display@%k.service"`).
 
 Read `kiosk_exit_code` and `kiosk_exit_status` together:
 

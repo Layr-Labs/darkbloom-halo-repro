@@ -27,7 +27,7 @@
 # identity is an `identity` line below.
 kiosk CapabilityBoundingSet
 kiosk RootDirectory /usr/lib/darkbloom/kiosk-root
-kiosk BindPaths /dev/darkbloom-display:/dev/dri/display
+kiosk BindPaths /dev/darkbloom-display:/dev/dri/card0
 kiosk BindReadOnlyPaths /usr/share/darkbloom/display
 kiosk BindReadOnlyPaths /run/darkbloom/display
 kiosk TemporaryFileSystem /dev/shm:mode=1777
