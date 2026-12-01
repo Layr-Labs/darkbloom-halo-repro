@@ -1,20 +1,29 @@
 # Kiosk grants: the one checked-in list of what the display kiosk holds.
 #
-# tests/test_display_kiosk.py reads the kiosk unit with its drop-ins, every
-# udev rule that can match the DRM card node, the device access of every unit
-# in the image source, every group membership, and this package list. It fails
-# on any grant that is not on a line here, and on any line here that the image
-# no longer grants. scripts/kiosk-root.py builds the kiosk root tree from
-# exactly the `package` lines. A new grant therefore means a reviewed change
-# to this file.
+# Two checks read it, with the same rules (scripts/kiosk_grants.py):
+# - tests/test_display_kiosk.py, over the image source in this repository: the
+#   kiosk unit with its drop-ins, the identity, device access and guarded path
+#   settings of every unit of every type, every udev rule a DRM card node can
+#   reach, every tmpfiles line that names a guarded object, every group
+#   membership and the package list;
+# - scripts/check-image-grants.py, run by build.sh on the built root file
+#   system: the same for what Debian packages ship (`package-*` lines) and the
+#   final /etc/group.
+# Both fail on any grant that is not on a line here, and on any line here that
+# the image no longer grants. scripts/kiosk-root.py builds the kiosk root tree
+# from exactly the `package` lines. A new grant is a reviewed change to this file.
+#
+# Guarded objects: /dev/dri, the display node /dev/darkbloom-display, /dev/char,
+# the feed directory /run/darkbloom/display, the page /usr/share/darkbloom/display,
+# the kiosk tree /usr/lib/darkbloom/kiosk-root, and their parents /run/darkbloom,
+# /usr/share/darkbloom and /usr/lib/darkbloom.
 #
 # Format: KIND FIELDS... ; text after # is a comment.
 
 # --- The kiosk unit (dbnode-display.service), grant-bearing settings -------
 # The confinement settings (PrivateDevices=, PrivateNetwork=, NoExecPaths=+/ ...)
-# are fixed by the test itself; they remove access and grant nothing.
-kiosk User dbdisplay
-kiosk Group dbdisplay
+# are fixed by kiosk_grants.FIXED; they remove access and grant nothing. Its
+# identity is an `identity` line below.
 kiosk CapabilityBoundingSet
 kiosk RootDirectory /usr/lib/darkbloom/kiosk-root
 kiosk BindPaths /dev/darkbloom-display:/dev/dri/display
@@ -55,26 +64,65 @@ policy dbnode-gpu.service auto  # root, waits for /dev/kfd and the render node; 
 policy emergency.service auto  # reboots
 policy rescue.service auto  # reboots
 policy nodeos-return.service auto  # reboots
+# Shipped by the systemd package (root daemons; only the grants that cover the
+# card node are checked in the built image). logind would open a card node only
+# for a login session, and Node OS has no login.
+package-device systemd-journald.service char-* rw
+package-device systemd-logind.service char-drm rw
+package-device systemd-networkd.service char-* rw
+
+# --- Path settings that name a guarded object (all units but the kiosk) ----
+path dbnode.service ReadWritePaths /run/darkbloom/display  # 30-display.conf: dbnode writes the feed
+path dbnode-boot-health.service RuntimeDirectory darkbloom  # /run/darkbloom: the boot census
+path dbnode-boot-health.service ReadWritePaths /run/darkbloom
+
+# --- tmpfiles lines that name a guarded object ------------------------------
+tmpfiles darkbloom-display.conf d /run/darkbloom 0750 root dbnode - -
+tmpfiles darkbloom-display.conf d /run/darkbloom/display 2750 dbnode dbdisplay - -
 
 # --- The DRM card node (udev) ----------------------------------------------
-# Assignments of every rule in the image source that can match an amdgpu card
-# node. Upstream rules that also match it: 50-udev-default.rules GROUP="video"
-# (no effect: MODE:="0600" gives the group no access), 70-uaccess.rules
-# TAG+="uaccess" (removed here before 73-seat-late.rules acts on it) and
-# 71-seat.rules TAG+="seat" TAG+="master-of-seat" (logind bookkeeping, no access).
+# Every rule line a card node can reach (GOTO and LABEL followed) that sets an
+# owner, group, mode, tag, symlink, program or security label.
 udev 72-darkbloom-display.rules OWNER:="dbdisplay" MODE:="0600" TAG-="uaccess" TAG+="systemd" SYMLINK+="darkbloom-display"
+# Shipped by the udev and systemd packages. MODE:="0600" above leaves the video
+# group no access; the uaccess tag is removed before 73-seat-late.rules runs the
+# uaccess builtin; the rest are names, logind seat tags and module loading.
+package-udev 50-udev-default.rules GROUP="video"
+package-udev 50-udev-default.rules RUN+="$env{REMOVE_CMD}"
+package-udev 60-drm.rules SYMLINK+="dri/by-path/$env{ID_PATH}-card"
+package-udev 60-drm.rules SYMLINK+="dri/by-path/$env{ID_PATH_WITH_USB_REVISION}-card"
+package-udev 60-fido-id.rules TAG+="security-device"
+package-udev 70-uaccess.rules TAG+="uaccess"
+package-udev 71-seat.rules TAG+="seat"
+package-udev 71-seat.rules TAG+="master-of-seat"
+package-udev 71-seat.rules TAG+="seat" TAG+="master-of-seat"
+package-udev 73-seat-late.rules TAG+="$env{ID_SEAT}"
+package-udev 73-seat-late.rules RUN{builtin}+="uaccess"
+package-udev 80-drivers.rules RUN{builtin}+="kmod load"
+package-udev 99-systemd.rules TAG+="systemd"
 
 # --- Users, primary groups and supplementary groups --------------------------
+# user NAME PRIMARY and member NAME GROUP: the Containerfile's useradd lines
+# (and, in the built image, every membership in /etc/group). identity UNIT
+# USER GROUP SUPPLEMENTARY: every service's User=, Group= and
+# SupplementaryGroups= ("-": unset, so root and its own group).
 user dbnode dbnode
 user dbengine dbjobs
 user dbdisplay dbdisplay
 member dbnode tss
 member dbnode dbjobs
 member dbengine render
-unit-groups dbnode.service tss dbjobs
-unit-groups dbnode-llama.service render
-unit-groups darkbloom-sealed-wifi.service tss
-unit-groups darkbloom-offline-calibration.service tss
+identity dbnode-display.service dbdisplay dbdisplay -
+identity dbnode.service dbnode dbnode tss,dbjobs
+identity dbnode-llama.service dbengine dbjobs render
+identity dbnode-engine.service root dbnode -
+identity dbnode-boot-health.service root dbnode -
+identity darkbloom-sealed-wifi.service - - tss
+identity darkbloom-offline-calibration.service - - tss
+identity dbnode-gpu.service - - -
+identity emergency.service - - -
+identity rescue.service - - -
+identity nodeos-return.service - - -
 
 # --- The kiosk root tree: Debian trixie packages, exact versions ------------
 # The closure of cage and cog (Depends and Pre-Depends, no Recommends) minus

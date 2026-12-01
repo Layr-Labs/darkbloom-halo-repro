@@ -1,26 +1,29 @@
 """Static invariants of the optional display kiosk, and staging fixtures.
 
 No compositor, browser, GPU or image build runs here. One check owns the proof
-of the kiosk's reach: GrantsTests compares every grant the image source makes
-(the kiosk unit with drop-ins, every udev rule that can match the DRM card node,
-the device access of every unit, every group membership and the kiosk root
-package list) with the checked-in display/grants.allow, and fails on any
-difference in either direction. The other classes keep the confinement
-settings, ordering and staging from silently regressing, and prove that an
-image built without the page has no kiosk file.
+of the kiosk's reach: GrantsTests reads every grant the repository's image
+source makes, with the same rules (scripts/kiosk_grants.py) that the image-build
+check (scripts/check-image-grants.py) applies to the built root file system, and
+compares them with display/grants.allow in both directions: the kiosk unit with
+drop-ins, the identity, device access and guarded path settings of every unit of
+every type, every udev rule line a DRM card node can reach, every tmpfiles line
+that names a guarded object, every group membership and the kiosk tree's package
+list. The other classes keep the confinement settings, ordering and staging from
+silently regressing, and prove that an image built without the page has no kiosk
+file.
 """
-import fnmatch
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -28,11 +31,9 @@ ROOT = Path(__file__).resolve().parents[3]
 TEXT = ROOT / "nodeos/text"
 DISPLAY = TEXT / "display"
 UNITS = DISPLAY / "etc/systemd/system"
-STAGE = TEXT / "scripts/stage-display.py"
-KIOSK_ROOT_SCRIPT = TEXT / "scripts/kiosk-root.py"
+SCRIPTS = TEXT / "scripts"
+STAGE = SCRIPTS / "stage-display.py"
 ALLOW = DISPLAY / "grants.allow"
-UNIT_DIRS = (ROOT / "nodeos/rootfs/etc/systemd/system", TEXT / "rootfs/etc/systemd/system", UNITS)
-RULE_DIRS = (ROOT / "nodeos/rootfs/etc/udev/rules.d", TEXT / "rootfs/etc/udev/rules.d", DISPLAY / "etc/udev/rules.d")
 KIOSK_UNIT = "dbnode-display.service"
 KIOSK_RULE = "72-darkbloom-display.rules"
 KIOSK_TREE = "/usr/lib/darkbloom/kiosk-root"
@@ -41,131 +42,99 @@ KIOSK_FILES = ("etc/systemd/system/dbnode-display.service",
                "etc/systemd/system/dbnode.service.d/30-display.conf", "etc/tmpfiles.d/darkbloom-display.conf",
                "etc/udev/rules.d/72-darkbloom-display.rules", "usr/share/darkbloom/display",
                "usr/share/darkbloom/display-assets.sha256")
-
-SPEC = importlib.util.spec_from_file_location("kiosk_root", KIOSK_ROOT_SCRIPT)
-KIOSK_ROOT = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(KIOSK_ROOT)
+SOURCE_KINDS = ("kiosk", "policy", "device", "identity", "path", "udev", "tmpfiles")
 
 
-def parse(text):
-    """Return {section: {key: [values]}} for unit text, joining continuations."""
-    sections, current, pending = {}, None, ""
-    for raw in text.splitlines():
-        line = pending + raw.strip()
-        if line.endswith("\\"):
-            pending = line[:-1] + " "
-            continue
-        pending = ""
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("["):
-            current = sections.setdefault(line.strip("[]"), {})
-            continue
-        key, _, value = line.partition("=")
-        current.setdefault(key, []).append(value)
-    return sections
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def unit(path):
-    return parse(Path(path).read_text())
+KIOSK_ROOT = load("kiosk_root", SCRIPTS / "kiosk-root.py")
+KG = load("kiosk_grants", SCRIPTS / "kiosk_grants.py")
+CHECK = load("check_image_grants", SCRIPTS / "check-image-grants.py")
+
+
+class SourceView:
+    """The image root as the repository builds it: later roots are COPYed later."""
+
+    def __init__(self, roots):
+        self.roots = roots
+
+    def entries(self, directory):
+        found = {}
+        for root in self.roots:
+            base = root / directory
+            if base.is_dir():
+                for entry in base.iterdir():
+                    found[entry.name] = "dir" if entry.is_dir() else "link" if entry.is_symlink() else "file"
+        return found
+
+    def read(self, path):
+        for root in reversed(self.roots):
+            if (root / path).is_file():
+                return (root / path).read_text()
+        raise FileNotFoundError(path)
+
+
+class DictView:
+    """A small image root from {path: text}; a value of None is a symlink."""
+
+    def __init__(self, files):
+        self.files = files
+
+    def entries(self, directory):
+        found = {}
+        for path, text in self.files.items():
+            if path.startswith(directory + "/"):
+                first, _, rest = path[len(directory) + 1:].partition("/")
+                found[first] = "dir" if rest else "link" if text is None else "file"
+        return found
+
+    def read(self, path):
+        return self.files[path]
+
+
+VIEW = NO_ASSETS_VIEW = None
+_STAGED = None
+
+
+def setUpModule():
+    """Stage a kiosk image's generated files once, as build.sh does."""
+    global VIEW, NO_ASSETS_VIEW, _STAGED
+    _STAGED = tempfile.TemporaryDirectory(prefix="display-source-")
+    base = Path(_STAGED.name)
+    (base / "assets").mkdir()
+    (base / "assets/index.html").write_text("<!doctype html>\n")
+    subprocess.run([sys.executable, "-I", str(STAGE), str(base / "assets"), str(TEXT), str(base / "generated"),
+                    str(base / "record.json"), str(base / "manifest"), str(base / "kiosk")], check=True)
+    plain = [ROOT / "nodeos/rootfs", TEXT / "rootfs"]
+    VIEW = SourceView(plain + [base / "generated"])
+    NO_ASSETS_VIEW = SourceView(plain)
+
+
+def tearDownModule():
+    _STAGED.cleanup()
+
+
+def allow():
+    return KG.allow_rows(ALLOW.read_text())
+
+
+def kinds(rows, wanted):
+    return {r for r in rows if r[0] in wanted}
 
 
 def words(values):
     return {w for v in values for w in v.split()}
 
 
-def drop_in_dirs(name):
-    """systemd.unit(5) drop-in directories for NAME: type-wide, dash prefixes, then the unit."""
-    stem, _, kind = name.rpartition(".")
-    parts = stem.split("-")
-    names = [f"{kind}.d"] + [f"{'-'.join(parts[:i])}-.{kind}.d" for i in range(1, len(parts))] + [f"{name}.d"]
-    return [d / n for n in names for d in UNIT_DIRS]
+def unit(path):
+    return KG.parse(Path(path).read_text())
 
 
-def effective(name, extra_drop_ins=()):
-    """The unit with every drop-in applied; an empty assignment resets a list."""
-    (base,) = [d / name for d in UNIT_DIRS if (d / name).is_file()]
-    files = [base] + sorted((f for d in drop_in_dirs(name) if d.is_dir() for f in d.glob("*.conf")),
-                            key=lambda f: f.name) + list(extra_drop_ins)
-    merged = {}
-    for f in files:
-        for section, keys in parse(f.read_text()).items():
-            target = merged.setdefault(section, {})
-            for key, values in keys.items():
-                for value in values:
-                    if value == "":
-                        target[key] = []
-                    else:
-                        target.setdefault(key, []).append(value)
-    return merged
-
-
-def all_units():
-    return sorted({p.name for d in UNIT_DIRS if d.is_dir() for p in d.glob("*.service")})
-
-
-def allow_lines(kind):
-    rows = []
-    for raw in ALLOW.read_text().splitlines():
-        line = raw.split("#", 1)[0].split()
-        if line and line[0] == kind:
-            rows.append(tuple(line[1:]))
-    return rows
-
-
-def generated_drop_ins():
-    """{unit: [drop-in path]} that stage-display.py writes for a kiosk image."""
-    temp = tempfile.TemporaryDirectory(prefix="display-drop-ins-")
-    base = Path(temp.name)
-    (base / "assets").mkdir()
-    (base / "assets/index.html").write_text("<!doctype html>\n")
-    subprocess.run([sys.executable, "-I", str(STAGE), str(base / "assets"), str(TEXT), str(base / "gen"),
-                    str(base / "record.json"), str(base / "manifest"), str(base / "kiosk")], check=True)
-    found = {}
-    for f in (base / "gen/etc/systemd/system").glob("*.d/*.conf"):
-        found.setdefault(f.parent.name[:-2], []).append(f)
-    return temp, found
-
-
-# --- udev ---------------------------------------------------------------
-TOKEN = re.compile(r'([A-Z_]+)(\{[^}]*\})?\s*(==|!=|\+=|-=|:=|=)\s*"([^"]*)"')
-
-
-def rules(path):
-    text = path.read_text().replace("\\\n", " ")
-    for line in text.splitlines():
-        line = line.strip()
-        if line and not line.startswith("#"):
-            yield TOKEN.findall(line)
-
-
-def udev_match(pattern, value):
-    return any(fnmatch.fnmatchcase(value, alt) for alt in pattern.split("|"))
-
-
-def can_match_card(tokens):
-    """False only when a rule's SUBSYSTEM= or KERNEL= match excludes an amdgpu card node."""
-    for key, attr, op, value in tokens:
-        if op not in ("==", "!="):
-            continue
-        want = {"SUBSYSTEM": "drm", "KERNEL": "card1"}.get(key)
-        if want is not None and udev_match(value, want) != (op == "=="):
-            return False
-    return True
-
-
-def card_rule_grants():
-    found = []
-    for directory in RULE_DIRS:
-        for path in sorted(directory.glob("*.rules")) if directory.is_dir() else ():
-            for tokens in rules(path):
-                assigns = sorted(f'{k}{a}{op}"{v}"' for k, a, op, v in tokens if op not in ("==", "!="))
-                if assigns and can_match_card(tokens):
-                    found.append((path.name, *assigns))
-    return found
-
-
-# --- groups -------------------------------------------------------------
 def containerfile_users():
     users, members = set(), set()
     for line in (TEXT / "Containerfile").read_text().splitlines():
@@ -174,92 +143,83 @@ def containerfile_users():
         argv = [a for a in line.split("useradd", 1)[1].split(";")[0].split("&&")[0].split() if a != "\\"]
         name = argv[-1]
         primary = name if "--user-group" in argv else argv[argv.index("--gid") + 1]
-        users.add((name, primary))
+        users.add(("user", name, primary))
         if "--groups" in argv:
-            members |= {(name, g) for g in argv[argv.index("--groups") + 1].split(",")}
+            members |= {("member", name, g) for g in argv[argv.index("--groups") + 1].split(",")}
     return users, members
 
 
-# --- devices ------------------------------------------------------------
-def device_grants(name, extra=()):
-    s = effective(name, extra).get("Service", {})
-    policy = (s.get("DevicePolicy") or [""])[-1]
-    if not policy:
-        policy = "closed" if (s.get("PrivateDevices") or ["no"])[-1] == "yes" else "auto"
-    devices = {tuple(v.split()) for v in s.get("DeviceAllow", [])}
-    if policy != "auto" or devices:
-        if (s.get("ProtectClock") or ["no"])[-1] == "yes":
-            devices.add(("char-rtc", "r"))
-        if any(k in s for k in ("LoadCredentialEncrypted", "SetCredentialEncrypted")):
-            devices.add(("char-tpm", "rw"))
-        if any(k in s for k in ("RootImage", "MountImages")):
-            devices.add(("/dev/loop-control", "rw"))
-    return policy, devices
+def source_rows(view):
+    rows, errors = KG.unit_rows(view)
+    rows |= KG.udev_rows(view) | KG.tmpfiles_rows(view)
+    # build.sh's only generated device grant: the ESP, in tpm-sealed images.
+    build = (TEXT / "build.sh").read_text()
+    (line,) = [l for l in build.splitlines() if "DeviceAllow=" in l]
+    assert "darkbloom-offline-calibration.service.d/20-device.conf" in line, line
+    assert "DeviceAllow=%s rw\\n' \"$esp_device\"" in line, line
+    rows.add(("device", "darkbloom-offline-calibration.service", "ESP_DEVICE", "rw"))
+    return rows, errors
 
 
 class GrantsTests(unittest.TestCase):
     """The one check: every grant in the image source is on grants.allow, and nothing else."""
 
-    @classmethod
-    def setUpClass(cls):
-        cls.temp, cls.generated = generated_drop_ins()
+    def test_source_grants_are_exactly_the_allowlist(self):
+        rows, errors = source_rows(VIEW)
+        self.assertEqual(errors, [])
+        self.assertEqual(KG.compare(rows, kinds(allow(), SOURCE_KINDS), "source"), [])
 
-    @classmethod
-    def tearDownClass(cls):
-        cls.temp.cleanup()
-
-    def test_kiosk_unit_grants_are_exactly_the_allowlist(self):
-        s = effective(KIOSK_UNIT)["Service"]
-        unknown = set(s) - set(GRANT_KEYS) - set(FIXED) - NEUTRAL
-        self.assertEqual(unknown, set(), "unreviewed directive in the kiosk unit")
-        granted = set()
-        for key in GRANT_KEYS:
-            if key in s:
-                tokens = [t for v in s[key] for t in v.split()]
-                granted |= {(key, t) for t in tokens} if tokens else {(key, "")}
-        listed = {(k, (v[0] if v else "")) for k, *v in allow_lines("kiosk")}
-        self.assertEqual(granted, listed)
-
-    def test_kiosk_confinement_is_fixed(self):
-        s = effective(KIOSK_UNIT)["Service"]
-        for key, value in FIXED.items():
-            self.assertEqual(s.get(key), value, key)
-
-    def test_every_unit_device_access_is_on_the_allowlist(self):
-        policies, devices = set(), set()
-        for name in all_units():
-            policy, granted = device_grants(name, self.generated.get(name, ()))
-            policies.add((name, policy))
-            devices |= {(name, *d) for d in granted}
-        build = (TEXT / "build.sh").read_text()
-        (line,) = [l for l in build.splitlines() if "DeviceAllow=" in l]
-        self.assertIn("darkbloom-offline-calibration.service.d/20-device.conf", line)
-        self.assertIn("DeviceAllow=%s rw\\n' \"$esp_device\"", line)
-        devices.add(("darkbloom-offline-calibration.service", "ESP_DEVICE", "rw"))
-        self.assertEqual(policies, set(allow_lines("policy")))
-        self.assertEqual(devices, set(allow_lines("device")))
-
-    def test_no_unit_grants_a_device_class(self):
-        for name in all_units():
-            _, granted = device_grants(name, self.generated.get(name, ()))
-            for spec, _ in granted:
-                self.assertFalse(spec.startswith(("char-", "block-")), (name, spec))
-
-    def test_card_node_udev_rules_are_exactly_the_allowlist(self):
-        listed = {(row[0], *sorted(row[1:])) for row in allow_lines("udev")}
-        self.assertEqual(set(card_rule_grants()), listed)
+    def test_image_without_the_page_has_exactly_the_non_kiosk_grants(self):
+        rows, errors = source_rows(NO_ASSETS_VIEW)
+        self.assertEqual(errors, [])
+        expected = {r for r in kinds(allow(), SOURCE_KINDS) if r[0] != "kiosk" and not KG.is_kiosk_only(r)}
+        self.assertEqual(KG.compare(rows, expected, "no-assets source"), [])
 
     def test_group_memberships_are_exactly_the_allowlist(self):
         users, members = containerfile_users()
-        self.assertEqual(users, set(allow_lines("user")))
-        self.assertEqual(members, set(allow_lines("member")))
-        unit_groups = {(n, *s["SupplementaryGroups"][-1].split()) for n in all_units()
-                       for s in [effective(n, self.generated.get(n, ())).get("Service", {})]
-                       if s.get("SupplementaryGroups")}
-        self.assertEqual(unit_groups, set(allow_lines("unit-groups")))
+        self.assertEqual(users, kinds(allow(), ("user",)))
+        self.assertEqual(members, kinds(allow(), ("member",)))
         for tool in ("usermod", "gpasswd", "adduser", "groupmems"):
             for path in (TEXT / "Containerfile", TEXT / "build.sh"):
                 self.assertNotIn(tool, path.read_text(), (tool, path))
+
+    def test_every_unit_type_and_drop_in_is_read(self):
+        names = KG.unit_names(VIEW)
+        self.assertIn("nodeos-return.timer", names)
+        self.assertIn("dbnode.service", names)
+        view = DictView({
+            "etc/systemd/system/a.socket": "[Socket]\nDeviceAllow=char-drm rw\n",
+            "etc/systemd/system/b.mount": "[Mount]\nWhat=/dev/dri/card0\nWhere=/mnt/x\n",
+            "usr/lib/systemd/system/c.path": "[Path]\nPathExists=/run/darkbloom/display/live.json\n",
+            "etc/systemd/system/d.device.d/x.conf": "[Unit]\nDescription=x\n",
+            "etc/systemd/system/e.service.d/10-x.conf": "[Service]\nSupplementaryGroups=video\n",
+            "etc/systemd/system/service.d/90-all.conf": "[Service]\nDeviceAllow=/dev/dri/card1 rw\n",
+            "usr/lib/systemd/system/f.service": "[Service]\nUser=nobody\n",
+            "etc/systemd/system/f.service": None,
+        })
+        self.assertEqual(KG.unit_names(view), ["a.socket", "b.mount", "c.path", "d.device", "e.service"])
+        rows, _ = KG.unit_rows(view)
+        self.assertIn(("device", "a.socket", "char-drm", "rw"), rows)
+        self.assertIn(("path", "b.mount", "What", "/dev/dri/card0"), rows)
+        self.assertIn(("path", "c.path", "PathExists", "/run/darkbloom/display/live.json"), rows)
+        self.assertIn(("identity", "e.service", "-", "-", "video"), rows)
+        self.assertIn(("device", "e.service", "/dev/dri/card1", "rw"), rows)  # type-wide drop-in
+        self.assertFalse([r for r in rows if r[1] == "f.service"])  # masked in /etc
+        card, _ = KG.unit_rows(view, card_only=True)
+        self.assertEqual({r for r in card if r[0] == "device"},
+                         {("device", "a.socket", "char-drm", "rw"), ("device", "e.service", "/dev/dri/card1", "rw")})
+
+    def test_no_unit_grants_a_device_class(self):
+        rows, _ = source_rows(VIEW)
+        for row in kinds(rows, ("device",)):
+            self.assertFalse(row[2].startswith(("char-", "block-")), row)
+
+    def test_package_rows_name_no_repository_file(self):
+        repository = set(KG.unit_names(VIEW)) | set(KG.overlay(VIEW, KG.RULE_DIRS)) | set(KG.overlay(VIEW, KG.TMPFILES_DIRS))
+        for row in allow():
+            if row[0].startswith("package-") and row[0] != "package":
+                self.assertIn(row[0], ("package-device", "package-udev", "package-path", "package-tmpfiles"), row)
+                self.assertNotIn(row[1], repository, row)
 
     def test_kiosk_tree_is_the_listed_packages(self):
         packages, excluded = KIOSK_ROOT.parse_allow(ALLOW.read_text())
@@ -270,34 +230,154 @@ class GrantsTests(unittest.TestCase):
         source = (TEXT / "Containerfile").read_text()
         stage = source.split("FROM ${BASE} AS kiosk-root", 1)[1].split("\nFROM ${BASE}\n", 1)[0]
         self.assertIn("python3 -I /kiosk-build/kiosk-root.py /kiosk-build/grants.allow /out", stage)
-        # The script imports tempfile, which python3-minimal does not ship.
-        self.assertIn("import tempfile", (TEXT / "scripts/kiosk-root.py").read_text())
-        self.assertIn("--no-install-recommends ca-certificates python3 ;;", stage)
-        self.assertNotIn("python3-minimal", stage)
         self.assertIn('test -z "$(getcap -r /out)"', stage)
         self.assertEqual(source.count("COPY --from=kiosk-root"), 1)
         self.assertIn("COPY --from=kiosk-root /out/ /\n", source)
 
 
-GRANT_KEYS = ("User", "Group", "SupplementaryGroups", "DynamicUser", "CapabilityBoundingSet", "AmbientCapabilities",
-              "RootDirectory", "RootImage", "MountImages", "BindPaths", "BindReadOnlyPaths", "ReadWritePaths",
-              "TemporaryFileSystem", "ExecPaths", "RestrictAddressFamilies", "RuntimeDirectory", "StateDirectory",
-              "CacheDirectory", "LogsDirectory", "ConfigurationDirectory", "LoadCredential", "ImportCredential",
-              "SetCredential", "JoinsNamespaceOf", "NetworkNamespacePath", "IPCNamespacePath", "IPAddressAllow")
-FIXED = {
-    "NoNewPrivileges": ["yes"], "ProtectSystem": ["strict"], "ProtectHome": ["yes"], "PrivateTmp": ["disconnected"],
-    "PrivateDevices": ["yes"], "DevicePolicy": ["strict"], "PrivateNetwork": ["yes"], "PrivateIPC": ["yes"],
-    "PrivatePIDs": ["yes"], "IPAddressDeny": ["any"], "NoExecPaths": ["+/"], "ProtectKernelTunables": ["yes"],
-    "ProtectKernelModules": ["yes"], "ProtectKernelLogs": ["yes"], "ProtectControlGroups": ["strict"],
-    "ProtectHostname": ["yes"], "ProtectProc": ["invisible"], "LockPersonality": ["yes"],
-    "RestrictRealtime": ["yes"], "RestrictSUIDSGID": ["yes"], "RestrictNamespaces": ["yes"],
-    "SystemCallArchitectures": ["native"],
-    "SystemCallFilter": ["@system-service", "~@debug @mount @module @raw-io @reboot @swap @clock"],
-    "StandardOutput": ["null"], "StandardError": ["null"], "KillMode": ["control-group"], "UMask": ["0077"],
-    "LimitCORE": ["0"],
-}
-NEUTRAL = {"Environment", "UnsetEnvironment", "ExecStart", "Restart", "RestartSec", "TimeoutStopSec", "Nice",
-           "CPUWeight", "MemoryMax", "DeviceAllow"}
+class GrantRulesTests(unittest.TestCase):
+    """The reading rules themselves, on small fixtures."""
+
+    def test_any_card_minor_matches(self):
+        for pattern, op, expected in (("card0", "==", None), ("card[0-9]*", "==", True), ("card*", "==", True),
+                                      ("c*", "==", True), ("*", "==", True), ("card17|card3", "==", None),
+                                      ("renderD*", "==", False), ("renderD*", "!=", True), ("card0", "!=", None),
+                                      ("tty[0-9]*", "==", False)):
+            with self.subTest(pattern=pattern, op=op):
+                self.assertEqual(KG.card_verdict([("KERNEL", "", op, pattern)]), expected)
+        self.assertFalse(KG.card_verdict([("SUBSYSTEM", "", "==", "pci")]))
+        self.assertTrue(KG.card_verdict([("SUBSYSTEM", "", "!=", "block|ubi")]))
+        self.assertIsNone(KG.card_verdict([("SUBSYSTEM", "", "==", "drm"), ("DRIVERS", "", "==", "amdgpu")]))
+
+    def test_udev_rules_follow_goto_and_label(self):
+        text = "\n".join([
+            'ACTION=="remove", GOTO="a_end"',
+            'KERNEL=="card0", MODE="0666"',
+            'SUBSYSTEM!="block", GOTO="a_end"',
+            'SYMLINK+="disk/by-x/$kernel"',
+            'LABEL="a_end"',
+            'SUBSYSTEM=="drm", GROUP="video"',
+            'SUBSYSTEM=="sound", GROUP="audio"',
+            'ENV{ID_X}=="1", GOTO="b_end"',
+            'TAG+="uaccess"',
+            'LABEL="b_end"',
+        ])
+        self.assertEqual(KG.card_rules(text), [['MODE="0666"'], ['GROUP="video"'], ['TAG+="uaccess"']])
+
+    def test_guarded_paths(self):
+        for value, guarded in (("/dev/dri/card0", True), ("/dev/dri", True), ("/dev/drivers", False),
+                               ("-/run/darkbloom/display/live.json", True), ("/run/darkbloom", True),
+                               ("/run/darkbloom-wifi", False), ("/run", False), ("+/usr/lib/darkbloom/kiosk-root", True),
+                               ("/usr/lib/darkbloom", True), ("/usr/lib", False), ("/x:/dev/darkbloom-display", True),
+                               ("/dev/char/226:0", True)):
+            with self.subTest(value):
+                self.assertEqual(KG.names_guarded(value), guarded)
+        self.assertTrue(KG.names_guarded("darkbloom", "/run"))
+        self.assertFalse(KG.names_guarded("darkbloom-calibration", "/run"))
+
+    def test_devices_that_cover_the_card_node(self):
+        for spec, covered in (("char-drm", True), ("char-*", True), ("char-d*", True), ("char-tty", False),
+                              ("/dev/dri/card1", True), ("/dev/dri/renderD128", False), ("/dev/darkbloom-display", True),
+                              ("/dev/char/226:1", True), ("/dev/char/226:128", False), ("block-*", False)):
+            with self.subTest(spec):
+                self.assertEqual(KG.covers_card(spec), covered)
+
+    def test_tmpfiles_lines_that_name_guarded_objects(self):
+        view = DictView({
+            "usr/lib/tmpfiles.d/a.conf": "d /run/lock 0755 root root -\nz /dev/dri/card* 0666 - - -\n",
+            "etc/tmpfiles.d/a.conf": "# overrides the package file\nZ /dev/* 0666 - - -\n",
+            f"{KG.TREE}/usr/lib/tmpfiles.d/b.conf": "d /run/darkbloom/display 0777 - - -\n",
+        })
+        self.assertEqual(KG.tmpfiles_rows(view), {("tmpfiles", "a.conf", "Z", "/dev/*", "0666", "-", "-", "-"),
+                                                  ("tmpfiles", "kiosk-root:b.conf", "d", "/run/darkbloom/display",
+                                                   "0777", "-", "-", "-")})
+
+    def test_group_file_memberships(self):
+        self.assertEqual(KG.member_rows("video:x:44:\ntss:x:990:dbnode\nrender:x:991:dbengine,other\n"),
+                         {("member", "dbnode", "tss"), ("member", "dbengine", "render"), ("member", "other", "render")})
+
+
+class ImageCheckTests(unittest.TestCase):
+    """check-image-grants.py on small image roots."""
+    ALLOW = "\n".join([
+        "device dbnode-display.service /dev/darkbloom-display rw",
+        "device dbnode-display.service /dev/null rw",
+        "policy dbnode-display.service strict",
+        "package-device systemd-logind.service char-drm rw",
+        'udev 72-darkbloom-display.rules OWNER:="dbdisplay" MODE:="0600"',
+        'package-udev 50-udev-default.rules GROUP="video"',
+        "member dbnode tss",
+        "",
+    ])
+
+    def files(self, kiosk):
+        files = {
+            "etc/group": "video:x:44:\ntss:x:990:dbnode\n",
+            "usr/lib/systemd/system/systemd-logind.service": "[Service]\nDeviceAllow=char-drm rw\nDeviceAllow=char-input rw\n",
+            "usr/lib/udev/rules.d/50-udev-default.rules": 'SUBSYSTEM=="drm", KERNEL!="renderD*", GROUP="video"\n'
+                                                         'SUBSYSTEM=="sound", GROUP="audio"\n',
+        }
+        if kiosk:
+            kiosk_unit = "\n".join(["[Service]"] + [f"{k}={v}" for k, values in KG.FIXED.items() for v in values]
+                                   + ["DeviceAllow=/dev/darkbloom-display rw", "DeviceAllow=/dev/null rw"]) + "\n"
+            files["etc/systemd/system/dbnode-display.service"] = kiosk_unit
+            files["etc/udev/rules.d/72-darkbloom-display.rules"] = ('SUBSYSTEM=="drm", KERNEL=="card[0-9]*", '
+                                                                   'OWNER:="dbdisplay", MODE:="0600"\n')
+        return files
+
+    def test_matching_images_pass_in_both_modes(self):
+        for kiosk in (True, False):
+            with self.subTest(kiosk=kiosk):
+                self.assertEqual(CHECK.check(DictView(self.files(kiosk)), self.ALLOW, kiosk), [])
+
+    def test_package_grants_outside_the_list_fail(self):
+        cases = {
+            "rule": ("usr/lib/udev/rules.d/60-x.rules", 'KERNEL=="card0", MODE="0666"\n'),
+            "unit": ("usr/lib/systemd/system/x.service", "[Service]\nDeviceAllow=char-* rw\n"),
+            "path": ("usr/lib/systemd/system/y.service", "[Service]\nBindPaths=/dev/dri\n"),
+            "tmpfiles": ("usr/lib/tmpfiles.d/z.conf", "z /dev/darkbloom-display 0666 - - -\n"),
+            "group": ("etc/group", "video:x:44:someone\ntss:x:990:dbnode\n"),
+        }
+        for label, (path, text) in cases.items():
+            with self.subTest(label):
+                files = self.files(True)
+                files[path] = text
+                errors = CHECK.check(DictView(files), self.ALLOW, True)
+                self.assertTrue(errors and all("not on grants.allow" in e for e in errors), errors)
+
+    def test_missing_and_misconfigured_grants_fail(self):
+        files = self.files(True)
+        del files["usr/lib/udev/rules.d/50-udev-default.rules"]
+        self.assertTrue(any("not granted" in e for e in CHECK.check(DictView(files), self.ALLOW, True)))
+        files = self.files(True)
+        files["etc/systemd/system/dbnode-display.service"] += "PrivateNetwork=no\n"
+        self.assertTrue(any("PrivateNetwork" in e for e in CHECK.check(DictView(files), self.ALLOW, True)))
+
+    def test_tar_view_reads_the_export(self):
+        with tempfile.TemporaryDirectory(prefix="image-tar-") as temp:
+            path = Path(temp) / "rootfs.tar"
+            with tarfile.open(path, "w") as tar:
+                for name, text in self.files(True).items():
+                    data = text.encode()
+                    info = tarfile.TarInfo("./" + name)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+                link = tarfile.TarInfo("etc/systemd/system/masked.service")
+                link.type, link.linkname = tarfile.SYMTYPE, "/dev/null"
+                tar.addfile(link)
+            view = CHECK.TarView(path)
+            self.assertEqual(view.entries("etc/systemd/system"), {"dbnode-display.service": "file", "masked.service": "link"})
+            self.assertEqual(CHECK.check(view, self.ALLOW, True), [])
+
+    def test_build_runs_the_check_on_every_image(self):
+        source = (TEXT / "build.sh").read_text()
+        rootfs = source.split("\nrootfs)\n", 1)[1].split("\n    ;;\n", 1)[0]
+        check = 'python3 -I "$PROFILE/scripts/check-image-grants.py" "$OUT/rootfs.tar" "$PROFILE/display/grants.allow" "$DISPLAY_KIOSK"'
+        self.assertEqual(rootfs.count(check), 1)
+        self.assertLess(rootfs.index('podman export -o "$OUT/rootfs.tar"'), rootfs.index(check))
+        self.assertLess(rootfs.index(check), rootfs.index("mkfs.erofs"))
+
+
 ENVIRONMENT = {
     "HOME=/tmp", "XDG_RUNTIME_DIR=/tmp", "TMPDIR=/tmp", "XDG_CACHE_HOME=/tmp/cache", "XDG_DATA_HOME=/tmp/data",
     "XDG_CONFIG_HOME=/tmp/config", "LIBSEAT_BACKEND=noop", "WLR_BACKENDS=drm", "WLR_DRM_DEVICES=/dev/dri/display",
@@ -321,7 +401,7 @@ def systemd_escape_path(path):
 
 class KioskUnitTests(unittest.TestCase):
     def setUp(self):
-        self.kiosk = effective(KIOSK_UNIT)
+        self.kiosk = KG.effective(VIEW, KIOSK_UNIT)
         self.service = self.kiosk["Service"]
 
     def test_kiosk_starts_only_with_assets_the_display_node_and_after_the_census(self):
@@ -338,7 +418,7 @@ class KioskUnitTests(unittest.TestCase):
     def test_display_node_names_agree(self):
         # udev SYMLINK -> DeviceAllow (host path, resolved by PID 1) -> BindPaths source;
         # BindPaths destination -> WLR_DRM_DEVICES (a real node, opened with O_NOFOLLOW).
-        rule = [t for t in next(rules(DISPLAY / "etc/udev/rules.d" / KIOSK_RULE))]
+        rule = next(KG.rule_lines((DISPLAY / "etc/udev/rules.d" / KIOSK_RULE).read_text()))
         (symlink,) = [v for k, a, op, v in rule if k == "SYMLINK"]
         (bind,) = self.service["BindPaths"]
         source, destination = bind.split(":")
@@ -376,9 +456,10 @@ class KioskUnitTests(unittest.TestCase):
 
     def test_old_design_is_gone(self):
         self.assertFalse((UNITS / "seatd.service").exists())
-        for name in all_units():
-            text = "\n".join(l for d in UNIT_DIRS for p in [d / name] if p.is_file()
-                             for l in p.read_text().splitlines() if not l.lstrip().startswith("#"))
+        for path in [p for d in (ROOT / "nodeos/rootfs", TEXT / "rootfs", DISPLAY) for p in d.rglob("*")
+                     if p.is_file() and "systemd" in p.parts]:
+            name = path.name
+            text = "\n".join(l for l in path.read_text().splitlines() if not l.lstrip().startswith("#"))
             self.assertNotIn("seatd", text, name)
             self.assertNotIn("char-drm", text, name)
             self.assertNotIn("char-tty", text, name)
@@ -388,15 +469,15 @@ class KioskUnitTests(unittest.TestCase):
         self.assertNotIn('"seatd=', containerfile)
         self.assertNotIn("render,video", containerfile)
         users, members = containerfile_users()
-        self.assertNotIn("video", {g for _, g in members})
-        llama = effective("dbnode-llama.service")["Service"]
+        self.assertNotIn("video", {g for _, _, g in members})
+        llama = KG.effective(VIEW, "dbnode-llama.service")["Service"]
         self.assertEqual(llama["SupplementaryGroups"], ["render"])
         self.assertEqual(sorted(llama["DeviceAllow"]), ["/dev/dri/renderD128 rw", "/dev/kfd rw"])
 
 
 class CardNodeRuleTests(unittest.TestCase):
     def test_rule_names_only_the_amdgpu_primary_node_and_is_final(self):
-        (tokens,) = list(rules(DISPLAY / "etc/udev/rules.d" / KIOSK_RULE))
+        (tokens,) = list(KG.rule_lines((DISPLAY / "etc/udev/rules.d" / KIOSK_RULE).read_text()))
         matches = {(k + a, op, v) for k, a, op, v in tokens if op in ("==", "!=")}
         self.assertEqual(matches, {("ACTION", "!=", "remove"), ("SUBSYSTEM", "==", "drm"),
                                    ("ENV{DEVTYPE}", "==", "drm_minor"), ("KERNEL", "==", "card[0-9]*"),
@@ -408,7 +489,7 @@ class CardNodeRuleTests(unittest.TestCase):
         self.assertIn(("TAG", "-=", "uaccess"), assigns)
         self.assertIn(("TAG", "+=", "systemd"), assigns)
         self.assertFalse(any(k == "GROUP" or k == "RUN" for k, _, _ in assigns))
-        self.assertFalse(udev_match("card[0-9]*", "renderD128"))
+        self.assertFalse(KG.udev_match("card[0-9]*", "renderD128"))
 
     def test_rule_runs_after_uaccess_tagging_and_before_the_uaccess_builtin(self):
         # 70-uaccess.rules adds the tag; 73-seat-late.rules runs the ACL builtin for tagged nodes.
@@ -556,6 +637,9 @@ class KernelCommandLineTests(unittest.TestCase):
         self.assertIn(f"KIOSK_CMDLINE={KIOSK_CMDLINE}\n", source)
         self.assertIn('        KIOSK_OPTION=" $KIOSK_CMDLINE"\n', source)
         self.assertIn('panic=10 quiet loglevel=4$KIOSK_OPTION" >"$OUT/options"', source)
+        # The release side (dbrelease and the verifier) uses the same string.
+        manifest = (ROOT / "poc-rs/crates/release/src/manifest.rs").read_text()
+        self.assertIn(f'pub const KIOSK_CMDLINE_FLAG: &str = "{KIOSK_CMDLINE}";', manifest)
 
     @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "x86_64",
                          "build.sh runs only on x86_64 Linux")
@@ -629,9 +713,9 @@ class StagingTests(unittest.TestCase):
         kiosk = self.base / "kiosk"
         self.assertEqual(sorted(p.name for p in kiosk.iterdir()), ["grants.allow", "kiosk-root.py"])
         self.assertEqual((kiosk / "grants.allow").read_bytes(), ALLOW.read_bytes())
-        self.assertEqual((kiosk / "kiosk-root.py").read_bytes(), KIOSK_ROOT_SCRIPT.read_bytes())
+        self.assertEqual((kiosk / "kiosk-root.py").read_bytes(), (SCRIPTS / "kiosk-root.py").read_bytes())
         base = unit(TEXT / "rootfs/etc/systemd/system/dbnode.service")["Service"]["ExecStart"][0]
-        drop_in = parse((generated / "etc/systemd/system/dbnode.service.d/30-display.conf").read_text())["Service"]
+        drop_in = KG.parse((generated / "etc/systemd/system/dbnode.service.d/30-display.conf").read_text())["Service"]
         self.assertEqual(drop_in["ExecStart"][0], "")
         self.assertEqual(drop_in["ExecStart"][1].split(), base.split() + ["-display-dir", "/run/darkbloom/display"])
         self.assertEqual(len(drop_in["ExecStart"]), 2)

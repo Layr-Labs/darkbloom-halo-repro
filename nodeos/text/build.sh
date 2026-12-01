@@ -256,6 +256,9 @@ rootfs)
     ctr=$(podman create "$ROOTFS" /bin/true)
     podman export -o "$OUT/rootfs.tar" "$ctr"
     podman rm "$ctr" >/dev/null
+    # Every display-stack grant in the built image, package-shipped ones
+    # included, must be listed in display/grants.allow.
+    python3 -I "$PROFILE/scripts/check-image-grants.py" "$OUT/rootfs.tar" "$PROFILE/display/grants.allow" "$DISPLAY_KIOSK"
     ensure_builder
     rm -f "$OUT/root.erofs"
     builder mkfs.erofs --quiet --tar=f out/root.erofs out/rootfs.tar

@@ -65,9 +65,31 @@ asset list, so the release must approve the kiosk with
 `dbrelease build -display-manifest`.
 
 `display/grants.allow` is the one list of what the kiosk holds: the kiosk
-unit's grants, the device access of every unit, the udev rule for the card
-node, all group memberships and the tree's packages. The source checks fail on
-any grant that is not on it.
+unit's grants, the identity, device access and guarded-path settings of every
+unit, the udev rules and tmpfiles lines that reach the card node, the feed, the
+page or the tree, all group memberships and the tree's packages. The source
+checks read this repository; `build.sh rootfs` reads the built root file system
+with the same rules (`scripts/check-image-grants.py`), so grants that Debian
+packages ship are checked too. Both fail on any grant that is not on the list.
+A release that approves a kiosk (`runtime.display`) also requires
+`drm_kms_helper.fbdev_emulation=0` on the measured command line.
+
+Residual risks of a kiosk image, accepted for booth use:
+
+- cage, as DRM master, can submit GPU work on the display node. No narrower
+  amdgpu grant exists; `enforce_isolation` still separates GPU clients.
+- cage and WebKit share one uid and view (WebKit's own sandbox would need user
+  namespaces). With `PrivatePIDs=yes` cage is PID 1 of the kiosk's PID
+  namespace, so when cage exits every kiosk process is killed and none remains
+  to take DRM master.
+- `AF_NETLINK` is allowed for the whole unit (wlroots needs a udev monitor),
+  inside an empty network namespace.
+- The kiosk can read all of `/sys`. Narrowing gains little: `/sys/devices` is
+  most of sysfs. This is marked for a ruling.
+- `ExecPaths=` includes `/usr/lib/x86_64-linux-gnu` inside the kiosk tree, for
+  the loader and the libraries; it also allows the helper programs there. Exec
+  of a `memfd` is not blocked. Code that can use either already runs as the
+  kiosk user.
 
 **Kiosk images serve booth or synthetic traffic only.** The kiosk adds a
 browser engine without Debian security support to the measured image, and it
