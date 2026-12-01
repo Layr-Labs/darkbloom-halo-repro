@@ -56,6 +56,12 @@ class TarView:
                         known.setdefault(child, "dir")
                 path = parent
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.tar.close()
+
     def entries(self, directory):
         return dict(self.children.get(directory, {}))
 
@@ -89,7 +95,8 @@ def check(view, allow_text, kiosk):
 def main(argv):
     if len(argv) != 4 or argv[3] not in ("0", "1"):
         raise SystemExit(__doc__)
-    errors = check(TarView(argv[1]), Path(argv[2]).read_text(), argv[3] == "1")
+    with TarView(argv[1]) as view:
+        errors = check(view, Path(argv[2]).read_text(), argv[3] == "1")
     if errors:
         raise SystemExit("display grant check failed; review and list each grant in display/grants.allow:\n  "
                          + "\n  ".join(errors))

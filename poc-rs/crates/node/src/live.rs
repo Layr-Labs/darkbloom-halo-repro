@@ -223,7 +223,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn kiosk_state_is_parsed_from_systemctl_show() {
         assert_eq!(parse_kiosk_state("NRestarts=0\nActiveState=active\n"), Some((true, 0)));
@@ -247,6 +246,7 @@ mod tests {
         assert_eq!(read_kiosk("not a unit").await, None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn telemetry_from_the_amdgpu_card() {
         let drm = scratch("drm");

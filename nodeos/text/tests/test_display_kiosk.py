@@ -250,7 +250,13 @@ class GrantRulesTests(unittest.TestCase):
                 self.assertEqual(KG.card_verdict([("KERNEL", "", op, pattern)]), expected)
         self.assertFalse(KG.card_verdict([("SUBSYSTEM", "", "==", "pci")]))
         self.assertTrue(KG.card_verdict([("SUBSYSTEM", "", "!=", "block|ubi")]))
-        self.assertIsNone(KG.card_verdict([("SUBSYSTEM", "", "==", "drm"), ("DRIVERS", "", "==", "amdgpu")]))
+        # The node is the amdgpu card node, so a parent driver of amdgpu is known;
+        # any other driver match cannot be decided.
+        self.assertTrue(KG.card_verdict([("SUBSYSTEM", "", "==", "drm"), ("DRIVERS", "", "==", "amdgpu")]))
+        self.assertIsNone(KG.card_verdict([("SUBSYSTEM", "", "==", "drm"), ("DRIVERS", "", "==", "i915")]))
+        self.assertIsNone(KG.card_verdict([("SUBSYSTEM", "", "==", "drm"), ("DRIVERS", "", "!=", "amdgpu")]))
+        self.assertFalse(KG.card_verdict([("ACTION", "", "==", "remove")]))
+        self.assertTrue(KG.card_verdict([("ACTION", "", "!=", "remove")]))
 
     def test_udev_rules_follow_goto_and_label(self):
         text = "\n".join([
@@ -374,9 +380,10 @@ class ImageCheckTests(unittest.TestCase):
                 link = tarfile.TarInfo("etc/systemd/system/masked.service")
                 link.type, link.linkname = tarfile.SYMTYPE, "/dev/null"
                 tar.addfile(link)
-            view = CHECK.TarView(path)
-            self.assertEqual(view.entries("etc/systemd/system"), {"dbnode-display.service": "file", "masked.service": "link"})
-            self.assertEqual(CHECK.check(view, self.ALLOW, True), [])
+            with CHECK.TarView(path) as view:
+                self.assertEqual(view.entries("etc/systemd/system"),
+                                 {"dbnode-display.service": "file", "masked.service": "link"})
+                self.assertEqual(CHECK.check(view, self.ALLOW, True), [])
 
     def test_build_runs_the_check_on_every_image(self):
         source = (TEXT / "build.sh").read_text()
