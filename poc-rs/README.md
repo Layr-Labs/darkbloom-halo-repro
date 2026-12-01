@@ -23,6 +23,36 @@ signs the measured UKI on the workstation with a separately enrolled boot key.
 The signer key, TLS and release keys, pairing token, Wi-Fi profile, model
 weights, event logs and generated images belong in ignored private directories.
 
+## Live booth feed
+
+The coordinator keeps a live feed for a booth screen. It holds routing
+metadata and counters only. It never holds prompts, outputs, keys, tokens,
+account IDs, session IDs or provider error text.
+
+| Endpoint | Content |
+| --- | --- |
+| `GET /v1/live` | The snapshot as JSON (version 1). No API key, like the dashboard at `/`. Not cached. |
+| `GET /live` | Redirects to `/live/`. |
+| `GET /live/` and `GET /live/{path}` | The page files from `-live-assets`. 404 with a one-line hint when the flag is not set. |
+
+The snapshot has counters since the coordinator started (requests, delivered,
+failed, in flight, tokens from verified receipts, billed micro-USD from the
+ledger), the connected providers, every unfinished job and the newest 64
+finished jobs. Every time is in unix milliseconds on the coordinator clock.
+
+| Flag | Use |
+| --- | --- |
+| `dbcoord -live-assets DIR` | Serve the page from `DIR`: `index.html` and its `.html`, `.js`, `.css`, `.json`, `.ttf`, `.woff2`, `.png` and `.svg` files. The coordinator refuses absolute paths, `..`, hidden names and symlinks that lead out of `DIR`. The page files are not in this repository. |
+| `dbcoord -live-own-provider ID` | Report `ID` as `own_provider`. |
+| `dbcoord -live-to-providers` | Send the snapshot to each connected provider every second. Each provider then sees the job metadata of all providers. Use it only for a booth. Off by default. |
+| `dbnode run -display-dir DIR` | Write each received snapshot to `DIR/live.json` (default `/run/darkbloom/display`). The agent does not create `DIR`; while it is absent, the agent writes nothing. An empty value turns this off. |
+
+After its first lease, `dbnode` sends a `telemetry` frame every 2 s. It reads
+`gpu_busy_percent` and VRAM plus GTT memory from the amdgpu card in
+`/sys/class/drm`, and leaves out values that the card does not expose. The
+coordinator keeps the latest report per connection. This data never changes
+admission, routing or billing.
+
 ## Local source checks
 
 From the repository root, run `bash tools/repro/check.sh`. For focused Rust

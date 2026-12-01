@@ -37,6 +37,8 @@ pub mod msg {
     pub const JOB_DONE: &str = "job_done";
     /// [`super::JobError`].
     pub const JOB_ERROR: &str = "job_error";
+    /// [`super::Telemetry`].
+    pub const TELEMETRY: &str = "telemetry";
     // coordinator -> provider
     /// [`super::Welcome`].
     pub const WELCOME: &str = "welcome";
@@ -52,6 +54,8 @@ pub mod msg {
     pub const JOB_CANCEL: &str = "job_cancel";
     /// [`super::ErrorMsg`].
     pub const ERROR: &str = "error";
+    /// [`super::Live`].
+    pub const LIVE: &str = "live";
 }
 
 /// Encodes a frame or API body exactly like Go's `json.Marshal`.
@@ -1013,6 +1017,150 @@ pub struct JobStatus {
     pub chunks: i64,
 }
 
+/// GPU load and memory from the provider's amdgpu sysfs, sent every 2 s
+/// after the first lease. Display data only: it never changes admission,
+/// routing or billing. A field the device does not expose is left out.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Telemetry {
+    /// [`msg::TELEMETRY`].
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    /// `gpu_busy_percent` (0..=100).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_busy_pct: Option<i64>,
+    /// VRAM plus GTT in use (the Halo has unified memory).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_used_bytes: Option<i64>,
+    /// VRAM plus GTT size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_total_bytes: Option<i64>,
+}
+
+/// The live feed snapshot version.
+pub const LIVE_VERSION: i64 = 1;
+
+/// The coordinator's live feed (`GET /v1/live`, and the [`Live`] frame).
+/// All times are unix milliseconds on the coordinator clock. It holds
+/// routing metadata and counters only: never prompts, outputs, keys,
+/// tokens, account or session IDs, or provider error text.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveSnapshot {
+    /// [`LIVE_VERSION`].
+    pub v: i64,
+    /// Coordinator time of the snapshot.
+    pub now_ms: i64,
+    /// Coordinator start.
+    pub started_ms: i64,
+    /// The provider this screen belongs to (`dbcoord -live-own-provider`).
+    pub own_provider: Option<String>,
+    /// Counters since the coordinator started.
+    pub totals: LiveTotals,
+    /// Connected providers, by ID.
+    pub providers: Vec<LiveProvider>,
+    /// Every unfinished job and the newest finished ones, newest first.
+    pub jobs: Vec<LiveJob>,
+}
+
+/// Monotonic counters since the coordinator started (`in_flight` is the
+/// difference). Tokens come only from verified receipts; the billed amount
+/// is the sum of ledger prices.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveTotals {
+    /// Jobs accepted for routing.
+    pub requests: u64,
+    /// Jobs that ended with a verified receipt.
+    pub delivered: u64,
+    /// Jobs that ended without one.
+    pub failed: u64,
+    /// Jobs not yet ended.
+    pub in_flight: u64,
+    /// Input tokens from verified text receipts.
+    pub prompt_tokens: i64,
+    /// Generated tokens from verified text receipts.
+    pub completion_tokens: i64,
+    /// Sum of ledger prices (micro-USD).
+    pub billed_micro_usd: i64,
+}
+
+/// A connected provider on the live feed.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveProvider {
+    /// Provider ID.
+    pub id: String,
+    /// A short label derived from the device identity (not the identity).
+    pub device: String,
+    /// Whether it holds a live TPM-attested lease.
+    pub leased: bool,
+    /// Start of the current lease.
+    pub joined_ms: Option<i64>,
+    /// Model IDs it serves.
+    pub models: Vec<String>,
+    /// Its latest telemetry, if fresh.
+    pub gpu: Option<LiveGpu>,
+    /// Generated tokens per GPU second from its latest verified text receipt.
+    pub last_tok_s: Option<f64>,
+    /// IDs of its unfinished jobs.
+    pub serving: Vec<String>,
+}
+
+/// A provider's latest [`Telemetry`] and when the coordinator received it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveGpu {
+    /// GPU busy percent.
+    pub busy_pct: Option<i64>,
+    /// Memory in use.
+    pub mem_used_bytes: Option<i64>,
+    /// Memory size.
+    pub mem_total_bytes: Option<i64>,
+    /// Receive time.
+    pub at_ms: i64,
+}
+
+/// A job on the live feed (metadata only).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveJob {
+    /// Job ID.
+    pub id: String,
+    /// Provider ID.
+    pub provider: String,
+    /// Model ID.
+    pub model: String,
+    /// `text`, `image` or `video`.
+    pub kind: String,
+    /// `queued`, `running`, `done` or `error`.
+    pub state: String,
+    /// Accepted for routing.
+    pub created_ms: i64,
+    /// Handed to the provider's connection.
+    pub started_ms: Option<i64>,
+    /// Ended.
+    pub finished_ms: Option<i64>,
+    /// Input tokens from the verified receipt.
+    pub prompt_tokens: i64,
+    /// Generated tokens from the verified receipt.
+    pub completion_tokens: i64,
+    /// GPU time from the verified receipt.
+    pub gpu_ms: i64,
+}
+
+/// Pushes the live feed to a provider's display (only with
+/// `dbcoord -live-to-providers`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Live {
+    /// [`msg::LIVE`].
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    /// The snapshot.
+    pub snapshot: LiveSnapshot,
+}
+
 /// SHA-256 (hex) of a sealed request: each of `enc`, `tpm_ephemeral` and
 /// `ciphertext` with a 4-byte big-endian length prefix.
 pub fn request_digest(s: &Sealed) -> String {
@@ -1250,6 +1398,38 @@ mod tests {
             db_gojson::from_slice(br#"{"provider_id":"p","meta":"e30=","sealed":{"enc":null,"ciphertext":null}}"#).unwrap();
         assert_eq!(sub.meta, b"{}");
         assert!(sub.sealed.enc.is_empty());
+    }
+
+    #[test]
+    fn telemetry_and_live_shapes() {
+        let t = Telemetry { msg_type: msg::TELEMETRY.to_owned(), gpu_busy_pct: Some(87), mem_used_bytes: Some(5), mem_total_bytes: Some(9) };
+        assert_eq!(
+            String::from_utf8(marshal(&t).unwrap()).unwrap(),
+            r#"{"type":"telemetry","gpu_busy_pct":87,"mem_used_bytes":5,"mem_total_bytes":9}"#
+        );
+        // Fields a device does not expose are left out, and parse back as absent.
+        let partial = Telemetry { msg_type: msg::TELEMETRY.to_owned(), gpu_busy_pct: Some(3), ..Telemetry::default() };
+        assert_eq!(String::from_utf8(marshal(&partial).unwrap()).unwrap(), r#"{"type":"telemetry","gpu_busy_pct":3}"#);
+        let back: Telemetry = db_gojson::from_slice(br#"{"type":"telemetry","gpu_busy_pct":3,"later_field":1}"#).unwrap();
+        assert_eq!(back, partial);
+        assert!(db_gojson::from_slice::<Telemetry>(br#"{"type":"telemetry","gpu_busy_pct":"high"}"#).is_err());
+
+        let snap = LiveSnapshot {
+            v: LIVE_VERSION,
+            now_ms: 2,
+            started_ms: 1,
+            totals: LiveTotals { requests: 1, ..LiveTotals::default() },
+            providers: vec![LiveProvider { id: "p".to_owned(), ..LiveProvider::default() }],
+            jobs: vec![LiveJob { id: "j".to_owned(), state: "queued".to_owned(), ..LiveJob::default() }],
+            ..LiveSnapshot::default()
+        };
+        let live = Live { msg_type: msg::LIVE.to_owned(), snapshot: snap.clone() };
+        let text = String::from_utf8(marshal(&live).unwrap()).unwrap();
+        assert!(text.starts_with(r#"{"type":"live","snapshot":{"v":1,"now_ms":2,"started_ms":1,"own_provider":null,"totals":{"requests":1,"#), "{text}");
+        assert!(text.contains(r#""gpu":null,"last_tok_s":null,"serving":[]"#), "{text}");
+        assert!(text.contains(r#""started_ms":null,"finished_ms":null"#), "{text}");
+        let back: Live = db_gojson::from_slice(text.as_bytes()).unwrap();
+        assert_eq!(back.snapshot, snap);
     }
 
     #[test]

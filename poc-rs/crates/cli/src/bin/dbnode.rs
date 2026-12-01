@@ -156,6 +156,11 @@ fn run(args: &[String]) {
             "engine control directory (run-engine.sh ENGINE_CONTROL_DIR): restart ComfyUI after every job, so each job runs in a fresh process",
         )
         .boolean("engine-warmup", true, "with -engine-recycle: one fixed warm-up generation after each restart (no consumer data)")
+        .string(
+            "display-dir",
+            db_node::live::DISPLAY_DIR,
+            "booth display directory: live snapshots are written to live.json there while it exists; empty disables",
+        )
         .string("kem", "", "job KEM (default X-Wing)");
     fs.parse_or_exit(args);
     let mut token = zeroize::Zeroizing::new(fs.str("token"));
@@ -238,6 +243,7 @@ fn run(args: &[String]) {
                 account_token: token.to_string(),
                 job_kem: fs.str("kem"),
                 status: None,
+                display_dir: Some(fs.str("display-dir")).filter(|d| !d.is_empty()).map(PathBuf::from),
                 logger: logger.clone(),
             },
             att.clone(),

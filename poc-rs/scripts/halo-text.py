@@ -67,7 +67,7 @@ def initialize(lan_ip):
     print(f"Worker endpoint: wss://{ip}:{PORT}/v1/provider/ws")
 
 
-def coordinator(capture):
+def coordinator(capture, live_assets=None, live_own_provider=None, live_to_providers=False):
     cfg = settings()
     args = [str(BIN / "dbcoord"), "-listen", f"0.0.0.0:{cfg['port']}",
             "-state", str(STATE / "coord"), "-pluton-certs", str(REPO / "certs/amd-pluton"),
@@ -79,6 +79,13 @@ def coordinator(capture):
             "-challenge", "20s", "-lease", "60s"]
     if capture:
         args.extend(["-capture-attestation", str(STATE / "captures")])
+    if live_assets:
+        args.extend(["-live-assets", str(live_assets)])
+    if live_own_provider:
+        args.extend(["-live-own-provider", live_own_provider])
+    if live_to_providers:
+        # Booth only: every provider sees the other providers' job metadata.
+        args.append("-live-to-providers")
     os.execv(args[0], args)
 
 
@@ -117,6 +124,10 @@ def main():
     init.add_argument("--lan-ip", required=True)
     coord = sub.add_parser("coord")
     coord.add_argument("--capture", action="store_true")
+    coord.add_argument("--live-assets", type=Path, help="booth page directory, served at /live/")
+    coord.add_argument("--live-own-provider", help="provider ID reported as own_provider")
+    coord.add_argument("--live-to-providers", action="store_true",
+                       help="push the live snapshot to providers (booth only)")
     consumer = sub.add_parser("client")
     consumer.add_argument("args", nargs=argparse.REMAINDER)
     extract = sub.add_parser("extract-capture")
@@ -126,7 +137,7 @@ def main():
     if a.command == "init":
         initialize(a.lan_ip)
     elif a.command == "coord":
-        coordinator(a.capture)
+        coordinator(a.capture, a.live_assets, a.live_own_provider, a.live_to_providers)
     elif a.command == "client":
         client(a.args)
     else:

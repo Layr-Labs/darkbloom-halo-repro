@@ -4,7 +4,8 @@
 //! dbcoord -listen 127.0.0.1:8787 -state state/ -pluton-certs ../certs/amd-pluton \
 //!   -releases releases/ -release-pub keys/release.pub -min-svn 1 \
 //!   -provider-token TOKEN=account -consumer-key KEY [-dev-root devca/dev-root.pem -allow-dev-releases] \
-//!   [-tls-cert tls/server.pem -tls-key tls/server.key] [-capture-attestation private-dir/]
+//!   [-tls-cert tls/server.pem -tls-key tls/server.key] [-capture-attestation private-dir/] \
+//!   [-live-assets page/ -live-own-provider ID -live-to-providers]
 //! dbcoord devcert -out tls/ -hosts 127.0.0.1,localhost      (development TLS certificate)
 //! ```
 //!
@@ -98,7 +99,14 @@ fn main() {
         .int("release-threshold", 1, "signatures required from distinct trusted release keys")
         .boolean("allow-dev-releases", false, "accept channel=dev releases")
         .duration("challenge", Duration::from_secs(30), "attestation challenge interval")
-        .duration("lease", Duration::ZERO, "serving lease TTL (default 3x challenge)");
+        .duration("lease", Duration::ZERO, "serving lease TTL (default 3x challenge)")
+        .string("live-assets", "", "directory with the booth page (index.html and assets), served at /live/")
+        .string("live-own-provider", "", "provider ID reported as own_provider in /v1/live")
+        .boolean(
+            "live-to-providers",
+            false,
+            "push the /v1/live snapshot to every connected provider each second; it shows each provider the other providers' job metadata, so use it only for a booth",
+        );
     fs.parse_or_exit(&args);
 
     let listen = fs.str("listen");
@@ -226,8 +234,16 @@ fn main() {
             dir if dir.is_empty() => None,
             dir => Some(std::path::PathBuf::from(dir)),
         },
+        live: db_coord::LiveConfig {
+            assets: Some(fs.str("live-assets")).filter(|d| !d.is_empty()).map(std::path::PathBuf::from),
+            own_provider: Some(fs.str("live-own-provider")).filter(|id| !id.is_empty()),
+            to_providers: fs.bool("live-to-providers"),
+        },
         logger: logger.clone(),
     };
+    if cfg.live.to_providers {
+        logf!(logger, "live feed: pushing /v1/live snapshots to connected providers (booth mode)");
+    }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap_or_else(|e| fail(e));
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| fail(e));

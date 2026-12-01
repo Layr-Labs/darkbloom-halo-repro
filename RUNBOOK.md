@@ -639,3 +639,41 @@ redacted, reviewed evidence for sharing.
 sudo /usr/local/sbin/darkbloom-text-e2e-control status
 sudo /usr/local/sbin/darkbloom-text-e2e-control cleanup
 ```
+
+## Booth screen (optional)
+
+The booth screen shows real coordinator data only. Each number comes from a
+request that the consumer sealed and verified. The page files are not in this
+repository. Put them in a private directory, for example `$MAC_PRIVATE/live`.
+
+Start the mock coordinator with the page. Add `--live-to-providers` only for a
+booth: it sends each Halo the job metadata of all providers, for its own
+screen.
+
+```bash
+# Mac, terminal A
+python3 poc-rs/scripts/halo-text.py coord \
+  --live-assets "$MAC_PRIVATE/live" --live-own-provider "$PROVIDER_ID" \
+  --live-to-providers
+```
+
+Open `https://127.0.0.1:8790/live/` in a browser that trusts
+`.halo-e2e/tls/ca.pem`. The page reads `GET /v1/live`.
+
+Send real encrypted requests with the load driver. It runs the section 5
+`text` client in a loop with synthetic prompts from the script. The client
+verifies each receipt. A request without a verified receipt counts as failed.
+Press Ctrl-C to stop. The driver then prints the totals.
+
+```bash
+# Mac, terminal B
+python3 tools/halo-e2e/booth_load.py --rate 6 --max-tokens 64
+```
+
+`--rate` is in requests per minute. `--count N` stops after N requests.
+`--provider ID` sends all requests to one Halo. Without it, the client picks
+a leased text provider for each request.
+
+On the Halo, `dbnode` writes each snapshot to
+`/run/darkbloom/display/live.json`. It writes nothing while that directory is
+absent.
