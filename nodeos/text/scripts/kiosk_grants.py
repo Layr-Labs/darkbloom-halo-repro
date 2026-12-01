@@ -52,11 +52,13 @@ CARD_NAMES = tuple(f"card{n}" for n in range(256))
 # The kiosk unit. Identity (User=, Group=, SupplementaryGroups=) and devices
 # are rows of their own; every other key must be a grant key, a fixed
 # confinement setting or a neutral setting, or the check fails.
-GRANT_KEYS = ("DynamicUser", "CapabilityBoundingSet", "AmbientCapabilities", "RootDirectory", "RootImage",
+GRANT_KEYS = ("SystemCallFilter", "DynamicUser", "CapabilityBoundingSet", "AmbientCapabilities", "RootDirectory", "RootImage",
               "MountImages", "BindPaths", "BindReadOnlyPaths", "ReadWritePaths", "TemporaryFileSystem", "ExecPaths",
               "RestrictAddressFamilies", "RuntimeDirectory", "StateDirectory", "CacheDirectory", "LogsDirectory",
               "ConfigurationDirectory", "LoadCredential", "ImportCredential", "SetCredential", "JoinsNamespaceOf",
               "NetworkNamespacePath", "IPCNamespacePath", "IPAddressAllow")
+# Settings whose values are kept whole (a value's meaning depends on all its words).
+WHOLE_VALUE_KEYS = ("SystemCallFilter",)
 FIXED = {
     "NoNewPrivileges": ["yes"], "ProtectSystem": ["strict"], "ProtectHome": ["yes"], "PrivateTmp": ["disconnected"],
     "PrivateDevices": ["yes"], "DevicePolicy": ["strict"], "PrivateNetwork": ["yes"], "PrivateIPC": ["yes"],
@@ -65,7 +67,6 @@ FIXED = {
     "ProtectHostname": ["yes"], "ProtectProc": ["invisible"], "LockPersonality": ["yes"],
     "RestrictRealtime": ["yes"], "RestrictSUIDSGID": ["yes"], "RestrictNamespaces": ["yes"],
     "SystemCallArchitectures": ["native"],
-    "SystemCallFilter": ["@system-service", "~@debug @mount @module @raw-io @reboot @swap @clock"],
     "StandardOutput": ["null"], "StandardError": ["null"], "KillMode": ["control-group"], "UMask": ["0077"],
     "LimitCORE": ["0"],
 }
@@ -206,7 +207,7 @@ def kiosk_rows(s):
     rows = set()
     for key in GRANT_KEYS:
         if key in s:
-            tokens = [t for v in s[key] for t in v.split()]
+            tokens = list(s[key]) if key in WHOLE_VALUE_KEYS else [t for v in s[key] for t in v.split()]
             rows |= {("kiosk", key, t) for t in tokens} if tokens else {("kiosk", key, "")}
     return rows
 
@@ -257,18 +258,29 @@ def udev_match(pattern, value):
     return any(fnmatch.fnmatchcase(value, alt) for alt in pattern.split("|"))
 
 
-def card_verdict(tokens):
+def card_verdict(tokens, tags=None):
     """Does a rule line's match hold for a DRM card node? True, False or None (cannot tell).
 
-    Known for a card node: SUBSYSTEM is drm, ENV{DEVTYPE} is drm_minor, and the
-    kernel name is one of card0..card255 (a KERNEL match is true only if every
-    card name satisfies it, false if none does). Every other match is unknown.
+    The node is the amdgpu card node on an add or change event (a remove
+    event grants nothing). Known: ACTION is add or change, SUBSYSTEM is drm,
+    ENV{DEVTYPE} is drm_minor, a parent's driver is amdgpu, and the kernel name
+    is one of card0..card255. A match is true only if every known value
+    satisfies it, false if none does. With `tags`, a TAG match is decided
+    against them. Every other match is unknown.
     """
     verdict = True
     for key, attr, op, value in tokens:
         if op not in ("==", "!="):
             continue
-        if key == "SUBSYSTEM":
+        if key == "TAG" and tags is not None:
+            if any(udev_match(value, t) for t in tags) != (op == "=="):
+                return False
+            continue
+        if key == "DRIVERS" and op == "==" and udev_match(value, "amdgpu"):
+            continue
+        if key == "ACTION":
+            names = ("add", "change")
+        elif key == "SUBSYSTEM":
             names = ("drm",)
         elif key == "KERNEL":
             names = CARD_NAMES
@@ -307,6 +319,49 @@ def card_rules(text):
             if verdict is True:
                 reachable = False
     return found
+
+
+def uaccess_reached(view):
+    """Whether a DRM card node can reach udev's uaccess (seat ACL) builtin.
+
+    Walks every rule file in udev's order (by file name, /etc over /usr/lib),
+    following GOTO and LABEL, and keeps the node's tags as udev does: TAG+= adds
+    to the current and the sticky set, TAG-= removes from the current set only,
+    TAG= clears both and adds. TAG== is matched against the sticky set, which is
+    what udev does while the device has no database entry yet (its first event
+    at boot). A line whose other matches cannot be decided is assumed to run,
+    but then only adds tags, never removes them.
+    """
+    sticky = set()
+    for name, (directory, kind) in sorted(overlay(view, RULE_DIRS).items()):
+        if kind != "file" or not name.endswith(".rules"):
+            continue
+        reachable, targets = True, set()
+        for tokens in rule_lines(view.read(f"{directory}/{name}")):
+            labels = [v for k, a, op, v in tokens if k == "LABEL"]
+            if labels:
+                reachable = reachable or labels[0] in targets
+                continue
+            if not reachable:
+                continue
+            verdict = card_verdict(tokens, sticky)
+            if verdict is False:
+                continue
+            if any(k == "RUN" and a == "{builtin}" and v.split()[:1] == ["uaccess"] for k, a, op, v in tokens):
+                return True
+            for key, attr, op, value in tokens:
+                if key != "TAG" or op in ("==", "!="):
+                    continue
+                if op in ("=", ":=") and verdict is True:
+                    sticky = {value}
+                elif op != "-=":
+                    sticky.add(value)
+            gotos = [v for k, a, op, v in tokens if k == "GOTO"]
+            if gotos:
+                targets.add(gotos[0])
+                if verdict is True:
+                    reachable = False
+    return False
 
 
 def udev_rows(view):
@@ -355,6 +410,8 @@ def allow_rows(text):
             line = [line[0], line[1], *sorted(f'{k}{a}{op}"{v}"' for k, a, op, v in TOKEN.findall(rest))]
         if line[0] == "kiosk" and len(line) == 2:
             line.append("")
+        if line[0] == "kiosk" and len(line) > 3:
+            line = line[:2] + [" ".join(line[2:])]
         if line[0] in ("path", "package-path") and len(line) > 4:
             line = line[:3] + [" ".join(line[3:])]
         rows.add(tuple(line))

@@ -785,12 +785,6 @@ fn runtime_policy(v: &mut Verdict, m: &Manifest, st: &Statement) -> bool {
         };
         ok &= v.add("display", false, EFFECT, detail);
     }
-    // A kiosk release also needs the measured command line to keep the
-    // kernel's own DRM client off, so only the kiosk can light the monitor.
-    let flag = db_release::KIOSK_CMDLINE_FLAG;
-    if !display.is_empty() && !cmdline_flag_ok(&m.boot.load_options.split_whitespace().collect::<Vec<_>>(), flag) {
-        ok &= v.add("display", false, EFFECT, format!("release approves a display kiosk but the measured command line lacks {flag}"));
-    }
     for rm in &st.runtime.models {
         let Some(am) = m.model_by_id(&rm.id) else {
             ok &= v.add("model", false, EFFECT, format!("model {:?} is not approved by the release", rm.id));
@@ -1088,15 +1082,13 @@ mod tests {
     #[test]
     fn display_kiosk_must_match_the_release() {
         let digest = "ab".repeat(32);
-        let kiosk_with = |load_options: &str| Manifest {
+        let kiosk = Manifest {
             runtime: Runtime {
                 display: Some(Artifact { name: "gridlive-kiosk".to_owned(), sha256: digest.clone(), bytes: 1 }),
                 ..Runtime::default()
             },
-            boot: Boot { load_options: load_options.to_owned(), ..Boot::default() },
             ..Manifest::default()
         };
-        let kiosk = kiosk_with(&format!("quiet {}", db_release::KIOSK_CMDLINE_FLAG));
         let plain = Manifest::default();
         let report = |d: &str| Statement {
             runtime: RuntimeReport { display_sha256: d.to_owned(), ..RuntimeReport::default() },
@@ -1107,13 +1099,6 @@ mod tests {
         assert!(!runtime_policy(&mut Verdict::default(), &plain, &report(&digest)), "unapproved kiosk accepted");
         assert!(!runtime_policy(&mut Verdict::default(), &kiosk, &report("")), "missing kiosk accepted");
         assert!(!runtime_policy(&mut Verdict::default(), &kiosk, &report(&"cd".repeat(32))), "different kiosk accepted");
-        // The kiosk release needs the kiosk command-line flag on the measured command line.
-        let flag = db_release::KIOSK_CMDLINE_FLAG;
-        assert!(!runtime_policy(&mut Verdict::default(), &kiosk_with("quiet"), &report(&digest)), "kiosk without the flag accepted");
-        let overridden = kiosk_with(&format!("{flag} drm_kms_helper.fbdev_emulation=1"));
-        assert!(!runtime_policy(&mut Verdict::default(), &overridden, &report(&digest)), "overridden flag accepted");
-        let plain_with_flag = Manifest { boot: Boot { load_options: flag.to_owned(), ..Boot::default() }, ..Manifest::default() };
-        assert!(runtime_policy(&mut Verdict::default(), &plain_with_flag, &report("")), "flag alone changed a plain release");
     }
 
     #[test]

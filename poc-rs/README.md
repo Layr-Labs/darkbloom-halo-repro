@@ -46,6 +46,7 @@ finished jobs. Every time is in unix milliseconds on the coordinator clock.
 | `dbcoord -live-own-provider ID` | Report `ID` as `own_provider`. |
 | `dbcoord -live-to-providers` | Send the snapshot to each connected provider every second. Each provider then sees the job metadata of all providers. Use it only for a booth. Off by default. |
 | `dbnode run -display-dir DIR` | Write each received snapshot to `DIR/live.json`. The default is empty: off. Only kiosk images set it, to `/run/darkbloom/display`, through a generated `dbnode.service` drop-in. The agent does not create `DIR`; while it is absent, the agent writes nothing. |
+| `dbnode run -display-unit UNIT` | Kiosk images set it to `dbnode-display.service`: the agent reads the unit's `ActiveState` and `NRestarts` read-only with `systemctl show` and sends them as `kiosk_active` and `kiosk_restarts` telemetry. The default is empty: not reported. |
 | `dbnode run -display-manifest FILE` | When `FILE` exists (default `/usr/share/darkbloom/display-assets.sha256`, present only in kiosk images), the agent attests its SHA-256 as `runtime.display_sha256`. The verifier then requires a release that pins the same digest in `runtime.display`. |
 
 After its first lease, `dbnode` sends a `telemetry` frame every 2 s. It reads
@@ -53,12 +54,16 @@ After its first lease, `dbnode` sends a `telemetry` frame every 2 s. It reads
 `/sys/class/drm`, and leaves out values that the card does not expose. It
 also reads the card's connectors (`cardN-*/status` and `enabled`):
 `display_connected` is true when a monitor is connected, and `display_lit` is
-true when a connected monitor has a mode set, for example by the kiosk. The
-coordinator keeps the latest report per connection and shows the monitor state
-as `providers[].display` (`{"connected", "lit"}`, or `null` when the Halo did
-not report it). Node OS has no shell, so `display.lit` is the signal that the
-kiosk lit the monitor. It does not prove what the page shows. This data never
-changes admission, routing or billing.
+true when a connected monitor has a mode set, by the kiosk or by the kernel
+console. On kiosk images (`-display-unit`) it adds `kiosk_active` (the kiosk
+unit's `ActiveState` is `active`) and `kiosk_restarts` (its `NRestarts`). The
+coordinator keeps the latest report per connection and shows them as
+`providers[].display` (`{"connected", "lit", "kiosk_active", "kiosk_restarts"}`,
+the kiosk fields `null` on other images, or `null` when the Halo did not report
+the monitor). Kiosk images keep the kernel console on, so `display.lit` is true
+without the kiosk too; `display.kiosk_active` is the signal that the kiosk runs.
+It does not prove what the page shows. This data never changes admission,
+routing or billing.
 
 ## Local source checks
 

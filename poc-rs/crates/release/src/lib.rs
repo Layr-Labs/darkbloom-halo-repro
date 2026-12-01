@@ -23,7 +23,7 @@ pub use dsse::{
     Envelope, Policy, Signature, TrustedKeys, generate_key, key_id, load_private_key, load_public_key, open_manifest, pae, sign,
     sign_manifest, write_private_key,
 };
-pub use manifest::{Artifact, Boot, KIOSK_CMDLINE_FLAG, Manifest, Model, PAYLOAD_TYPE, Platform, Requires, Runtime, SCHEMA};
+pub use manifest::{Artifact, Boot, Manifest, Model, PAYLOAD_TYPE, Platform, Requires, Runtime, SCHEMA};
 pub use predict::{Prediction, file_sha256, load_options_digest, predict, predict_pcr4};
 pub use tlog::{Inclusion, Log, TreeHead, leaf_hash, node_hash, verify_inclusion};
 pub use uki::{predict_pcr11, sections as uki_sections};

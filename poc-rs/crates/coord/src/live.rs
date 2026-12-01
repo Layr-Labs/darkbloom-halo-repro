@@ -42,6 +42,7 @@ pub(crate) fn sane_telemetry(data: &[u8]) -> Option<wire::Telemetry> {
     t.gpu_busy_pct = t.gpu_busy_pct.filter(|v| (0..=100).contains(v));
     t.mem_used_bytes = t.mem_used_bytes.filter(|v| *v >= 0);
     t.mem_total_bytes = t.mem_total_bytes.filter(|v| *v >= 0);
+    t.kiosk_restarts = t.kiosk_restarts.filter(|v| *v >= 0);
     Some(t)
 }
 
@@ -88,7 +89,14 @@ pub(crate) fn build(st: &State, started: &GoTime, own_provider: Option<String>, 
                     mem_total_bytes: t.mem_total_bytes,
                     at_ms: ms(at),
                 }),
-                display: fresh.and_then(|(t, _)| Some(wire::LiveDisplay { connected: t.display_connected?, lit: t.display_lit? })),
+                display: fresh.and_then(|(t, _)| {
+                    Some(wire::LiveDisplay {
+                        connected: t.display_connected?,
+                        lit: t.display_lit?,
+                        kiosk_active: t.kiosk_active,
+                        kiosk_restarts: t.kiosk_restarts,
+                    })
+                }),
                 last_tok_s: ps.last_text_usage.and_then(|(tokens, gpu_ms)| (gpu_ms > 0).then(|| tokens as f64 * 1000.0 / gpu_ms as f64)),
                 serving: serving.into_iter().map(|j| j.id.clone()).collect(),
             }
@@ -350,6 +358,8 @@ mod tests {
                     mem_total_bytes: Some(2),
                     display_connected: Some(true),
                     display_lit: Some(true),
+                    kiosk_active: None,
+                    kiosk_restarts: None,
                 },
                 now,
             )),
@@ -531,7 +541,15 @@ mod tests {
         let t = &mut st.conns.get_mut(&1).unwrap().1.telemetry.as_mut().unwrap().0;
         (t.display_connected, t.display_lit) = (Some(true), Some(false));
         let p = build(&st, &GoTime::now_utc(), None, &GoTime::now_utc()).providers.remove(0);
-        assert_eq!(p.display, Some(wire::LiveDisplay { connected: true, lit: false }));
+        assert_eq!(p.display, Some(wire::LiveDisplay { connected: true, lit: false, ..wire::LiveDisplay::default() }));
+        // A kiosk image's kiosk state is carried with the monitor state.
+        let t = &mut st.conns.get_mut(&1).unwrap().1.telemetry.as_mut().unwrap().0;
+        (t.kiosk_active, t.kiosk_restarts) = (Some(true), Some(4));
+        let p = build(&st, &GoTime::now_utc(), None, &GoTime::now_utc()).providers.remove(0);
+        assert_eq!(
+            p.display,
+            Some(wire::LiveDisplay { connected: true, lit: false, kiosk_active: Some(true), kiosk_restarts: Some(4) })
+        );
         st.conns.get_mut(&1).unwrap().1.last_text_usage = None;
         // An expired lease shows no join time.
         let much_later = GoTime::now_utc().add(chrono::Duration::minutes(5));
@@ -551,6 +569,11 @@ mod tests {
         let t = sane_telemetry(br#"{"type":"telemetry","display_connected":true,"display_lit":false}"#).unwrap();
         assert_eq!((t.display_connected, t.display_lit), (Some(true), Some(false)));
         assert!(sane_telemetry(br#"{"type":"telemetry","display_lit":"yes"}"#).is_none());
+        let t = sane_telemetry(br#"{"type":"telemetry","kiosk_active":false,"kiosk_restarts":-1}"#).unwrap();
+        assert_eq!((t.kiosk_active, t.kiosk_restarts), (Some(false), None));
+        let t = sane_telemetry(br#"{"type":"telemetry","kiosk_active":true,"kiosk_restarts":7}"#).unwrap();
+        assert_eq!((t.kiosk_active, t.kiosk_restarts), (Some(true), Some(7)));
+        assert!(sane_telemetry(br#"{"type":"telemetry","kiosk_active":"yes"}"#).is_none());
     }
 
     #[tokio::test]

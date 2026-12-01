@@ -1045,6 +1045,15 @@ pub struct Telemetry {
     /// [`Self::display_connected`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_lit: Option<bool>,
+    /// Whether the kiosk unit is running (systemd `ActiveState` is
+    /// `active`). Kiosk images only. The kernel console also lights the
+    /// monitor, so this, not [`Self::display_lit`], shows the kiosk runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiosk_active: Option<bool>,
+    /// How often systemd restarted the kiosk unit since boot (`NRestarts`).
+    /// Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiosk_restarts: Option<i64>,
 }
 
 /// The live feed snapshot version.
@@ -1133,14 +1142,18 @@ pub struct LiveGpu {
     pub at_ms: i64,
 }
 
-/// A provider's monitor state from its latest [`Telemetry`].
+/// A provider's monitor and kiosk state from its latest [`Telemetry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LiveDisplay {
     /// A monitor is connected to the amdgpu card.
     pub connected: bool,
-    /// A connected monitor has a mode set (the kiosk lit it).
+    /// A connected monitor has a mode set (by the kiosk or the kernel console).
     pub lit: bool,
+    /// The kiosk unit is running; `null` on images without the kiosk.
+    pub kiosk_active: Option<bool>,
+    /// Restarts of the kiosk unit since boot; `null` on images without the kiosk.
+    pub kiosk_restarts: Option<i64>,
 }
 
 /// A job on the live feed (metadata only).
@@ -1431,10 +1444,12 @@ mod tests {
             mem_total_bytes: Some(9),
             display_connected: Some(true),
             display_lit: Some(false),
+            kiosk_active: Some(true),
+            kiosk_restarts: Some(2),
         };
         assert_eq!(
             String::from_utf8(marshal(&t).unwrap()).unwrap(),
-            r#"{"type":"telemetry","gpu_busy_pct":87,"mem_used_bytes":5,"mem_total_bytes":9,"display_connected":true,"display_lit":false}"#
+            r#"{"type":"telemetry","gpu_busy_pct":87,"mem_used_bytes":5,"mem_total_bytes":9,"display_connected":true,"display_lit":false,"kiosk_active":true,"kiosk_restarts":2}"#
         );
         let back: Telemetry = db_gojson::from_slice(marshal(&t).unwrap().as_slice()).unwrap();
         assert_eq!(back, t);
@@ -1461,6 +1476,17 @@ mod tests {
         assert!(text.contains(r#""started_ms":null,"finished_ms":null"#), "{text}");
         let back: Live = db_gojson::from_slice(text.as_bytes()).unwrap();
         assert_eq!(back.snapshot, snap);
+        // The kiosk fields are null, not left out, on images without the kiosk.
+        let display = LiveDisplay { connected: true, lit: true, ..LiveDisplay::default() };
+        assert_eq!(
+            String::from_utf8(marshal(&display).unwrap()).unwrap(),
+            r#"{"connected":true,"lit":true,"kiosk_active":null,"kiosk_restarts":null}"#
+        );
+        let kiosk = LiveDisplay { kiosk_active: Some(false), kiosk_restarts: Some(3), ..display };
+        assert_eq!(
+            String::from_utf8(marshal(&kiosk).unwrap()).unwrap(),
+            r#"{"connected":true,"lit":true,"kiosk_active":false,"kiosk_restarts":3}"#
+        );
     }
 
     #[test]

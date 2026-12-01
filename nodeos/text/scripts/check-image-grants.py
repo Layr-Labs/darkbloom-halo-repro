@@ -17,7 +17,9 @@ grants.allow lists (rows of kind `package-*` are the package-shipped ones):
   that sets an owner, group, mode, tag, symlink, program or label;
 - every tmpfiles line, in the image and in the kiosk tree, that names one of
   those objects;
-- every supplementary group membership in /etc/group.
+- every supplementary group membership in /etc/group;
+- in kiosk images, that no udev rule path gives the card node the uaccess
+  (seat ACL) builtin, with the node's tags simulated as udev keeps them.
 
 Rows that name a kiosk-only object are expected only when DISPLAY_KIOSK is 1.
 """
@@ -78,6 +80,8 @@ def check(view, allow_text, kiosk):
     units, errors = KG.unit_rows(view, card_only=True)
     if not kiosk:
         errors = []
+    elif KG.uaccess_reached(view):
+        errors.append("image: the DRM card node reaches udev's uaccess builtin (73-seat-late.rules)")
     found = units | KG.udev_rows(view) | KG.tmpfiles_rows(view) | KG.member_rows(view.read("etc/group"))
     return errors + KG.compare(found, expected_rows(KG.allow_rows(allow_text), kiosk), "image")
 

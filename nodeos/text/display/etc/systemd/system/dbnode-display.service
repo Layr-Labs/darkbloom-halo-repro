@@ -103,6 +103,10 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 # @clock here instead of ProtectClock=, which would also grant char-rtc.
 SystemCallFilter=~@debug @mount @module @raw-io @reboot @swap @clock
+# Mesa's EGL calls mincore(2), which @system-service lacks (the kiosk died
+# with SIGSYS without it). Since Linux 5.2 it reports page-cache residency
+# only for anonymous memory and files the caller could write.
+SystemCallFilter=mincore
 StandardOutput=null
 StandardError=null
 

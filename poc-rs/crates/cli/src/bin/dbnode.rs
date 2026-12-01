@@ -166,6 +166,11 @@ fn run(args: &[String]) {
             db_node::live::DISPLAY_MANIFEST,
             "display asset manifest; when it exists its SHA-256 is attested so the release must approve the kiosk",
         )
+        .string(
+            "display-unit",
+            "",
+            "kiosk images: the kiosk's systemd unit, whose state (active, restarts) is sent as display telemetry; empty disables",
+        )
         .string("kem", "", "job KEM (default X-Wing)");
     fs.parse_or_exit(args);
     let mut token = zeroize::Zeroizing::new(fs.str("token"));
@@ -250,6 +255,7 @@ fn run(args: &[String]) {
                 status: None,
                 display_dir: Some(fs.str("display-dir")).filter(|d| !d.is_empty()).map(PathBuf::from),
                 display_manifest: Some(fs.str("display-manifest")).filter(|d| !d.is_empty()).map(PathBuf::from),
+                display_unit: Some(fs.str("display-unit")).filter(|u| !u.is_empty()),
                 logger: logger.clone(),
             },
             att.clone(),

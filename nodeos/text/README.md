@@ -39,9 +39,9 @@ directory to `/usr/share/darkbloom/display/`, lists each file's SHA-256 in
 `/usr/share/darkbloom/display-assets.sha256` (also `out/display-assets.sha256`)
 and records the same rows in `build-inputs.json`. Only then does the image get
 the kiosk root tree, the `dbdisplay` user, the kiosk unit, tmpfiles entry and
-udev rule from [`display/`](display/), a `dbnode.service` drop-in that turns on
-the feed, and the kernel option `drm_kms_helper.fbdev_emulation=0`. Without the
-variable, the image has none of these and its kernel command line is unchanged.
+udev rule from [`display/`](display/), and a `dbnode.service` drop-in that
+turns on the feed and the kiosk state report. Without the variable, the image
+has none of these. Both kinds of image get the same kernel command line.
 
 The kiosk root tree is `/usr/lib/darkbloom/kiosk-root`, inside the measured
 root image. A separate Containerfile stage unpacks into it exactly the Debian
@@ -59,10 +59,20 @@ seat manager or other root process takes part. The kiosk renders in software,
 holds no other device node, and has no network, input device, JIT or
 inspector. It reads only the page and the live feed that `dbnode` writes to
 `/run/darkbloom/display/`. The engine holds only its render node and
-`/dev/kfd`. Without the kernel's fbdev console, only cage can light the
-monitor. Connect the monitor before boot. `dbnode` attests the digest of the
-asset list, so the release must approve the kiosk with
-`dbrelease build -display-manifest`.
+`/dev/kfd`. The kernel's fbdev console stays on, so the monitor stays awake and
+keeps hotplug detect until cage takes it over. Connect the monitor before boot.
+`dbnode` attests the digest of the asset list, so the release must approve the
+kiosk with `dbrelease build -display-manifest`. `dbnode` also reports the kiosk
+unit's state (`kiosk_active`, `kiosk_restarts`) in its telemetry, read-only
+from systemd; with the console on, that, not a lit monitor, shows the kiosk
+runs.
+
+The udev rule makes the card node `dbdisplay`-owned with mode 0600 and
+replaces its tags with `systemd` alone (`TAG=`). That removes the uaccess tag
+that `70-uaccess.rules` adds, sticky copy included, so `73-seat-late.rules`
+never runs the uaccess (seat ACL) builtin for the node. `TAG-=` would not: udev
+matches `TAG==` against the sticky tags on a device's first event. The checks
+simulate the node's tags through every rule file to prove it.
 
 `display/grants.allow` is the one list of what the kiosk holds: the kiosk
 unit's grants, the identity, device access and guarded-path settings of every
@@ -71,8 +81,6 @@ page or the tree, all group memberships and the tree's packages. The source
 checks read this repository; `build.sh rootfs` reads the built root file system
 with the same rules (`scripts/check-image-grants.py`), so grants that Debian
 packages ship are checked too. Both fail on any grant that is not on the list.
-A release that approves a kiosk (`runtime.display`) also requires
-`drm_kms_helper.fbdev_emulation=0` on the measured command line.
 
 Residual risks of a kiosk image, accepted for booth use:
 
@@ -90,6 +98,11 @@ Residual risks of a kiosk image, accepted for booth use:
   the loader and the libraries; it also allows the helper programs there. Exec
   of a `memfd` is not blocked. Code that can use either already runs as the
   kiosk user.
+- The system call filter adds `mincore` to `@system-service` (Mesa's EGL calls
+  it). It shows which pages of a mapping are in the page cache; since Linux 5.2
+  only for anonymous memory and for files the caller could write.
+- The kernel console stays on: before cage starts, and if it stops, the
+  console can drive the monitor.
 
 **Kiosk images serve booth or synthetic traffic only.** The kiosk adds a
 browser engine without Debian security support to the measured image, and it

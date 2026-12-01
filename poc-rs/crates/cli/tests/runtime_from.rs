@@ -96,9 +96,7 @@ fn reviewed_runtime_is_copied_but_new_uki_is_measured() {
     let uki = dir.path().join("new.efi");
     std::fs::write(&input, db_gojson::to_vec_indent(&template).unwrap()).unwrap();
     std::fs::write(&shim, tiny_pe(&[(".text", b"shim")])).unwrap();
-    // The template approves a display kiosk, so the new UKI is a kiosk image.
-    let kiosk_cmdline = format!("root=/dev/mapper/root ro {}\n", db_release::KIOSK_CMDLINE_FLAG);
-    std::fs::write(&uki, tiny_pe(&[(".linux", b"new kernel"), (".cmdline", kiosk_cmdline.as_bytes()), (".initrd", b"new initrd")]))
+    std::fs::write(&uki, tiny_pe(&[(".linux", b"new kernel"), (".cmdline", b"root=/dev/mapper/root ro\n"), (".initrd", b"new initrd")]))
         .unwrap();
     let bin = env!("CARGO_BIN_EXE_dbrelease");
     let base = [
@@ -126,8 +124,7 @@ fn reviewed_runtime_is_copied_but_new_uki_is_measured() {
     assert_eq!(built.boot.path, "uki");
     assert_ne!(built.name, template.name);
     assert_ne!(built.notes, template.notes);
-    // Template requirements never carry over; a kiosk release requires the kiosk flag.
-    assert_eq!(built.requires.cmdline_flags, [db_release::KIOSK_CMDLINE_FLAG]);
+    assert!(built.requires.cmdline_flags.is_empty());
     let sdboot = dir.path().join("systemd-boot.efi");
     let sdboot_bytes = tiny_pe(&[(".text", b"factory boot manager")]);
     std::fs::write(&sdboot, &sdboot_bytes).unwrap();
@@ -146,17 +143,6 @@ fn reviewed_runtime_is_copied_but_new_uki_is_measured() {
     assert_eq!(menu.boot.pcr4_sha256, hex::encode(db_release::predict_pcr4(&expected_menu)));
     assert_eq!(menu.boot.pcr11_sha256, built.boot.pcr11_sha256);
     assert_eq!(menu.runtime, template.runtime);
-    // A kiosk release cannot approve an image whose command line lacks the kiosk flag.
-    let plain_uki = dir.path().join("plain.efi");
-    std::fs::write(&plain_uki, tiny_pe(&[(".linux", b"new kernel"), (".cmdline", b"root=/dev/mapper/root ro\n"), (".initrd", b"new initrd")]))
-        .unwrap();
-    let plain_uki_path = path(&plain_uki);
-    let mut plain = base;
-    assert_eq!(plain[5], "-uki");
-    plain[6] = plain_uki_path.as_str();
-    let refused = Command::new(bin).args(plain).output().unwrap();
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("a display kiosk release needs drm_kms_helper.fbdev_emulation=0"));
     let production = Command::new(bin).args(base).args(["-channel", "production"]).output().unwrap();
     assert!(!production.status.success());
     assert!(String::from_utf8_lossy(&production.stderr).contains("production UKI release requires -platform-eventlog"));

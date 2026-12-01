@@ -16,6 +16,11 @@ pub const DISPLAY_DIR: &str = "/run/darkbloom/display";
 pub const DISPLAY_MANIFEST: &str = "/usr/share/darkbloom/display-assets.sha256";
 /// The snapshot file in [`DISPLAY_DIR`].
 pub const LIVE_FILE: &str = "live.json";
+/// systemd's own client. As an unprivileged user it reads unit properties
+/// over the system bus, which allows that to every user by default.
+pub const SYSTEMCTL: &str = "/usr/bin/systemctl";
+/// How long one kiosk state query may take.
+const KIOSK_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const LIVE_TMP: &str = ".live.json.tmp";
 
 fn read_i64(path: &Path) -> Option<i64> {
@@ -80,8 +85,51 @@ pub fn read_telemetry(drm: &Path) -> Option<wire::Telemetry> {
         mem_total_bytes: sum("mem_info_vram_total", "mem_info_gtt_total"),
         display_connected: display.map(|(c, _)| c),
         display_lit: display.map(|(_, l)| l),
+        ..wire::Telemetry::default()
     };
     (t.gpu_busy_pct.is_some() || t.mem_used_bytes.is_some() || t.mem_total_bytes.is_some() || display.is_some()).then_some(t)
+}
+
+/// Whether `unit` is a plain service unit name (it is passed to systemctl).
+pub fn valid_unit(unit: &str) -> bool {
+    unit.len() <= 128
+        && unit.strip_suffix(".service").is_some_and(|stem| {
+            !stem.is_empty() && !stem.starts_with('-') && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.@:".contains(&b))
+        })
+}
+
+/// Parses `systemctl show --property=ActiveState,NRestarts` output into
+/// (active, restarts). `None` unless both properties are present.
+pub fn parse_kiosk_state(text: &str) -> Option<(bool, i64)> {
+    let (mut active, mut restarts) = (None, None);
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("ActiveState", v)) => active = Some(v.trim() == "active"),
+            Some(("NRestarts", v)) => restarts = v.trim().parse::<i64>().ok().filter(|n| *n >= 0),
+            _ => {}
+        }
+    }
+    Some((active?, restarts?))
+}
+
+/// The kiosk unit's state, read-only from systemd: whether it is active and
+/// how often it restarted. `None` when the query fails or times out.
+pub async fn read_kiosk(unit: &str) -> Option<(bool, i64)> {
+    if !valid_unit(unit) {
+        return None;
+    }
+    let query = tokio::process::Command::new(SYSTEMCTL)
+        .args(["show", "--no-pager", "--property=ActiveState,NRestarts", "--", unit])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(KIOSK_QUERY_TIMEOUT, query).await.ok()?.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_kiosk_state(std::str::from_utf8(&out.stdout).ok()?)
 }
 
 /// The kiosk's `live.json`.
@@ -176,6 +224,29 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn kiosk_state_is_parsed_from_systemctl_show() {
+        assert_eq!(parse_kiosk_state("NRestarts=0\nActiveState=active\n"), Some((true, 0)));
+        assert_eq!(parse_kiosk_state("ActiveState=activating\nNRestarts=3\n"), Some((false, 3)));
+        assert_eq!(parse_kiosk_state("ActiveState=failed\nNRestarts=12"), Some((false, 12)));
+        assert_eq!(parse_kiosk_state("ActiveState=active\n"), None, "missing NRestarts");
+        assert_eq!(parse_kiosk_state("NRestarts=x\nActiveState=active\n"), None, "unparsable NRestarts");
+        assert_eq!(parse_kiosk_state(""), None);
+    }
+
+    #[test]
+    fn only_plain_service_names_reach_systemctl() {
+        assert!(valid_unit("dbnode-display.service"));
+        for bad in ["", ".service", "dbnode-display", "-x.service", "a b.service", "a.service;b", "--all.service", "x.socket"] {
+            assert!(!valid_unit(bad), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalid_unit_is_never_queried() {
+        assert_eq!(read_kiosk("not a unit").await, None);
+    }
+
     #[test]
     fn telemetry_from_the_amdgpu_card() {
         let drm = scratch("drm");

@@ -225,6 +225,7 @@ async fn start_flow_display(
             status: Some(Arc::new(test_status)),
             display_dir: display,
             display_manifest: None,
+            display_unit: None,
             logger: agent_log,
         },
         att.clone(),

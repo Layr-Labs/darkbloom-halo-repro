@@ -12,9 +12,6 @@ BUILDER=localhost/darkbloom-nodeos-text-builder
 ROOTFS=localhost/darkbloom-nodeos-text-rootfs
 die() { printf '%s\n' "$*" >&2; exit 1; }
 DEVICE_TOOL=$PROJECT/tools/halo-e2e/device_config.py
-# Kiosk images only (drm_fb_helper.c: drm_fb_helper_initial_config and the
-# hotplug handler return before any modeset when it is off).
-KIOSK_CMDLINE=drm_kms_helper.fbdev_emulation=0
 device_get() { python3 -I "$DEVICE_TOOL" get "$1" "$2"; }
 [[ ${DEBUG:-0} == 0 ]] || die 'DEBUG is forbidden for the private text profile'
 [[ -z ${DEVLOG:-} ]] || die 'External debug/journal export is forbidden for the private text profile'
@@ -303,18 +300,8 @@ options)
     elif [[ $WIFI_MODE != embedded ]]; then
         die 'Invalid prepared Wi-Fi mode'
     fi
-    # Kiosk images only: no in-kernel DRM client (fbdev emulation and its
-    # console) sets a mode, so cage, as DRM master, is the only thing that can
-    # light a connector. Other images keep the exact previous command line.
-    DISPLAY_KIOSK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("display_kiosk",0))' "$OUT/build-inputs.json")
-    KIOSK_OPTION=
-    if [[ $DISPLAY_KIOSK == 1 ]]; then
-        KIOSK_OPTION=" $KIOSK_CMDLINE"
-    elif [[ $DISPLAY_KIOSK != 0 ]]; then
-        die 'Invalid prepared display mode'
-    fi
     D=/var/lib/darkbloom-text-nodeos/$ID
-    printf '%s\n' "nodeos.host-partuuid=$HOST_PARTUUID nodeos.host-uuid=$HOST_ROOT_UUID$ESP_OPTION nodeos.root=$D/root.erofs nodeos.roottree=$D/root.verity roothash=$(cat "$OUT/root.roothash") nodeos.models=$D/models.erofs nodeos.modelstree=$D/models.verity nodeos.modelshash=$(cat "$OUT/models.roothash") rdinit=/init lockdown=confidentiality debugfs=off iommu.strict=1 module.sig_enforce=1 init_on_free=1 slab_nomerge page_alloc.shuffle=1 randomize_kstack_offset=on vsyscall=none systemd.gpt_auto=0 rd.systemd.gpt_auto=0 panic=10 quiet loglevel=4$KIOSK_OPTION" >"$OUT/options"
+    printf '%s\n' "nodeos.host-partuuid=$HOST_PARTUUID nodeos.host-uuid=$HOST_ROOT_UUID$ESP_OPTION nodeos.root=$D/root.erofs nodeos.roottree=$D/root.verity roothash=$(cat "$OUT/root.roothash") nodeos.models=$D/models.erofs nodeos.modelstree=$D/models.verity nodeos.modelshash=$(cat "$OUT/models.roothash") rdinit=/init lockdown=confidentiality debugfs=off iommu.strict=1 module.sig_enforce=1 init_on_free=1 slab_nomerge page_alloc.shuffle=1 randomize_kstack_offset=on vsyscall=none systemd.gpt_auto=0 rd.systemd.gpt_auto=0 panic=10 quiet loglevel=4" >"$OUT/options"
     printf '%s\n' "$ID" >"$OUT/install-id"
     cat "$OUT/options"
     ;;

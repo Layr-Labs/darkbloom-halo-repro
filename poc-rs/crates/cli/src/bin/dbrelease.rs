@@ -447,15 +447,6 @@ fn build(args: &[String]) {
         }
         m.runtime.display = Some(Artifact { name: "gridlive-kiosk".to_owned(), sha256: hex::encode(sum), bytes: n as i64 });
     }
-    // A kiosk release (from -display-manifest or a reviewed template) requires
-    // the kiosk command-line flag, and the image being approved must carry it.
-    if m.runtime.display.is_some() {
-        let flag = db_release::KIOSK_CMDLINE_FLAG;
-        if !m.boot.load_options.split_whitespace().any(|f| f == flag) {
-            fail(format!("a display kiosk release needs {flag} on the measured command line; build the image with DARKBLOOM_DISPLAY_ASSETS"));
-        }
-        m.requires.cmdline_flags.push(flag.to_owned());
-    }
     let models_dir = fs.str("models-dir");
     let text_model_id = fs.str("text-model-id");
     let text_model = fs.str("text-model");

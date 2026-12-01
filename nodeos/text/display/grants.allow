@@ -36,6 +36,11 @@ kiosk ExecPaths +/usr/bin/cog
 kiosk ExecPaths +/usr/lib/x86_64-linux-gnu
 kiosk RestrictAddressFamilies AF_UNIX
 kiosk RestrictAddressFamilies AF_NETLINK
+# System calls: the @system-service set minus the denied sets, plus mincore
+# (Mesa EGL; David 2026-12-01).
+kiosk SystemCallFilter @system-service
+kiosk SystemCallFilter ~@debug @mount @module @raw-io @reboot @swap @clock
+kiosk SystemCallFilter mincore
 
 # --- Device access of every unit in the image source ------------------------
 # policy UNIT closed|strict|auto: DevicePolicy= after PrivateDevices= (closed
@@ -83,12 +88,13 @@ tmpfiles darkbloom-display.conf d /run/darkbloom/display 2750 dbnode dbdisplay -
 # --- The DRM card node (udev) ----------------------------------------------
 # Every rule line a card node can reach (GOTO and LABEL followed) that sets an
 # owner, group, mode, tag, symlink, program or security label.
-udev 72-darkbloom-display.rules OWNER:="dbdisplay" MODE:="0600" TAG-="uaccess" TAG+="systemd" SYMLINK+="darkbloom-display"
+udev 72-darkbloom-display.rules OWNER:="dbdisplay" MODE:="0600" TAG="systemd" SYMLINK+="darkbloom-display"
 # Shipped by the udev and systemd packages. MODE:="0600" above leaves the video
-# group no access; the uaccess tag is removed before 73-seat-late.rules runs the
-# uaccess builtin; the rest are names, logind seat tags and module loading.
+# group no access; TAG="systemd" above clears the uaccess tag (sticky copy
+# included), so 73-seat-late.rules does not run the uaccess builtin for the
+# node (both checks simulate the tags to prove it); the rest are names, logind
+# seat tags (cleared too) and module loading.
 package-udev 50-udev-default.rules GROUP="video"
-package-udev 50-udev-default.rules RUN+="$env{REMOVE_CMD}"
 package-udev 60-drm.rules SYMLINK+="dri/by-path/$env{ID_PATH}-card"
 package-udev 60-drm.rules SYMLINK+="dri/by-path/$env{ID_PATH_WITH_USB_REVISION}-card"
 package-udev 60-fido-id.rules TAG+="security-device"
@@ -100,6 +106,17 @@ package-udev 73-seat-late.rules TAG+="$env{ID_SEAT}"
 package-udev 73-seat-late.rules RUN{builtin}+="uaccess"
 package-udev 80-drivers.rules RUN{builtin}+="kmod load"
 package-udev 99-systemd.rules TAG+="systemd"
+# Shipped by dmsetup: gated on device-mapper properties a card node never has
+# (listed because the check cannot decide ENV{} matches).
+package-udev 60-persistent-storage-dm.rules SYMLINK+="disk/by-id/dm-name-$env{DM_NAME}"
+package-udev 60-persistent-storage-dm.rules SYMLINK+="disk/by-id/dm-uuid-$env{DM_UUID}"
+package-udev 60-persistent-storage-dm.rules SYMLINK+="disk/by-diskseq/$env{DISKSEQ}"
+package-udev 60-persistent-storage-dm.rules SYMLINK+="disk/by-label/$env{ID_FS_LABEL_ENC}"
+package-udev 60-persistent-storage-dm.rules SYMLINK+="disk/by-partlabel/$env{ID_PART_ENTRY_NAME}"
+package-udev 60-persistent-storage-dm.rules SYMLINK+="disk/by-partuuid/$env{ID_PART_ENTRY_UUID}"
+package-udev 60-persistent-storage-dm.rules SYMLINK+="disk/by-uuid/$env{ID_FS_UUID_ENC}"
+package-udev 60-persistent-storage-dm.rules SYMLINK+="gpt-auto-root"
+package-udev 95-dm-notify.rules RUN+="/usr/sbin/dmsetup udevcomplete $env{DM_COOKIE}"
 
 # --- Users, primary groups and supplementary groups --------------------------
 # user NAME PRIMARY and member NAME GROUP: the Containerfile's useradd lines

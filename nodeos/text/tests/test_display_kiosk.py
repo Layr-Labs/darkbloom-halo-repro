@@ -37,7 +37,6 @@ ALLOW = DISPLAY / "grants.allow"
 KIOSK_UNIT = "dbnode-display.service"
 KIOSK_RULE = "72-darkbloom-display.rules"
 KIOSK_TREE = "/usr/lib/darkbloom/kiosk-root"
-KIOSK_CMDLINE = "drm_kms_helper.fbdev_emulation=0"
 KIOSK_FILES = ("etc/systemd/system/dbnode-display.service",
                "etc/systemd/system/dbnode.service.d/30-display.conf", "etc/tmpfiles.d/darkbloom-display.conf",
                "etc/udev/rules.d/72-darkbloom-display.rules", "usr/share/darkbloom/display",
@@ -230,6 +229,10 @@ class GrantsTests(unittest.TestCase):
         source = (TEXT / "Containerfile").read_text()
         stage = source.split("FROM ${BASE} AS kiosk-root", 1)[1].split("\nFROM ${BASE}\n", 1)[0]
         self.assertIn("python3 -I /kiosk-build/kiosk-root.py /kiosk-build/grants.allow /out", stage)
+        # The script imports tempfile, which python3-minimal does not ship.
+        self.assertIn("import tempfile", (TEXT / "scripts/kiosk-root.py").read_text())
+        self.assertIn("--no-install-recommends ca-certificates python3 ;;", stage)
+        self.assertNotIn("python3-minimal", stage)
         self.assertIn('test -z "$(getcap -r /out)"', stage)
         self.assertEqual(source.count("COPY --from=kiosk-root"), 1)
         self.assertIn("COPY --from=kiosk-root /out/ /\n", source)
@@ -345,6 +348,12 @@ class ImageCheckTests(unittest.TestCase):
                 errors = CHECK.check(DictView(files), self.ALLOW, True)
                 self.assertTrue(errors and all("not on grants.allow" in e for e in errors), errors)
 
+    def test_a_kiosk_image_whose_card_node_gets_the_seat_acl_fails(self):
+        files = self.files(True)
+        files.update(CardNodeRuleTests.SEAT_RULES)
+        errors = CHECK.check(DictView(files), self.ALLOW, True)
+        self.assertTrue(any("uaccess builtin" in e for e in errors), errors)
+
     def test_missing_and_misconfigured_grants_fail(self):
         files = self.files(True)
         del files["usr/lib/udev/rules.d/50-udev-default.rules"]
@@ -427,6 +436,11 @@ class KioskUnitTests(unittest.TestCase):
         self.assertIn(f"WLR_DRM_DEVICES={destination}", words(self.service["Environment"]))
         self.assertTrue(destination.startswith("/dev/dri/"))
 
+    def test_system_calls_are_the_service_set_plus_mincore(self):
+        # David, 2026-12-01: Mesa's EGL calls mincore, which @system-service lacks.
+        self.assertEqual(self.service["SystemCallFilter"],
+                         ["@system-service", "~@debug @mount @module @raw-io @reboot @swap @clock", "mincore"])
+
     def test_kiosk_environment_and_command(self):
         self.assertEqual(words(self.service["Environment"]), ENVIRONMENT)
         self.assertTrue({"WEBKIT_INSPECTOR_SERVER", "WEBKIT_INSPECTOR_HTTP_SERVER", "DISPLAY",
@@ -486,8 +500,8 @@ class CardNodeRuleTests(unittest.TestCase):
         self.assertIn(("OWNER", ":=", "dbdisplay"), assigns)
         (mode,) = [v for k, op, v in assigns if k == "MODE"]
         self.assertEqual(int(mode, 8) & 0o077, 0)
-        self.assertIn(("TAG", "-=", "uaccess"), assigns)
-        self.assertIn(("TAG", "+=", "systemd"), assigns)
+        # TAG= (assign), not TAG-=: it clears the sticky tags too.
+        self.assertEqual({a for a in assigns if a[0] == "TAG"}, {("TAG", "=", "systemd")})
         self.assertFalse(any(k == "GROUP" or k == "RUN" for k, _, _ in assigns))
         self.assertFalse(KG.udev_match("card[0-9]*", "renderD128"))
 
@@ -497,6 +511,39 @@ class CardNodeRuleTests(unittest.TestCase):
         self.assertLess("71-seat.rules", KIOSK_RULE)
         self.assertLess(KIOSK_RULE, "73-seat-late.rules")
         self.assertEqual([p.name for p in (DISPLAY / "etc/udev/rules.d").iterdir()], [KIOSK_RULE])
+
+    # The card node's lines of Debian trixie's systemd 257 rules (70-uaccess.rules,
+    # 71-seat.rules) and all of 73-seat-late.rules.
+    SEAT_RULES = {
+        "usr/lib/udev/rules.d/70-uaccess.rules": "\n".join([
+            'ACTION=="remove", GOTO="uaccess_end"', 'ENV{MAJOR}=="", GOTO="uaccess_end"',
+            'ENV{ID_GPHOTO2}=="?*", TAG+="uaccess"', 'SUBSYSTEM=="drm", KERNEL=="card*", TAG+="uaccess"',
+            'LABEL="uaccess_end"']),
+        "usr/lib/udev/rules.d/71-seat.rules": "\n".join([
+            'ACTION=="remove", GOTO="seat_end"', 'TAG=="uaccess", SUBSYSTEM!="sound", TAG+="seat"',
+            'SUBSYSTEM=="drm", KERNEL=="card[0-9]*", TAG+="seat", TAG+="master-of-seat"', 'LABEL="seat_end"']),
+        "usr/lib/udev/rules.d/73-seat-late.rules": "\n".join([
+            'ACTION=="remove", GOTO="seat_late_end"',
+            'ENV{ID_SEAT}=="", ENV{ID_AUTOSEAT}=="1", ENV{ID_FOR_SEAT}!="", ENV{ID_SEAT}="seat-$env{ID_FOR_SEAT}"',
+            'ENV{ID_SEAT}=="", IMPORT{parent}="ID_SEAT"', 'ENV{ID_SEAT}!="", TAG+="$env{ID_SEAT}"',
+            'TAG=="uaccess", ENV{MAJOR}!="", RUN{builtin}+="uaccess"', 'LABEL="seat_late_end"']),
+    }
+    OLD_RULE = ('ACTION!="remove", SUBSYSTEM=="drm", ENV{DEVTYPE}=="drm_minor", KERNEL=="card[0-9]*", '
+                'DRIVERS=="amdgpu", OWNER:="dbdisplay", MODE:="0600", TAG-="uaccess", TAG+="systemd", '
+                'SYMLINK+="darkbloom-display"\n')
+
+    def test_the_card_node_never_reaches_the_uaccess_builtin(self):
+        rule = (DISPLAY / "etc/udev/rules.d" / KIOSK_RULE).read_text()
+        ours = dict(self.SEAT_RULES, **{f"etc/udev/rules.d/{KIOSK_RULE}": rule})
+        self.assertFalse(KG.uaccess_reached(DictView(ours)))
+        # Without the rule, and with 651d5aa's TAG-= rule (the hardware run's
+        # udevadm test showed RUN 'uaccess'), the builtin is reached.
+        self.assertTrue(KG.uaccess_reached(DictView(self.SEAT_RULES)))
+        old = dict(self.SEAT_RULES, **{f"etc/udev/rules.d/{KIOSK_RULE}": self.OLD_RULE})
+        self.assertTrue(KG.uaccess_reached(DictView(old)))
+        # A later rule that adds the tag back is caught too.
+        later = dict(ours, **{"etc/udev/rules.d/72-zz.rules": 'SUBSYSTEM=="drm", TAG+="uaccess"\n'})
+        self.assertTrue(KG.uaccess_reached(DictView(later)))
 
 
 class KioskRootScriptTests(unittest.TestCase):
@@ -631,15 +678,18 @@ GOOD_DEVICE = {
 
 
 class KernelCommandLineTests(unittest.TestCase):
-    def test_option_is_appended_for_kiosk_images_only(self):
+    """David, 2026-12-01: kiosk images keep the kernel's fbdev console, so the
+    monitor stays awake and keeps hotplug detect; both kinds of image get the
+    same command line."""
+
+    def test_kiosk_images_get_no_command_line_option_of_their_own(self):
         source = (TEXT / "build.sh").read_text()
-        self.assertEqual(source.count(KIOSK_CMDLINE), 1)
-        self.assertIn(f"KIOSK_CMDLINE={KIOSK_CMDLINE}\n", source)
-        self.assertIn('        KIOSK_OPTION=" $KIOSK_CMDLINE"\n', source)
-        self.assertIn('panic=10 quiet loglevel=4$KIOSK_OPTION" >"$OUT/options"', source)
-        # The release side (dbrelease and the verifier) uses the same string.
-        manifest = (ROOT / "poc-rs/crates/release/src/manifest.rs").read_text()
-        self.assertIn(f'pub const KIOSK_CMDLINE_FLAG: &str = "{KIOSK_CMDLINE}";', manifest)
+        options = source.split("\noptions)\n", 1)[1].split("\n    ;;\n", 1)[0]
+        self.assertNotIn("DISPLAY_KIOSK", options)
+        self.assertIn('panic=10 quiet loglevel=4" >"$OUT/options"', options)
+        for path in (TEXT / "build.sh", ROOT / "poc-rs/crates/release/src/manifest.rs",
+                     ROOT / "poc-rs/crates/tpmattest/src/policy.rs", ROOT / "poc-rs/crates/cli/src/bin/dbrelease.rs"):
+            self.assertNotIn("fbdev_emulation", path.read_text(), path)
 
     @unittest.skipUnless(platform.system() == "Linux" and platform.machine() == "x86_64",
                          "build.sh runs only on x86_64 Linux")
@@ -662,8 +712,7 @@ class KernelCommandLineTests(unittest.TestCase):
                 outputs[kiosk] = (out / "options").read_text()
         self.assertNotIn("drm_kms_helper", outputs[0])
         self.assertTrue(outputs[0].endswith(" quiet loglevel=4\n"))
-        self.assertEqual(outputs[1], outputs[0][:-1] + " " + KIOSK_CMDLINE + "\n")
-        self.assertEqual(outputs[1].split().count(KIOSK_CMDLINE), 1)
+        self.assertEqual(outputs[1], outputs[0])
 
 
 class StagingTests(unittest.TestCase):
@@ -717,7 +766,8 @@ class StagingTests(unittest.TestCase):
         base = unit(TEXT / "rootfs/etc/systemd/system/dbnode.service")["Service"]["ExecStart"][0]
         drop_in = KG.parse((generated / "etc/systemd/system/dbnode.service.d/30-display.conf").read_text())["Service"]
         self.assertEqual(drop_in["ExecStart"][0], "")
-        self.assertEqual(drop_in["ExecStart"][1].split(), base.split() + ["-display-dir", "/run/darkbloom/display"])
+        self.assertEqual(drop_in["ExecStart"][1].split(),
+                         base.split() + ["-display-dir", "/run/darkbloom/display", "-display-unit", KIOSK_UNIT])
         self.assertEqual(len(drop_in["ExecStart"]), 2)
         self.assertEqual(drop_in["ReadWritePaths"], ["/run/darkbloom/display"])
 

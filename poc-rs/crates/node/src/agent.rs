@@ -64,6 +64,10 @@ pub struct Config {
     /// [`crate::live::DISPLAY_MANIFEST`]). When the file exists, its SHA-256
     /// is attested as `runtime.display_sha256`; `None` or no file: no kiosk.
     pub display_manifest: Option<PathBuf>,
+    /// The kiosk's systemd unit (kiosk images: `dbnode-display.service`).
+    /// Its state is read-only queried and sent as `kiosk_active` and
+    /// `kiosk_restarts` telemetry; `None`: not reported.
+    pub display_unit: Option<String>,
     /// Logger.
     pub logger: Logger,
 }
@@ -517,7 +521,17 @@ impl Session {
                     () = token.cancelled() => return,
                     _ = tick.tick() => {}
                 }
-                if let Some(t) = crate::live::read_telemetry(Path::new(crate::live::DRM_CLASS)) {
+                let mut report = crate::live::read_telemetry(Path::new(crate::live::DRM_CLASS));
+                if let Some(unit) = self.agent.cfg.display_unit.as_deref()
+                    && let Some((active, restarts)) = crate::live::read_kiosk(unit).await
+                {
+                    let t = report.get_or_insert_with(|| wire::Telemetry {
+                        msg_type: wire::msg::TELEMETRY.to_owned(),
+                        ..wire::Telemetry::default()
+                    });
+                    (t.kiosk_active, t.kiosk_restarts) = (Some(active), Some(restarts));
+                }
+                if let Some(t) = report {
                     self.try_send(&t);
                 }
             }

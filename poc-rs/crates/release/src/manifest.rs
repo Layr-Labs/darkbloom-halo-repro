@@ -147,14 +147,6 @@ pub struct Runtime {
     pub display: Option<Artifact>,
 }
 
-/// The kernel command-line flag every display kiosk image carries: no in-kernel
-/// DRM client (fbdev emulation and its console) sets a mode, so only the
-/// kiosk's compositor, as DRM master, lights the monitor. A release that pins
-/// `runtime.display` requires it (dbrelease adds it to `requires.cmdline_flags`,
-/// and the verifier checks it on the measured command line in every channel).
-/// nodeos/text/build.sh appends the same string to kiosk images' options.
-pub const KIOSK_CMDLINE_FLAG: &str = "drm_kms_helper.fbdev_emulation=0";
-
 /// Release-specific requirements; they only add to the verifier's fixed
 /// production requirements.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
