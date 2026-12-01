@@ -38,17 +38,36 @@ page is not in this repository. When the variable is set, `prepare` copies the
 directory to `/usr/share/darkbloom/display/`, lists each file's SHA-256 in
 `/usr/share/darkbloom/display-assets.sha256` (also `out/display-assets.sha256`)
 and records the same rows in `build-inputs.json`. Only then does the image get
-the pinned `cage`, `cog` and `seatd` packages, the `dbdisplay` user, the
-kiosk units, tmpfiles entry and udev rule from [`display/`](display/), and a
-`dbnode.service` drop-in that turns on the feed. Without the variable, the
-image has none of these.
+the kiosk root tree, the `dbdisplay` user, the kiosk unit, tmpfiles entry and
+udev rule from [`display/`](display/), a `dbnode.service` drop-in that turns on
+the feed, and the kernel option `drm_kms_helper.fbdev_emulation=0`. Without the
+variable, the image has none of these and its kernel command line is unchanged.
+
+The kiosk root tree is `/usr/lib/darkbloom/kiosk-root`, inside the measured
+root image. A separate Containerfile stage unpacks into it exactly the Debian
+packages that [`display/grants.allow`](display/grants.allow) lists: `cage`,
+`cog` and their libraries at pinned versions, without seatd, Xwayland, a shell
+or any other program. The kiosk unit runs with that tree as its root, so the
+host `/etc`, the engine libraries, the pairing token and the Wi-Fi profile are
+not in its view. The build stops if a pinned version is no longer in the
+archive; update `grants.allow` in a reviewed change.
 
 The kiosk shows the page on the Halo's own monitor. It starts after the boot
-health census, renders in software, has no device nodes, no network, no
-input devices, no JIT and no inspector, and reads only the page and the live
-feed that `dbnode` writes to `/run/darkbloom/display/`. Connect the monitor
-before boot. `dbnode` attests the digest of the asset list, so the release
-must approve the kiosk with `dbrelease build -display-manifest`.
+health census and runs as `dbdisplay` with no capability and no supplementary
+group. cage opens the display (card) node itself and is its DRM master; no
+seat manager or other root process takes part. The kiosk renders in software,
+holds no other device node, and has no network, input device, JIT or
+inspector. It reads only the page and the live feed that `dbnode` writes to
+`/run/darkbloom/display/`. The engine holds only its render node and
+`/dev/kfd`. Without the kernel's fbdev console, only cage can light the
+monitor. Connect the monitor before boot. `dbnode` attests the digest of the
+asset list, so the release must approve the kiosk with
+`dbrelease build -display-manifest`.
+
+`display/grants.allow` is the one list of what the kiosk holds: the kiosk
+unit's grants, the device access of every unit, the udev rule for the card
+node, all group memberships and the tree's packages. The source checks fail on
+any grant that is not on it.
 
 **Kiosk images serve booth or synthetic traffic only.** The kiosk adds a
 browser engine without Debian security support to the measured image, and it

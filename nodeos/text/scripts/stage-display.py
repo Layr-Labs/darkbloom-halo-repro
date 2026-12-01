@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Stage the optional booth display kiosk into the image build context.
 
-Usage: stage-display.py ASSETS_DIR PROFILE_DIR GENERATED_ROOT RECORD_JSON MANIFEST_OUT
+Usage: stage-display.py ASSETS_DIR PROFILE_DIR GENERATED_ROOT RECORD_JSON MANIFEST_OUT KIOSK_DIR
 
 build.sh runs this only when DARKBLOOM_DISPLAY_ASSETS is set. Without it, the
 image gets none of these files.
@@ -14,8 +14,11 @@ image gets none of these files.
   the release pins. MANIFEST_OUT receives the same bytes for dbrelease, and
   RECORD_JSON the same rows for build-inputs.json. Hashes are taken from the
   bytes written, never from a second read of the source.
-- The kiosk units, tmpfiles and udev rule under PROFILE_DIR/display/ are
-  copied into GENERATED_ROOT.
+- The kiosk unit, tmpfiles entry and udev rule under PROFILE_DIR/display/etc/
+  are copied into GENERATED_ROOT/etc/.
+- PROFILE_DIR/display/grants.allow and scripts/kiosk-root.py are copied to
+  KIOSK_DIR, the input of the Containerfile's kiosk-root stage, which builds
+  the kiosk root tree from the packages that grants.allow lists.
 - A dbnode.service drop-in turns on the feed: it repeats the reviewed
   ExecStart from PROFILE_DIR/rootfs with -display-dir appended, and grants
   write access to the feed directory only.
@@ -31,6 +34,7 @@ import sys
 IMAGE_DIR = "/usr/share/darkbloom/display"
 FEED_DIR = "/run/darkbloom/display"
 DROP_IN = "etc/systemd/system/dbnode.service.d/30-display.conf"
+KIOSK_INPUTS = {"grants.allow": "display/grants.allow", "kiosk-root.py": "scripts/kiosk-root.py"}
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 MAX_FILES = 512
 MAX_BYTES = 64 * 1024 * 1024
@@ -119,7 +123,7 @@ def exec_start(unit_text):
 
 def stage_units(profile, generated):
     display = profile / "display"
-    for source in sorted(p for p in display.rglob("*") if p.is_file()):
+    for source in sorted(p for p in (display / "etc").rglob("*") if p.is_file()):
         write(generated / source.relative_to(display), source.read_bytes())
     command = exec_start((profile / "rootfs/etc/systemd/system/dbnode.service").read_text())
     command[-1] += " \\"
@@ -135,12 +139,19 @@ def stage_units(profile, generated):
     write(generated / DROP_IN, text.encode())
 
 
+def stage_kiosk_inputs(profile, kiosk):
+    kiosk.mkdir(parents=True, exist_ok=True)
+    for name, relative in KIOSK_INPUTS.items():
+        write(kiosk / name, (profile / relative).read_bytes())
+
+
 def main(argv):
-    if len(argv) != 6:
+    if len(argv) != 7:
         raise SystemExit(__doc__)
-    source, profile, generated, record, manifest_out = (Path(a) for a in argv[1:])
+    source, profile, generated, record, manifest_out, kiosk = (Path(a) for a in argv[1:])
     rows, manifest = stage_assets(source, generated)
     stage_units(profile, generated)
+    stage_kiosk_inputs(profile, kiosk)
     manifest_out.write_bytes(manifest)
     record.write_text(json.dumps(dict(manifest_sha256=hashlib.sha256(manifest).hexdigest(), files=rows),
                                  sort_keys=True, indent=2) + "\n")

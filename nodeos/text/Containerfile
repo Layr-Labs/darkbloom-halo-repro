@@ -1,5 +1,34 @@
 # Text-only sealed Node OS.
 ARG BASE=docker.io/library/debian:trixie
+
+# Optional GridLive display kiosk (DARKBLOOM_DISPLAY_ASSETS): the kiosk root
+# tree. A throwaway builder unpacks exactly the pinned packages listed in
+# display/grants.allow (cage, cog and their libraries; no seatd, no Xwayland,
+# no shell) into /out/usr/lib/darkbloom/kiosk-root and checks the tree (see
+# scripts/kiosk-root.py). The final stage copies /out into the measured image;
+# dbnode-display.service uses the tree as RootDirectory=. Without the page,
+# /out stays empty and the stage installs nothing.
+FROM ${BASE} AS kiosk-root
+ARG DISPLAY_KIOSK=0
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
+RUN case "$DISPLAY_KIOSK" in \
+      0) ;; \
+      1) apt-get update && apt-get install -y --no-install-recommends ca-certificates python3-minimal ;; \
+      *) exit 1 ;; \
+    esac
+COPY build/apt/ /etc/apt/sources.list.d/
+COPY build/keyrings/ /usr/share/keyrings/
+COPY build/kiosk/ /kiosk-build/
+RUN mkdir -m 0755 /out \
+ && case "$DISPLAY_KIOSK" in \
+      0) test -z "$(ls -A /kiosk-build)" ;; \
+      1) apt-get update \
+         && python3 -I /kiosk-build/kiosk-root.py /kiosk-build/grants.allow /out \
+         && test -x /usr/sbin/getcap && test -z "$(getcap -r /out)" \
+         && test -z "$(find /out -xdev \( -perm -4000 -o -perm -2000 \) -print -quit)" ;; \
+      *) exit 1 ;; \
+    esac
+
 FROM ${BASE}
 ARG LLAMA_VERSION
 ARG GGML_VERSION
@@ -24,7 +53,7 @@ RUN test -n "$LLAMA_VERSION" && test -n "$GGML_VERSION" \
  && groupadd --system dbjobs \
  && (getent group render >/dev/null || groupadd --system render) \
  && useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --groups tss,dbjobs dbnode \
- && useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --gid dbjobs --groups render,video dbengine
+ && useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --gid dbjobs --groups render dbengine
 
 # AMD PMF opens signed trusted applications through amdtee. The vendor bundles
 # those TA files in amd64-microcode, separately from the graphics firmware.
@@ -44,38 +73,39 @@ RUN case "$WIFI_MODE" in \
       *) exit 1 ;; \
     esac
 
-# Optional GridLive display kiosk (DARKBLOOM_DISPLAY_ASSETS): the cage Wayland
-# kiosk compositor, the cog WPE WebKit browser, the seatd seat manager and the
-# kiosk user, which has no supplementary group. Without the page, none of them
-# enter the image. The packages may add no enabled unit and no setuid or
-# setgid file: Debian's seatd enablement is removed (the kiosk unit pulls in
-# the kiosk-only seatd), and the SysV scripts they add have a native unit or
-# are masked.
-ARG CAGE_VERSION=0.2.0-2
-ARG COG_VERSION=0.18.4-1
-ARG SEATD_VERSION=0.9.1-1
+# Optional GridLive display kiosk (DARKBLOOM_DISPLAY_ASSETS). cage, cog and
+# their libraries live only in the kiosk root tree from the kiosk-root stage:
+# the host image gets no display package, and the tree's files are outside
+# every path that systemd and udev read. The kiosk user has no supplementary
+# group; its uid and gid are the same in the host and in the tree's own
+# minimal /etc/passwd and /etc/group. The build fails if the kiosk adds a
+# setuid or setgid file, a file capability or an enabled unit to the image.
 RUN case "$DISPLAY_KIOSK" in \
       0) ;; \
-      1) snapshot() { \
-           find / -xdev -type f \( -perm -4000 -o -perm -2000 \) -print | sort >"/tmp/$1.setid"; \
-           find /etc/systemd/system /usr/lib/systemd/system /usr/lib/systemd/system-generators \
-             \( -path '*.wants/*' -o -path '*.requires/*' -o -path '*.upholds/*' -o -path '*/system-generators/*' \) \
-             -print | sort >"/tmp/$1.enabled"; \
-           ls -1 /etc/init.d | sort >"/tmp/$1.initd"; } \
-        && snapshot before \
-        && apt-get update \
-        && apt-get install -y --no-install-recommends \
-             "cage=$CAGE_VERSION" "cog=$COG_VERSION" "seatd=$SEATD_VERSION" "libseat1=$SEATD_VERSION" \
-        && apt-get clean && rm -rf /var/lib/apt/lists/* \
-        && rm -f /etc/systemd/system/multi-user.target.wants/seatd.service \
-        && systemctl mask x11-common.service \
-        && snapshot after \
-        && diff /tmp/before.setid /tmp/after.setid \
-        && diff /tmp/before.enabled /tmp/after.enabled \
-        && for script in $(comm -13 /tmp/before.initd /tmp/after.initd); do \
-             test -e "/usr/lib/systemd/system/$script.service" || test -L "/etc/systemd/system/$script.service" || exit 1; done \
-        && rm -f /tmp/before.* /tmp/after.* \
-        && useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin dbdisplay ;; \
+      1) printf '%s\n' \
+           'find / -xdev -type f \( -perm -4000 -o -perm -2000 \) -print | sort' \
+           'getcap -r /usr /etc /var /opt /srv /root /home 2>/dev/null | sort' \
+           "find /etc/systemd/system /usr/lib/systemd/system /usr/lib/systemd/system-generators \\( -path '*.wants/*' -o -path '*.requires/*' -o -path '*.upholds/*' -o -path '*/system-generators/*' \\) -print | sort" \
+           >/var/tmp/kiosk-privileges.sh \
+         && test -x /usr/sbin/getcap \
+         && sh -eu /var/tmp/kiosk-privileges.sh >/var/tmp/kiosk-privileges.before ;; \
+      *) exit 1 ;; \
+    esac
+COPY --from=kiosk-root /out/ /
+RUN case "$DISPLAY_KIOSK" in \
+      0) test ! -e /usr/lib/darkbloom/kiosk-root ;; \
+      1) useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin dbdisplay \
+         && kiosk=/usr/lib/darkbloom/kiosk-root \
+         && test -x "$kiosk/usr/bin/cage" && test -x "$kiosk/usr/bin/cog" && test -L "$kiosk/lib64" \
+         && for absent in usr/bin/Xwayland usr/sbin/seatd usr/bin/seatd-launch usr/bin/bwrap usr/bin/sh bin \
+              etc/passwd etc/group; do test ! -e "$kiosk/$absent" || exit 1; done \
+         && printf 'root:x:0:0:root:/nonexistent:/usr/sbin/nologin\ndbdisplay:x:%s:%s::/nonexistent:/usr/sbin/nologin\n' \
+              "$(id -u dbdisplay)" "$(id -g dbdisplay)" >"$kiosk/etc/passwd" \
+         && printf 'root:x:0:\ndbdisplay:x:%s:\n' "$(id -g dbdisplay)" >"$kiosk/etc/group" \
+         && chmod 0644 "$kiosk/etc/passwd" "$kiosk/etc/group" \
+         && sh -eu /var/tmp/kiosk-privileges.sh >/var/tmp/kiosk-privileges.after \
+         && diff /var/tmp/kiosk-privileges.before /var/tmp/kiosk-privileges.after \
+         && rm /var/tmp/kiosk-privileges.sh /var/tmp/kiosk-privileges.before /var/tmp/kiosk-privileges.after ;; \
       *) exit 1 ;; \
     esac
 
@@ -129,15 +159,15 @@ RUN chmod -R go-w /usr/share/darkbloom /usr/lib/darkbloom /etc/systemd /etc/sysc
  && test "$(stat -Lc %a /usr/lib/firmware/amdtee)" = 755 \
  && for firmware in /usr/lib/firmware/amdtee/*.bin; do \
       test "$(stat -Lc '%u:%g:%a' "$firmware")" = 0:0:644 || exit 1; done \
+ && test "$(id -nG dbengine)" = "dbjobs render" && test -z "$(getent group video | cut -d: -f4)" \
+ && test -z "$(dpkg-query -W -f='${Package}\n' cage cog seatd libseat1 xwayland 2>/dev/null)" \
  && if test "$DISPLAY_KIOSK" = 1; then \
       test "$(id -nG dbdisplay)" = dbdisplay \
-      && test -s /etc/systemd/system/dbnode-display.service && test -s /etc/systemd/system/seatd.service \
+      && test -s /etc/systemd/system/dbnode-display.service \
       && test -s /etc/systemd/system/dbnode.service.d/30-display.conf \
-      && test -s /etc/tmpfiles.d/darkbloom-display.conf && test -s /etc/udev/rules.d/90-darkbloom-display.rules \
-      && test "$(dpkg-query -W -f='${Version}' cage)" = "$CAGE_VERSION" \
-      && test "$(dpkg-query -W -f='${Version}' cog)" = "$COG_VERSION" \
-      && test "$(dpkg-query -W -f='${Version}' seatd)" = "$SEATD_VERSION" \
-      && test -r /usr/share/darkbloom/display/index.html \
+      && test -s /etc/tmpfiles.d/darkbloom-display.conf && test -s /etc/udev/rules.d/72-darkbloom-display.rules \
+      && grep -qx "dbdisplay:x:$(id -u dbdisplay):$(id -g dbdisplay)::/nonexistent:/usr/sbin/nologin" /usr/lib/darkbloom/kiosk-root/etc/passwd \
+      && test -r /usr/share/darkbloom/display/index.html && test -d /usr/lib/darkbloom/kiosk-root/usr/share/darkbloom/display \
       && sha256sum -c --quiet /usr/share/darkbloom/display-assets.sha256 \
       && test "$(find /usr/share/darkbloom/display -type f | wc -l)" = "$(wc -l </usr/share/darkbloom/display-assets.sha256)" \
       && test -z "$(find /usr/share/darkbloom/display ! -type f ! -type d -print -quit)" \
@@ -145,9 +175,9 @@ RUN chmod -R go-w /usr/share/darkbloom /usr/lib/darkbloom /etc/systemd /etc/sysc
     else \
       ! getent passwd dbdisplay >/dev/null && ! getent group dbdisplay >/dev/null \
       && for path in /usr/share/darkbloom/display /usr/share/darkbloom/display-assets.sha256 \
-           /etc/systemd/system/dbnode-display.service /etc/systemd/system/seatd.service \
+           /usr/lib/darkbloom/kiosk-root /etc/systemd/system/dbnode-display.service \
            /etc/systemd/system/dbnode.service.d/30-display.conf /etc/tmpfiles.d/darkbloom-display.conf \
-           /etc/udev/rules.d/90-darkbloom-display.rules /usr/bin/cage /usr/bin/cog /usr/sbin/seatd; do \
+           /etc/udev/rules.d/72-darkbloom-display.rules /usr/bin/cage /usr/bin/cog /usr/sbin/seatd; do \
            test ! -e "$path" || exit 1; done; \
     fi \
  && mkdir -p /usr/share/darkbloom/models \

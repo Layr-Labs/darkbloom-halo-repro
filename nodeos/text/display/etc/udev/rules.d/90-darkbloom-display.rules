@@ -1,3 +1,0 @@
-# Kiosk images only. One stable name for the amdgpu display (primary) node.
-# seatd sees only this node, so it can never hand out a render or compute node.
-SUBSYSTEM=="drm", ENV{DEVTYPE}=="drm_minor", KERNEL=="card[0-9]*", DRIVERS=="amdgpu", SYMLINK+="darkbloom-display"

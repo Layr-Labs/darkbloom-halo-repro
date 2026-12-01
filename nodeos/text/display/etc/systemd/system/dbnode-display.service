@@ -2,22 +2,35 @@
 # Kiosk images only (the build took DARKBLOOM_DISPLAY_ASSETS).
 Description=Darkbloom GridLive display kiosk (cage + cog, software rendering, read-only feed)
 ConditionPathExists=/usr/share/darkbloom/display/index.html
-# Start after the once-only pre-admission boot census and after the engine has
-# loaded its model. A kiosk fault can then never enter the census or block serving.
-BindsTo=seatd.service
-After=seatd.service dbnode-gpu.service dbnode-boot-health.service systemd-tmpfiles-setup.service
+# The display node (72-darkbloom-display.rules) must exist before the device
+# allow-list is resolved, and the kiosk stops if it goes away. Start after the
+# once-only pre-admission boot census and after the engine has loaded its model,
+# so a kiosk fault can never enter the census or block serving.
+BindsTo=dev-darkbloom\x2ddisplay.device
+After=dev-darkbloom\x2ddisplay.device dbnode-gpu.service dbnode-boot-health.service systemd-tmpfiles-setup.service
 
 [Service]
+# Every grant below is listed in display/grants.allow; tests/test_display_kiosk.py
+# fails on any other. PID 1 is the only grantor: no broker, no seat manager.
 User=dbdisplay
 Group=dbdisplay
 UMask=0077
-# Runtime state lives in the private /tmp. /run is hidden.
-Environment=HOME=/tmp/kiosk XDG_RUNTIME_DIR=/tmp/kiosk TMPDIR=/tmp
-Environment=XDG_CACHE_HOME=/tmp/kiosk/cache XDG_DATA_HOME=/tmp/kiosk/data XDG_CONFIG_HOME=/tmp/kiosk/config
-# cage gets its only DRM file descriptor from seatd, for the one display node.
-# Only the DRM backend is loaded: no libinput backend, so no keyboard, pointer
-# or touch device is opened.
-Environment=LIBSEAT_BACKEND=seatd SEATD_SOCK=/run/seatd/seatd.sock WLR_BACKENDS=drm WLR_DRM_DEVICES=/dev/dri/display
+# An empty view: the kiosk root tree holds only the pinned packages in
+# grants.allow (cage, cog and their libraries; no shell, no seatd, no Xwayland).
+# Bind sources are host paths; destinations are inside the tree.
+RootDirectory=/usr/lib/darkbloom/kiosk-root
+BindReadOnlyPaths=/usr/share/darkbloom/display /run/darkbloom/display
+# The one display node, under a real node path: libseat's noop backend opens
+# it with O_NOFOLLOW, so it cannot be a symlink.
+BindPaths=/dev/darkbloom-display:/dev/dri/display
+# Runtime state lives in the private /tmp.
+Environment=HOME=/tmp XDG_RUNTIME_DIR=/tmp TMPDIR=/tmp
+Environment=XDG_CACHE_HOME=/tmp/cache XDG_DATA_HOME=/tmp/data XDG_CONFIG_HOME=/tmp/config
+# cage opens the display node itself and becomes DRM master as its first
+# opener (libseat noop backend: no seat manager, no VT handling). Only the DRM
+# backend is loaded: no libinput backend, so no keyboard, pointer or touch
+# device is opened.
+Environment=LIBSEAT_BACKEND=noop WLR_BACKENDS=drm WLR_DRM_DEVICES=/dev/dri/display
 # Software rendering only. The compositor and WebKit submit no GPU work, so the
 # engine stays the only GPU client (amdgpu enforce_isolation serializes all GPU
 # clients and runs the cleaner shader between them).
@@ -28,9 +41,11 @@ Environment=JSC_useJIT=false JSC_useWasm=false
 # user namespaces and mount system calls that this unit forbids. This variable
 # is WebKit's only switch for it; the systemd sandbox below is the boundary.
 Environment=WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+# GStreamer scans its (empty) plugin set in-process; GSettings keeps settings in
+# memory (the tree has no dconf and there is no D-Bus).
+Environment=GST_REGISTRY_FORK=no GSETTINGS_BACKEND=memory
 Environment=COG_PLATFORM_WL_VIEW_FULLSCREEN=1
 UnsetEnvironment=WEBKIT_INSPECTOR_SERVER WEBKIT_INSPECTOR_HTTP_SERVER DISPLAY WAYLAND_DISPLAY
-ExecStartPre=/usr/bin/mkdir -m 0700 /tmp/kiosk
 # The page reads one other local file (the feed) with XHR. No inspector, no
 # automation, no console output. A crashed WebKit web process is restarted.
 ExecStart=/usr/bin/cage -- /usr/bin/cog --platform=wl --webprocess-failure=restart \
@@ -48,27 +63,33 @@ CPUWeight=20
 MemoryMax=2G
 LimitCORE=0
 NoNewPrivileges=yes
+CapabilityBoundingSet=
 ProtectSystem=strict
 ProtectHome=yes
-PrivateTmp=yes
-# No device nodes at all: no DRM, input, VT, TPM or compute node.
+PrivateTmp=disconnected
+# A private /dev with only the devices allowed below (strict: not even the
+# pseudo TTYs). The host /dev/shm and /dev/hugepages are replaced by empty
+# private instances.
 PrivateDevices=yes
-PrivateNetwork=yes
+DevicePolicy=strict
+DeviceAllow=/dev/darkbloom-display rw
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/zero rw
+DeviceAllow=/dev/urandom r
+DeviceAllow=/dev/random r
+TemporaryFileSystem=/dev/shm:mode=1777 /dev/hugepages:ro
+# Executables: cage, cog and the library directory (shared libraries and
+# WebKit's own helper processes need exec mappings). + means inside the tree.
+NoExecPaths=+/
+ExecPaths=+/usr/bin/cage +/usr/bin/cog +/usr/lib/x86_64-linux-gnu
+PrivatePIDs=yes
 PrivateIPC=yes
+PrivateNetwork=yes
 IPAddressDeny=any
-# What file:// can reach: the page, the feed directory and the seatd socket
-# from Darkbloom state, and the public system files fonts, WebKit and Mesa use.
-TemporaryFileSystem=/run:ro /usr/share/darkbloom:ro /var:ro
-BindReadOnlyPaths=/run/darkbloom/display /run/seatd /usr/share/darkbloom/display
-InaccessiblePaths=-/etc/NetworkManager -/etc/darkbloom-nodeos-release -/usr/lib/darkbloom -/boot -/mnt -/media
-# Helpers that must never run in the kiosk: Xwayland (a hard dependency of
-# cage), WebKit's sandbox helpers (the sandbox is off) and seatd-launch.
-InaccessiblePaths=-/usr/bin/Xwayland -/usr/bin/bwrap -/usr/bin/xdg-dbus-proxy -/usr/bin/seatd-launch
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
-ProtectControlGroups=yes
-ProtectClock=yes
+ProtectControlGroups=strict
 ProtectHostname=yes
 ProtectProc=invisible
 LockPersonality=yes
@@ -78,11 +99,10 @@ RestrictNamespaces=yes
 # AF_NETLINK: the wlroots session needs a udev monitor socket. PrivateNetwork
 # keeps it in an empty network namespace.
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
-DevicePolicy=closed
-CapabilityBoundingSet=
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-SystemCallFilter=~@debug @mount @module @raw-io @reboot @swap
+# @clock here instead of ProtectClock=, which would also grant char-rtc.
+SystemCallFilter=~@debug @mount @module @raw-io @reboot @swap @clock
 StandardOutput=null
 StandardError=null
 

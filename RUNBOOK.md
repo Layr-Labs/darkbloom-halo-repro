@@ -365,7 +365,9 @@ sections before signing. The initrd checker must find the signed SHA-384
 module and narrow early loader. Debug, external journal export, and free-form
 agent arguments are rejected by the text profile. If you set
 `DARKBLOOM_DISPLAY_ASSETS`, also review `display_assets` in `build-inputs.json`
-and `out/display-assets.sha256`; see the [text image README](nodeos/text/README.md).
+and `out/display-assets.sha256`, and check that `out/options` ends with
+`drm_kms_helper.fbdev_emulation=0`. An image without the display must not
+have that option. See the [text image README](nodeos/text/README.md).
 
 ## 3. Sign, install, and take a calibration capture
 
@@ -503,7 +505,9 @@ A kiosk image (built with `DARKBLOOM_DISPLAY_ASSETS`) must be approved as one.
 `-display-manifest` pins the digest of its display asset list as
 `runtime.display`. The verifier rejects a kiosk image whose release lacks it,
 and a release with it whose image lacks the kiosk. Check that the reviewed
-template shows `runtime.display` only for a kiosk image.
+template shows `runtime.display` only for a kiosk image. The template's load
+options come from the signed UKI, so a kiosk template must show
+`drm_kms_helper.fbdev_emulation=0` there and other templates must not.
 
 ### Approve the direct shim release on the Mac
 
@@ -685,3 +689,7 @@ On a Halo booted from a kiosk image (built with `DARKBLOOM_DISPLAY_ASSETS`),
 `dbnode` writes each snapshot to `/run/darkbloom/display/live.json` and the
 Halo's own monitor shows the page. Other images have no display directory and
 write nothing. Use kiosk images for booth or synthetic traffic only.
+
+A kiosk image has no kernel console on the monitor
+(`drm_kms_helper.fbdev_emulation=0`). The monitor stays dark until the kiosk
+starts, and the telemetry field `display_lit` reports whether cage has lit it.
