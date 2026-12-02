@@ -1085,6 +1085,14 @@ pub struct Telemetry {
     /// Kiosk images only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kiosk_stderr_tail: Option<String>,
+    /// How often the agent wrote the kiosk's `live.json` since it started.
+    /// Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feed_writes: Option<i64>,
+    /// The last reason a `live.json` write failed or was skipped (at most
+    /// [`FEED_ERROR_MAX`] printable ASCII bytes, [`short_text`]). Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feed_write_error: Option<String>,
 }
 
 /// The most kiosk stderr text a telemetry report carries ([`Telemetry::kiosk_stderr_tail`]).
@@ -1148,6 +1156,15 @@ pub struct LiveScreen {
     pub received_ms: i64,
     /// The snapshot totals at that moment.
     pub totals: LiveTotals,
+}
+
+/// The longest [`Telemetry::feed_write_error`].
+pub const FEED_ERROR_MAX: usize = 160;
+
+/// The first `max` bytes of `text` with only printable ASCII kept (no
+/// newlines): the rule for [`Telemetry::feed_write_error`], on both sides.
+pub fn short_text(text: &str, max: usize) -> String {
+    text.bytes().filter(|b| b.is_ascii_graphic() || *b == b' ').take(max).map(char::from).collect()
 }
 
 /// The live feed snapshot version.
@@ -1264,6 +1281,10 @@ pub struct LiveDisplay {
     /// The end of the kiosk's stderr (kiosk-written, bounded and filtered by
     /// [`kiosk_stderr_tail`]); `null` on images without the kiosk.
     pub kiosk_stderr_tail: Option<String>,
+    /// `live.json` writes since the agent started; `null` on images without the kiosk.
+    pub feed_writes: Option<i64>,
+    /// The last failed or skipped `live.json` write; `null` if none or without the kiosk.
+    pub feed_write_error: Option<String>,
 }
 
 /// A job on the live feed (metadata only).
@@ -1563,6 +1584,8 @@ mod tests {
             display_device_active: Some(true),
             display_node: Some("card0".to_owned()),
             kiosk_stderr_tail: Some("[backend/drm] no outputs\n".to_owned()),
+            feed_writes: Some(3),
+            feed_write_error: Some("display directory missing".to_owned()),
         };
         assert_eq!(
             String::from_utf8(marshal(&t).unwrap()).unwrap(),
@@ -1570,7 +1593,8 @@ mod tests {
                 r#"{"type":"telemetry","gpu_busy_pct":87,"mem_used_bytes":5,"mem_total_bytes":9,"display_connected":true,"#,
                 r#""display_lit":false,"kiosk_active":false,"kiosk_restarts":2,"kiosk_result":"exit-code","#,
                 r#""kiosk_exit_code":"exited","kiosk_exit_status":159,"kiosk_substate":"auto-restart","display_device_active":true,"#,
-                r#""display_node":"card0","kiosk_stderr_tail":"[backend/drm] no outputs\n"}"#
+                r#""display_node":"card0","kiosk_stderr_tail":"[backend/drm] no outputs\n","feed_writes":3,"#,
+                r#""feed_write_error":"display directory missing"}"#
             )
         );
         let back: Telemetry = db_gojson::from_slice(marshal(&t).unwrap().as_slice()).unwrap();
@@ -1605,7 +1629,7 @@ mod tests {
             concat!(
                 r#"{"connected":true,"lit":true,"kiosk_active":null,"kiosk_restarts":null,"kiosk_result":null,"#,
                 r#""kiosk_exit_code":null,"kiosk_exit_status":null,"kiosk_substate":null,"display_device_active":null,"#,
-                r#""display_node":null,"kiosk_stderr_tail":null}"#
+                r#""display_node":null,"kiosk_stderr_tail":null,"feed_writes":null,"feed_write_error":null}"#
             )
         );
         let kiosk = LiveDisplay {
@@ -1623,9 +1647,11 @@ mod tests {
             concat!(
                 r#"{"connected":true,"lit":true,"kiosk_active":false,"kiosk_restarts":3,"kiosk_result":"signal","#,
                 r#""kiosk_exit_code":"killed","kiosk_exit_status":31,"kiosk_substate":"auto-restart","display_device_active":true,"#,
-                r#""display_node":null,"kiosk_stderr_tail":null}"#
+                r#""display_node":null,"kiosk_stderr_tail":null,"feed_writes":null,"feed_write_error":null}"#
             )
         );
+        assert_eq!(short_text("os error 2:\n\x1b[1m no such file", 18), "os error 2:[1m no ");
+        assert_eq!(short_text(&"e".repeat(400), FEED_ERROR_MAX).len(), FEED_ERROR_MAX);
         // Kiosk text keeps only its last KIOSK_STDERR_MAX bytes of printable ASCII and newlines.
         assert_eq!(kiosk_stderr_tail(b"ok \x1b[31mred\x1b[0m\r\n\xff\tend"), "ok [31mred[0m\nend");
         let long = [b"x".repeat(2000), b"tail\n".to_vec()].concat();

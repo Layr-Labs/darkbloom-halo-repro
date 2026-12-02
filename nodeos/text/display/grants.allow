@@ -33,7 +33,7 @@ kiosk CapabilityBoundingSet
 # the capture unit can join it (40-proof.conf).
 noproof kiosk PrivateTmp disconnected
 proof kiosk PrivateTmp yes
-kiosk StandardOutput null
+kiosk StandardOutput truncate:/run/darkbloom/display-diag/kiosk.err
 kiosk RootDirectory /usr/lib/darkbloom/kiosk-root
 kiosk BindPaths /dev/darkbloom-display:/dev/dri/card0
 kiosk BindReadOnlyPaths /usr/share/darkbloom/display

@@ -115,6 +115,8 @@ pub struct Agent {
     engine: Arc<dyn Engine>,
     agent_hash: String,
     display_hash: String,
+    /// The kiosk feed's writes (kiosk images), reported in telemetry.
+    feed: crate::live::FeedStats,
     log: Logger,
 }
 
@@ -151,7 +153,7 @@ impl Agent {
         let status = cfg.status.clone().unwrap_or_else(|| Arc::new(collect_status));
         let log = cfg.logger.clone();
         let display_hash = display_hash(cfg.display_manifest.as_deref());
-        Arc::new(Self { cfg, status, att, engine, agent_hash: self_hash(), display_hash, log })
+        Arc::new(Self { cfg, status, att, engine, agent_hash: self_hash(), display_hash, feed: crate::live::FeedStats::default(), log })
     }
 
     /// SHA-256 of the running agent binary.
@@ -545,6 +547,14 @@ impl Session {
                         device.map_or((None, None), |d| (d.active, d.node));
                     t.kiosk_stderr_tail = self.agent.cfg.display_stderr.as_deref().and_then(crate::live::read_stderr_tail);
                 }
+                if self.agent.cfg.display_dir.is_some() {
+                    let t = report.get_or_insert_with(|| wire::Telemetry {
+                        msg_type: wire::msg::TELEMETRY.to_owned(),
+                        ..wire::Telemetry::default()
+                    });
+                    let (writes, error) = self.agent.feed.report();
+                    (t.feed_writes, t.feed_write_error) = (Some(writes), error);
+                }
                 if let Some(t) = report {
                     self.try_send(&t);
                 }
@@ -566,15 +576,22 @@ impl Session {
         let Some(dir) = a.cfg.display_dir.clone() else { return };
         let Ok(live) = db_gojson::from_slice::<wire::Live>(data) else {
             logf!(a.log, "ignoring malformed live snapshot");
+            a.feed.record(Err("malformed live snapshot".to_owned()));
             return;
         };
         let id = a.att.provider_id();
         let written = tokio::task::spawn_blocking(move || crate::live::write_live(&dir, &id, live.snapshot)).await;
-        if let Ok(Err(e)) = written
+        let outcome = match written {
+            Ok(Ok(done)) => Ok(done),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(e) => Err(format!("write task: {e}")),
+        };
+        if let Err(e) = &outcome
             && !self.display_warned.swap(true, Ordering::Relaxed)
         {
             logf!(a.log, "live display: {e}");
         }
+        a.feed.record(outcome);
     }
 
     /// The statement is re-collected for every quote so status changes (for

@@ -64,6 +64,8 @@ pub(crate) fn sane_telemetry(data: &[u8]) -> Option<wire::Telemetry> {
         *word = word.take().filter(|v| systemd_word(v));
     }
     t.display_node = t.display_node.filter(|v| wire::drm_node_name(v));
+    t.feed_writes = t.feed_writes.filter(|v| *v >= 0);
+    t.feed_write_error = t.feed_write_error.map(|e| wire::short_text(&e, wire::FEED_ERROR_MAX));
     // Kiosk-written text: the same bound and filter the agent applies.
     t.kiosk_stderr_tail = t.kiosk_stderr_tail.map(|s| wire::kiosk_stderr_tail(s.as_bytes()));
     Some(t)
@@ -125,6 +127,8 @@ pub(crate) fn build(st: &State, started: &GoTime, own_provider: Option<String>, 
                         display_device_active: t.display_device_active,
                         display_node: t.display_node.clone(),
                         kiosk_stderr_tail: t.kiosk_stderr_tail.clone(),
+                        feed_writes: t.feed_writes,
+                        feed_write_error: t.feed_write_error.clone(),
                     })
                 }),
                 last_tok_s: ps.last_text_usage.and_then(|(tokens, gpu_ms)| (gpu_ms > 0).then(|| tokens as f64 * 1000.0 / gpu_ms as f64)),
@@ -522,7 +526,8 @@ mod tests {
             p["display"],
             serde_json::json!({"connected": true, "lit": true, "kiosk_active": null, "kiosk_restarts": null,
                 "kiosk_result": null, "kiosk_exit_code": null, "kiosk_exit_status": null, "kiosk_substate": null,
-                "display_device_active": null, "display_node": null, "kiosk_stderr_tail": null})
+                "display_device_active": null, "display_node": null, "kiosk_stderr_tail": null,
+                "feed_writes": null, "feed_write_error": null})
         );
         assert_eq!(p["last_tok_s"], 30.0);
         assert_eq!(p["serving"], serde_json::json!(["job-queued"]));
@@ -644,6 +649,7 @@ mod tests {
         (t.kiosk_substate, t.display_device_active) = (Some("auto-restart".to_owned()), Some(true));
         t.kiosk_stderr_tail = Some("[render/allocator] Failed to create allocator\n".to_owned());
         t.display_node = Some("card0".to_owned());
+        (t.feed_writes, t.feed_write_error) = (Some(0), Some("display directory missing".to_owned()));
         let p = build(&st, &GoTime::now_utc(), None, &GoTime::now_utc()).providers.remove(0);
         assert_eq!(
             p.display,
@@ -659,6 +665,8 @@ mod tests {
                 display_device_active: Some(true),
                 display_node: Some("card0".to_owned()),
                 kiosk_stderr_tail: Some("[render/allocator] Failed to create allocator\n".to_owned()),
+                feed_writes: Some(0),
+                feed_write_error: Some("display directory missing".to_owned()),
             })
         );
         st.conns.get_mut(&1).unwrap().1.last_text_usage = None;
@@ -727,6 +735,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!((t.kiosk_result, t.kiosk_exit_code, t.kiosk_exit_status, t.kiosk_substate), (None, None, None, None));
+        // Feed write diagnostics: a count and a short printable reason.
+        let t = sane_telemetry(br#"{"type":"telemetry","feed_writes":-2,"feed_write_error":"bad\nline\u001b"}"#).unwrap();
+        assert_eq!((t.feed_writes, t.feed_write_error.as_deref()), (None, Some("badline")));
+        let long = format!(r#"{{"type":"telemetry","feed_writes":5,"feed_write_error":"{}"}}"#, "e".repeat(500));
+        let t = sane_telemetry(long.as_bytes()).unwrap();
+        assert_eq!((t.feed_writes, t.feed_write_error.map(|e| e.len())), (Some(5), Some(wire::FEED_ERROR_MAX)));
         // The display node is a DRM kernel name or nothing.
         for (node, kept) in [("card0", true), ("renderD128", true), ("card", false), ("card0;x", false), ("../card0", false)] {
             let t = sane_telemetry(format!(r#"{{"type":"telemetry","display_node":"{node}"}}"#).as_bytes()).unwrap();

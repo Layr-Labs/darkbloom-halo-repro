@@ -53,7 +53,11 @@ LOADER = "/usr/lib64/ld-linux-x86-64.so.2"
 CHROOT = "/usr/sbin/chroot"
 # Empty directories that systemd mounts over or binds into (they cannot be
 # created later: the tree is read-only in the image).
-MOUNT_POINTS = ("dev", "proc", "sys", "run", "tmp", "var/tmp", "usr/share/darkbloom/display")
+# run/darkbloom/display is the feed bind's target. systemd 257 mounts a fresh
+# tmpfs on the tree's /run (MountAPIVFS) and creates the target there, so this
+# directory is covered at run time; it keeps the target explicit if that
+# tmpfs is ever not mounted.
+MOUNT_POINTS = ("dev", "proc", "sys", "run", "run/darkbloom/display", "tmp", "var/tmp", "usr/share/darkbloom/display")
 TOP_LEVEL = {"usr", "etc"}
 NAME = re.compile(r"[a-z0-9][a-z0-9+.-]+\Z")
 VERSION = re.compile(r"[0-9][A-Za-z0-9.+~:-]*\Z")

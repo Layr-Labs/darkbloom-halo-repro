@@ -285,6 +285,37 @@ pub fn read_screen(path: &Path, last: Option<CaptureStamp>) -> Option<(CaptureSt
     (after == before && wire::screen_png_complete(&png)).then_some((before, png))
 }
 
+/// How the agent's `live.json` writes went, for telemetry: the number of
+/// writes since the agent started and the last reason one failed or was
+/// skipped (kept after later writes succeed, so a past failure stays visible).
+#[derive(Debug, Default)]
+pub struct FeedStats {
+    writes: std::sync::atomic::AtomicI64,
+    error: std::sync::Mutex<Option<String>>,
+}
+
+impl FeedStats {
+    /// Records one write attempt: `Ok(true)` written, `Ok(false)` skipped
+    /// because the display directory is missing, `Err` the reason it failed.
+    pub fn record(&self, outcome: Result<bool, String>) {
+        let error = match outcome {
+            Ok(true) => {
+                self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            Ok(false) => "display directory missing".to_owned(),
+            Err(e) => e,
+        };
+        *self.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wire::short_text(&error, wire::FEED_ERROR_MAX));
+    }
+
+    /// (writes, last error).
+    pub fn report(&self) -> (i64, Option<String>) {
+        let error = self.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        (self.writes.load(std::sync::atomic::Ordering::Relaxed), error)
+    }
+}
+
 /// The kiosk's `live.json`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -460,6 +491,26 @@ mod tests {
         let big = [&png[..8], &vec![0u8; db_wire::SCREEN_MAX_BYTES], &png[png.len() - 12..]].concat();
         std::fs::write(&file, &big).unwrap();
         assert_eq!(read_screen(&file, None), None, "over the size cap");
+    }
+
+    #[test]
+    fn feed_stats_count_writes_and_keep_the_last_failure() {
+        let stats = FeedStats::default();
+        assert_eq!(stats.report(), (0, None));
+        stats.record(Ok(true));
+        stats.record(Ok(true));
+        assert_eq!(stats.report(), (2, None));
+        stats.record(Ok(false));
+        assert_eq!(stats.report(), (2, Some("display directory missing".to_owned())));
+        stats.record(Err("Permission denied (os error 13)\n".to_owned()));
+        stats.record(Ok(true));
+        assert_eq!(stats.report(), (3, Some("Permission denied (os error 13)".to_owned())));
+        stats.record(Err("x".repeat(500)));
+        assert_eq!(stats.report().1.unwrap().len(), db_wire::FEED_ERROR_MAX);
+        // A real write into a missing directory is reported, not silent.
+        let dir = scratch("feed-missing").join("display");
+        stats.record(write_live(&dir, "p", db_wire::LiveSnapshot::default()).map_err(|e| e.to_string()));
+        assert_eq!(stats.report().1.as_deref(), Some("display directory missing"));
     }
 
     #[test]

@@ -154,7 +154,9 @@ telemetry, read-only from systemd, and the booth feed shows it as
 | `kiosk_exit_status` | `ExecMainStatus` | With `exited` the exit status, with `killed` or `dumped` the signal number. |
 | `display_device_active` | the display node's device unit `ActiveState` | `false`: udev has not named the card node, so the kiosk cannot start. |
 | `display_node` | the device unit's `SysFSPath` | The card node's kernel name. The kiosk expects `card0` (see below). |
-| `kiosk_stderr_tail` | the unit's `StandardError=` file | The last 1024 bytes cage and cog wrote to stderr since the last start (printable ASCII only): wlroots and WebKit name their errors here. |
+| `kiosk_stderr_tail` | the unit's `StandardOutput=`/`StandardError=` file | The last 1024 bytes cage and cog wrote since the last start (printable ASCII only): wlroots and WebKit errors, and the page's console messages (`--enable-write-console-messages-to-stdout`), including WebKit's own reason when it refuses to load the feed. |
+| `feed_writes` | `dbnode` | How often `dbnode` wrote `/run/darkbloom/display/live.json` since it started. `0` while the coordinator pushes snapshots means the feed never reached the file. |
+| `feed_write_error` | `dbnode` | The last reason a write failed or was skipped (`display directory missing`, an OS error, `malformed live snapshot`); it stays after later writes succeed. |
 
 The kiosk binds the card node into its private `/dev` at its kernel name,
 `/dev/dri/card0`, because libdrm tells a primary node from a render node only

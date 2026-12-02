@@ -523,7 +523,9 @@ class KioskUnitTests(unittest.TestCase):
     def test_stderr_goes_to_the_file_dbnode_reads_outside_the_kiosk_view(self):
         # systemd opens the file on the host, as root, before RootDirectory=;
         # tmpfiles makes it root:dbnode 0640 and truncate: keeps that.
-        self.assertEqual(self.service["StandardOutput"], ["null"])
+        # stdout (the page's console messages) and stderr name the same file,
+        # so systemd opens it once and duplicates the descriptor.
+        self.assertEqual(self.service["StandardOutput"], self.service["StandardError"])
         (stderr,) = self.service["StandardError"]
         kind, _, path = stderr.partition(":")
         self.assertEqual(kind, "truncate")
@@ -553,7 +555,7 @@ class KioskUnitTests(unittest.TestCase):
         argv = command.split()
         self.assertEqual(argv[:4], ["/usr/bin/cage", "--", "/usr/bin/cog", "--platform=wl"])
         for flag in ("--allow-file-access-from-file-urls=true", "--allow-universal-access-from-file-urls=false",
-                     "--enable-developer-extras=false"):
+                     "--enable-developer-extras=false", "--enable-write-console-messages-to-stdout=true"):
             self.assertIn(flag, argv)
         self.assertEqual(argv[-1], "file:///usr/share/darkbloom/display/index.html?feed=file:///run/darkbloom/display/live.json")
         for forbidden in ("--automation", "--ignore-tls-errors", "--proxy", "--web-extensions-dir", "--enable-sandbox", "-s"):
@@ -569,7 +571,7 @@ class KioskUnitTests(unittest.TestCase):
         for value in self.service["BindReadOnlyPaths"]:
             for path in value.split():
                 inside = path.split(":")[-1].lstrip("/")
-                self.assertTrue(inside in points or inside.startswith("run/"), inside)
+                self.assertIn(inside, points)
         self.assertTrue({"dev", "proc", "sys", "run", "tmp", "var/tmp"} <= points)
 
     def test_old_design_is_gone(self):

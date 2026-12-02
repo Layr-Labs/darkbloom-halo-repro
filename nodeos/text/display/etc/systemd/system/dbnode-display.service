@@ -51,10 +51,12 @@ Environment=GST_REGISTRY_FORK=no GSETTINGS_BACKEND=memory
 Environment=COG_PLATFORM_WL_VIEW_FULLSCREEN=1
 UnsetEnvironment=WEBKIT_INSPECTOR_SERVER WEBKIT_INSPECTOR_HTTP_SERVER DISPLAY WAYLAND_DISPLAY
 # The page reads one other local file (the feed) with XHR. No inspector, no
-# automation, no console output. A crashed WebKit web process is restarted.
+# automation. The page's console messages (WebKit's own load and security
+# errors among them) go to stdout, the diagnostics file below, so a feed
+# that never loads names its reason. A crashed WebKit web process is restarted.
 ExecStart=/usr/bin/cage -- /usr/bin/cog --platform=wl --webprocess-failure=restart \
   --allow-file-access-from-file-urls=true --allow-universal-access-from-file-urls=false \
-  --enable-developer-extras=false --enable-write-console-messages-to-stdout=false \
+  --enable-developer-extras=false --enable-write-console-messages-to-stdout=true \
   file:///usr/share/darkbloom/display/index.html?feed=file:///run/darkbloom/display/live.json
 # cage exits 0 when cog exits, so restart on every exit, not only on failure.
 Restart=always
@@ -111,12 +113,15 @@ SystemCallFilter=~@debug @mount @module @raw-io @reboot @swap @clock
 # with SIGSYS without it). Since Linux 5.2 it reports page-cache residency
 # only for anonymous memory and files the caller could write.
 SystemCallFilter=mincore
-StandardOutput=null
-# Diagnostics (David, 2026-12-01): cage's and cog's error messages go to a
-# root-owned file outside the kiosk's view, emptied at each start. systemd
-# opens it on the host, as root, before it enters RootDirectory=; the kiosk
-# holds only the write descriptor. tmpfiles creates it root:dbnode 0640, and
-# O_TRUNC keeps that owner and mode, so dbnode can read it for telemetry.
+# Diagnostics (David, 2026-12-01): cage's and cog's error messages and the
+# page's console messages go to a root-owned file outside the kiosk's view,
+# emptied at each start. systemd opens it on the host, as root, before it
+# enters RootDirectory=, once: stdout and stderr name the same file, so stderr
+# is a duplicate of stdout's descriptor (one offset, nothing overwritten). The
+# kiosk holds only that write descriptor. tmpfiles creates the file root:dbnode
+# 0640, and O_TRUNC keeps that owner and mode, so dbnode can read it for
+# telemetry.
+StandardOutput=truncate:/run/darkbloom/display-diag/kiosk.err
 StandardError=truncate:/run/darkbloom/display-diag/kiosk.err
 
 [Install]
