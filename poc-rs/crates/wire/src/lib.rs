@@ -39,6 +39,8 @@ pub mod msg {
     pub const JOB_ERROR: &str = "job_error";
     /// [`super::Telemetry`].
     pub const TELEMETRY: &str = "telemetry";
+    /// [`super::Screen`] (display proof images only).
+    pub const SCREEN: &str = "screen";
     // coordinator -> provider
     /// [`super::Welcome`].
     pub const WELCOME: &str = "welcome";
@@ -1104,6 +1106,50 @@ pub fn drm_node_name(name: &str) -> bool {
         .any(|p| name.strip_prefix(p).is_some_and(|n| (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())))
 }
 
+/// The largest screen capture a [`Screen`] message may carry.
+pub const SCREEN_MAX_BYTES: usize = 512 * 1024;
+
+/// Whether `png` is one whole PNG file of at most [`SCREEN_MAX_BYTES`]: the
+/// PNG signature first and the `IEND` chunk (with its fixed CRC) last. A
+/// capture still being written ends elsewhere, so the agent never sends it
+/// and the coordinator never stores it.
+pub fn screen_png_complete(png: &[u8]) -> bool {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    const IEND: &[u8] = b"\0\0\0\0IEND\xaeB`\x82";
+    png.len() <= SCREEN_MAX_BYTES && png.len() >= SIGNATURE.len() + IEND.len() && png.starts_with(SIGNATURE) && png.ends_with(IEND)
+}
+
+/// One screen capture of a display proof image's monitor (what the kiosk
+/// shows), sent when a new capture exists. Display proof only: it never
+/// changes admission, routing or billing.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Screen {
+    /// [`msg::SCREEN`].
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    /// When the capture was written (the file's modification time, the
+    /// provider's clock, unix ms).
+    pub captured_ms: i64,
+    /// The PNG ([`screen_png_complete`]).
+    #[serde(with = "db_gojson::b64")]
+    pub png: Vec<u8>,
+}
+
+/// One stored capture, as `GET /v1/live/screens/{provider}` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveScreen {
+    /// Sequence number per provider: the PNG is `/v1/live/screens/{provider}/{n}.png`.
+    pub n: u64,
+    /// [`Screen::captured_ms`].
+    pub captured_ms: i64,
+    /// When the coordinator received it (coordinator clock).
+    pub received_ms: i64,
+    /// The snapshot totals at that moment.
+    pub totals: LiveTotals,
+}
+
 /// The live feed snapshot version.
 pub const LIVE_VERSION: i64 = 1;
 
@@ -1587,6 +1633,17 @@ mod tests {
         assert_eq!(tail.len(), KIOSK_STDERR_MAX);
         assert!(tail.ends_with("tail\n"));
         assert_eq!(kiosk_stderr_tail(b""), "");
+        // A screen capture is one whole PNG within the size cap.
+        let png = [b"\x89PNG\r\n\x1a\n".as_slice(), b"IHDR-and-data", b"\0\0\0\0IEND\xaeB`\x82"].concat();
+        assert!(screen_png_complete(&png));
+        assert!(!screen_png_complete(&png[..png.len() - 1]), "a capture still being written");
+        assert!(!screen_png_complete(b""));
+        assert!(!screen_png_complete(&[b"GIF89a".as_slice(), &png[8..]].concat()));
+        let big = [&png[..8], &vec![0u8; SCREEN_MAX_BYTES], &png[png.len() - 12..]].concat();
+        assert!(!screen_png_complete(&big), "over the size cap");
+        let s = Screen { msg_type: msg::SCREEN.to_owned(), captured_ms: 7, png: b"ab".to_vec() };
+        assert_eq!(String::from_utf8(marshal(&s).unwrap()).unwrap(), r#"{"type":"screen","captured_ms":7,"png":"YWI="}"#);
+        assert_eq!(db_gojson::from_slice::<Screen>(br#"{"type":"screen","captured_ms":7,"png":"YWI="}"#).unwrap(), s);
         for (name, ok) in [("card0", true), ("card12", true), ("renderD128", true), ("card", false), ("card0000", false), ("cardx", false), ("dri/card0", false)] {
             assert_eq!(drm_node_name(name), ok, "{name}");
         }

@@ -103,10 +103,40 @@ Residual risks of a kiosk image, accepted for booth use:
   only for anonymous memory and for files the caller could write.
 - The kernel console stays on: before cage starts, and if it stops, the
   console can drive the monitor.
+- Display proof images (`DARKBLOOM_DISPLAY_PROOF=1`) send screen pixels to
+  the coordinator: only what the page shows, which holds no secret. They also
+  give the kiosk a host-backed `/tmp` and add grim to its tree. Proof images
+  are not for shipping.
 - Diagnostics leave the box: the kiosk unit's systemd state (its exit status
   is 8 bits the kiosk controls per exit) and the last 1024 printable bytes of
   its stderr, written to a root-owned file outside its view. The kiosk sees no
   secrets, so it can send only what it can already see.
+
+### Display proof images (not for shipping)
+
+`DARKBLOOM_DISPLAY_PROOF=1`, only together with `DARKBLOOM_DISPLAY_ASSETS`,
+builds a display proof image: direct evidence that the monitor shows the page
+with live data (David, 2026-12-01). Without it, kiosk images are unchanged.
+A proof image adds:
+
+- `grim` (Debian trixie 1.4.0+ds-2+b1) to the kiosk root tree;
+- `dbnode-display-proof.service`, started every 10 s by
+  `dbnode-display-proof.timer`: grim asks cage for the output's frame over
+  wlr-screencopy and writes a half-size PNG to its stdout, the root-owned file
+  `/run/darkbloom/display-proof/frame.png`. The unit runs in the kiosk tree as
+  the kiosk user with the kiosk's confinement, joins the kiosk's `/tmp`
+  (`JoinsNamespaceOf=`, where cage's Wayland socket is) and holds only its
+  output descriptor, never the directory;
+- a kiosk drop-in, `PrivateTmp=yes`: systemd shares a private `/tmp` only
+  between units with `PrivateTmp=yes`, not `disconnected`;
+- `-display-proof` for `dbnode`, which sends each new complete capture (one
+  whole PNG of at most 512 KB) to the coordinator as a `screen` message.
+
+The proof files' hashes are lines of `display-assets.sha256`, so a proof
+image's attested display digest differs from a plain kiosk image's: a release
+approves one kind or the other, never both. A coordinator keeps the captures
+only when started with `-live-screens`; see the
+[runbook](../../RUNBOOK.md#booth-screen-optional).
 
 ### Kiosk troubleshooting
 

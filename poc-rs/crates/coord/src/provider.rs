@@ -375,6 +375,16 @@ async fn on_provider_frame(s: &Arc<Server>, p: &Arc<Provider>, data: &[u8]) -> R
             }
             Ok(())
         }
+        wire::msg::SCREEN => {
+            // Display proof only: kept with -live-screens, otherwise dropped.
+            // A malformed or partial capture is dropped, never fatal.
+            if s.cfg.live.screens
+                && let Ok(screen) = db_gojson::from_slice::<wire::Screen>(data)
+            {
+                crate::live::store_screen(&mut s.lock(), &p.id, screen, &GoTime::now_utc());
+            }
+            Ok(())
+        }
         wire::msg::CREDENTIAL_RESPONSE => {
             let r: wire::CredentialResponse = match db_gojson::from_slice::<wire::CredentialResponse>(data) {
                 Ok(r) if !r.request_id.is_empty() => r,

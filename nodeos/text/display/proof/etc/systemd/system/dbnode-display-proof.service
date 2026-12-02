@@ -1,0 +1,65 @@
+[Unit]
+# Display proof images only (DARKBLOOM_DISPLAY_PROOF=1). One capture of what
+# the kiosk shows; dbnode-display-proof.timer starts it every 10 s.
+Description=Darkbloom display proof: capture the kiosk's screen (proof images only)
+ConditionPathExists=/usr/share/darkbloom/display/index.html
+# Join the kiosk's /tmp (its XDG_RUNTIME_DIR, where cage's wayland-0 socket
+# is) and its empty network and IPC namespaces. systemd shares a private /tmp
+# only between units with PrivateTmp=yes, never "disconnected"
+# (systemd.exec(5)); the proof drop-in 40-proof.conf sets the kiosk's.
+JoinsNamespaceOf=dbnode-display.service
+After=dbnode-display.service
+
+[Service]
+# Every grant below is listed in display/grants.allow (proof lines).
+Type=oneshot
+User=dbdisplay
+Group=dbdisplay
+UMask=0077
+RootDirectory=/usr/lib/darkbloom/kiosk-root
+Environment=HOME=/tmp XDG_RUNTIME_DIR=/tmp WAYLAND_DISPLAY=wayland-0
+# grim asks cage for the output's frame over wlr-screencopy (shared-memory
+# buffers, no device), scales it to half size and writes one PNG to stdout.
+ExecStart=/usr/bin/grim -s 0.5 -t png -
+# systemd opens the frame file on the host, as root, before RootDirectory=;
+# grim holds only the write descriptor and cannot see the directory.
+# tmpfiles makes the file root:dbnode 0640 and truncate: keeps that, so dbnode
+# reads it. dbnode sends a capture only when it is one whole PNG, so a capture
+# still being written is never sent (the tree has no rename tool, by design).
+StandardOutput=truncate:/run/darkbloom/display-proof/frame.png
+StandardError=null
+TimeoutStartSec=5
+KillMode=control-group
+Nice=10
+CPUWeight=20
+MemoryMax=256M
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=strict
+DeviceAllow=/dev/null rw
+TemporaryFileSystem=/dev/shm:mode=1777 /dev/hugepages:ro
+NoExecPaths=+/
+ExecPaths=+/usr/bin/grim +/usr/lib/x86_64-linux-gnu
+PrivatePIDs=yes
+PrivateIPC=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=strict
+ProtectHostname=yes
+ProtectProc=invisible
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@debug @mount @module @raw-io @reboot @swap @clock

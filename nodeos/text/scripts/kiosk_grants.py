@@ -24,6 +24,10 @@ import fnmatch
 import re
 
 KIOSK_UNIT = "dbnode-display.service"
+# Display proof images only: the screen capture unit.
+CAPTURE_UNIT = "dbnode-display-proof.service"
+# The display stack's own units and the row kind of each one's grant settings.
+DISPLAY_UNITS = {KIOSK_UNIT: "kiosk", CAPTURE_UNIT: "capture"}
 UNIT_DIRS = ("etc/systemd/system", "usr/lib/systemd/system")
 RULE_DIRS = ("etc/udev/rules.d", "usr/lib/udev/rules.d")
 TREE = "usr/lib/darkbloom/kiosk-root"
@@ -32,13 +36,15 @@ UNIT_TYPES = ("service", "socket", "mount", "automount", "swap", "target", "path
 # Objects of the display stack. A setting names one if it is the object, is
 # under it, or is one of the parent directories below the top level.
 GUARDED = ("/dev/dri", "/dev/darkbloom-display", "/dev/char", "/run/darkbloom/display", "/run/darkbloom/display-diag",
+           "/run/darkbloom/display-proof",
            "/usr/share/darkbloom/display", "/usr/lib/darkbloom/kiosk-root")
 PARENTS = ("/run/darkbloom", "/usr/share/darkbloom", "/usr/lib/darkbloom")
 # Relative directory settings and the directory they live under.
 DIRECTORY_BASES = {"RuntimeDirectory": "/run", "StateDirectory": "/var/lib", "CacheDirectory": "/var/cache",
                    "LogsDirectory": "/var/log", "ConfigurationDirectory": "/etc"}
 # Present only in kiosk images: a row that names one is expected only there.
-KIOSK_MARKERS = (KIOSK_UNIT, "72-darkbloom-display.rules", "darkbloom-display.conf", "dbdisplay",
+KIOSK_MARKERS = (KIOSK_UNIT, "dbnode-display-proof", "72-darkbloom-display.rules", "darkbloom-display.conf",
+                 "darkbloom-display-proof.conf", "dbdisplay", "/run/darkbloom/display-proof",
                  "/dev/darkbloom-display", "/run/darkbloom/display", "/usr/share/darkbloom/display",
                  "/usr/lib/darkbloom/kiosk-root")
 PATH_KEYS = ("ReadWritePaths", "ReadOnlyPaths", "InaccessiblePaths", "ExecPaths", "NoExecPaths", "BindPaths",
@@ -50,29 +56,32 @@ PATH_KEYS = ("ReadWritePaths", "ReadOnlyPaths", "InaccessiblePaths", "ExecPaths"
 UDEV_GRANT_KEYS = ("OWNER", "GROUP", "MODE", "TAG", "SYMLINK", "RUN", "SECLABEL")
 CARD_NAMES = tuple(f"card{n}" for n in range(256))
 
-# The kiosk unit. Identity (User=, Group=, SupplementaryGroups=) and devices
-# are rows of their own; every other key must be a grant key, a fixed
+# The display units. Identity (User=, Group=, SupplementaryGroups=) and
+# devices are rows of their own; every other key must be a grant key, a fixed
 # confinement setting or a neutral setting, or the check fails.
-GRANT_KEYS = ("SystemCallFilter", "StandardError", "DynamicUser", "CapabilityBoundingSet", "AmbientCapabilities", "RootDirectory", "RootImage",
+GRANT_KEYS = ("SystemCallFilter", "PrivateTmp", "StandardInput", "StandardOutput", "StandardError", "DynamicUser", "CapabilityBoundingSet", "AmbientCapabilities", "RootDirectory", "RootImage",
               "MountImages", "BindPaths", "BindReadOnlyPaths", "ReadWritePaths", "TemporaryFileSystem", "ExecPaths",
               "RestrictAddressFamilies", "RuntimeDirectory", "StateDirectory", "CacheDirectory", "LogsDirectory",
-              "ConfigurationDirectory", "LoadCredential", "ImportCredential", "SetCredential", "JoinsNamespaceOf",
+              "ConfigurationDirectory", "LoadCredential", "ImportCredential", "SetCredential",
               "NetworkNamespacePath", "IPCNamespacePath", "IPAddressAllow")
+# Settings where a later assignment replaces an earlier one (a drop-in's wins).
+SCALAR_KEYS = ("PrivateTmp", "StandardInput", "StandardOutput", "StandardError", "DynamicUser", "RootDirectory",
+               "RootImage", "NetworkNamespacePath", "IPCNamespacePath")
 # Settings whose values are kept whole (a value's meaning depends on all its words).
 WHOLE_VALUE_KEYS = ("SystemCallFilter",)
 FIXED = {
-    "NoNewPrivileges": ["yes"], "ProtectSystem": ["strict"], "ProtectHome": ["yes"], "PrivateTmp": ["disconnected"],
+    "NoNewPrivileges": ["yes"], "ProtectSystem": ["strict"], "ProtectHome": ["yes"],
     "PrivateDevices": ["yes"], "DevicePolicy": ["strict"], "PrivateNetwork": ["yes"], "PrivateIPC": ["yes"],
     "PrivatePIDs": ["yes"], "IPAddressDeny": ["any"], "NoExecPaths": ["+/"], "ProtectKernelTunables": ["yes"],
     "ProtectKernelModules": ["yes"], "ProtectKernelLogs": ["yes"], "ProtectControlGroups": ["strict"],
     "ProtectHostname": ["yes"], "ProtectProc": ["invisible"], "LockPersonality": ["yes"],
     "RestrictRealtime": ["yes"], "RestrictSUIDSGID": ["yes"], "RestrictNamespaces": ["yes"],
     "SystemCallArchitectures": ["native"],
-    "StandardOutput": ["null"], "KillMode": ["control-group"], "UMask": ["0077"],
+    "KillMode": ["control-group"], "UMask": ["0077"],
     "LimitCORE": ["0"],
 }
 NEUTRAL = {"User", "Group", "SupplementaryGroups", "Environment", "UnsetEnvironment", "ExecStart", "Restart",
-           "RestartSec", "TimeoutStopSec", "Nice", "CPUWeight", "MemoryMax", "DeviceAllow"}
+           "RestartSec", "TimeoutStopSec", "TimeoutStartSec", "Type", "Nice", "CPUWeight", "MemoryMax", "DeviceAllow"}
 
 
 # --- systemd units ------------------------------------------------------
@@ -204,26 +213,48 @@ def identity_row(name, s):
     return ("identity", name, last(s.get("User", []), "-"), last(s.get("Group", []), "-"), supplementary)
 
 
-def kiosk_rows(s):
+def kiosk_rows(s, kind="kiosk"):
+    """The grant settings of a display unit, as rows of `kind`."""
     rows = set()
     for key in GRANT_KEYS:
         if key in s:
-            tokens = list(s[key]) if key in WHOLE_VALUE_KEYS else [t for v in s[key] for t in v.split()]
-            rows |= {("kiosk", key, t) for t in tokens} if tokens else {("kiosk", key, "")}
+            if key in SCALAR_KEYS:
+                tokens = s[key][-1:]
+            elif key in WHOLE_VALUE_KEYS:
+                tokens = list(s[key])
+            else:
+                tokens = [t for v in s[key] for t in v.split()]
+            rows |= {(kind, key, t) for t in tokens} if tokens else {(kind, key, "")}
     return rows
 
 
-def kiosk_errors(s):
-    errors = [f"kiosk unit: unreviewed directive {k}" for k in sorted(set(s) - set(GRANT_KEYS) - set(FIXED) - NEUTRAL)]
-    errors += [f"kiosk unit: {k} is {s.get(k)}, must be {v}" for k, v in FIXED.items() if s.get(k) != v]
+def kiosk_errors(s, name=KIOSK_UNIT):
+    errors = [f"{name}: unreviewed directive {k}" for k in sorted(set(s) - set(GRANT_KEYS) - set(FIXED) - NEUTRAL)]
+    errors += [f"{name}: {k} is {s.get(k)}, must be {v}" for k, v in FIXED.items() if s.get(k) != v]
     return errors
+
+
+def link_rows(name, unit, s):
+    """A unit that shares a display unit's namespaces, or that starts one."""
+    rows = set()
+    for target in (w for v in unit.get("Unit", {}).get("JoinsNamespaceOf", []) for w in v.split()):
+        if name in DISPLAY_UNITS or target in DISPLAY_UNITS:
+            rows.add(("joins", name, target))
+    stem, _, kind = name.rpartition(".")
+    if kind in ("timer", "path", "socket"):
+        target = last(s.get("Unit", []), f"{stem}.service")
+        if target in DISPLAY_UNITS:
+            rows.add(("activates", name, target))
+    return rows
 
 
 def unit_rows(view, card_only=False):
     """All unit grant rows. card_only keeps device rows that cover the card node (for the built image)."""
     rows, errors = set(), []
     for name in unit_names(view):
-        s = settings(effective(view, name))
+        unit = effective(view, name)
+        s = settings(unit)
+        rows |= link_rows(name, unit, s)
         if not s:
             continue
         policies, devices = device_rows(name, s)
@@ -235,9 +266,9 @@ def unit_rows(view, card_only=False):
                 rows |= policies
             if any(k in s for k in ("User", "Group", "SupplementaryGroups", "DynamicUser")) or name.endswith(".service"):
                 rows.add(identity_row(name, s))
-        if name == KIOSK_UNIT:
-            rows |= kiosk_rows(s)
-            errors += kiosk_errors(s)
+        if name in DISPLAY_UNITS:
+            rows |= kiosk_rows(s, DISPLAY_UNITS[name])
+            errors += kiosk_errors(s, name)
         else:
             for key in PATH_KEYS:
                 rows |= {("path", name, key, v) for v in s.get(key, []) if names_guarded(v, DIRECTORY_BASES.get(key))}
@@ -400,18 +431,27 @@ def member_rows(group_text):
 
 
 # --- grants.allow -------------------------------------------------------
-def allow_rows(text):
+def allow_rows(text, proof=False):
+    """The rows grants.allow lists for one kind of image. A line that starts
+    with `proof` counts only for a display proof image, one that starts with
+    `noproof` only for other images."""
     rows = set()
     for raw in text.splitlines():
-        line = raw.split("#", 1)[0].split()
+        body = raw.split("#", 1)[0]
+        line = body.split()
+        if line and line[0] in ("proof", "noproof"):
+            if (line[0] == "proof") != proof:
+                continue
+            body = body.split(None, 1)[1]
+            line = line[1:]
         if not line:
             continue
         if line[0] in ("udev", "package-udev"):
-            rest = raw.split("#", 1)[0].split(None, 2)[2]
+            rest = body.split(None, 2)[2]
             line = [line[0], line[1], *sorted(f'{k}{a}{op}"{v}"' for k, a, op, v in TOKEN.findall(rest))]
-        if line[0] == "kiosk" and len(line) == 2:
+        if line[0] in DISPLAY_UNITS.values() and len(line) == 2:
             line.append("")
-        if line[0] == "kiosk" and len(line) > 3:
+        if line[0] in DISPLAY_UNITS.values() and len(line) > 3:
             line = line[:2] + [" ".join(line[2:])]
         if line[0] in ("path", "package-path") and len(line) > 4:
             line = line[:3] + [" ".join(line[3:])]

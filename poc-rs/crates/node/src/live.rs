@@ -257,6 +257,34 @@ pub fn read_stderr_tail(path: &Path) -> Option<String> {
     Some(wire::kiosk_stderr_tail(&tail))
 }
 
+/// A capture's identity: its modification time (unix ms) and size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureStamp(pub i64, pub u64);
+
+fn capture_stamp(meta: &std::fs::Metadata) -> Option<CaptureStamp> {
+    let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(CaptureStamp(i64::try_from(mtime.as_millis()).ok()?, meta.len()))
+}
+
+/// The screen capture at `path` when it differs from `last` and is one whole
+/// PNG within [`wire::SCREEN_MAX_BYTES`] ([`wire::screen_png_complete`]),
+/// with its stamp. The capture unit rewrites the file in place, so a read
+/// that overlaps a rewrite (the stamp changed meanwhile) or meets a capture
+/// still being written gives `None`, and the next call tries again.
+pub fn read_screen(path: &Path, last: Option<CaptureStamp>) -> Option<(CaptureStamp, Vec<u8>)> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let before = file.metadata().ok().filter(std::fs::Metadata::is_file).and_then(|m| capture_stamp(&m))?;
+    let max = u64::try_from(wire::SCREEN_MAX_BYTES).unwrap_or(u64::MAX);
+    if Some(before) == last || before.1 > max {
+        return None;
+    }
+    let mut png = Vec::new();
+    std::io::Read::take(&mut file, max + 1).read_to_end(&mut png).ok()?;
+    let after = file.metadata().ok().and_then(|m| capture_stamp(&m))?;
+    (after == before && wire::screen_png_complete(&png)).then_some((before, png))
+}
+
 /// The kiosk's `live.json`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -413,6 +441,25 @@ mod tests {
         assert!(tail.len() <= db_wire::KIOSK_STDERR_MAX);
         assert!(tail.ends_with("Failed to create allocator\n"), "{tail:?}");
         assert!(!tail.contains("start") && !tail.contains('\r'));
+    }
+
+    #[test]
+    fn only_new_complete_captures_are_read() {
+        let dir = scratch("screen");
+        let file = dir.join("frame.png");
+        assert_eq!(read_screen(&file, None), None, "no capture yet");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(read_screen(&file, None), None, "emptied at the start of a capture");
+        let png = [b"\x89PNG\r\n\x1a\n".as_slice(), b"pixels", b"\0\0\0\0IEND\xaeB`\x82"].concat();
+        std::fs::write(&file, &png[..png.len() - 4]).unwrap();
+        assert_eq!(read_screen(&file, None), None, "still being written");
+        std::fs::write(&file, &png).unwrap();
+        let (stamp, read) = read_screen(&file, None).unwrap();
+        assert_eq!((read, stamp.1), (png.clone(), png.len() as u64));
+        assert_eq!(read_screen(&file, Some(stamp)), None, "sent once");
+        let big = [&png[..8], &vec![0u8; db_wire::SCREEN_MAX_BYTES], &png[png.len() - 12..]].concat();
+        std::fs::write(&file, &big).unwrap();
+        assert_eq!(read_screen(&file, None), None, "over the size cap");
     }
 
     #[test]

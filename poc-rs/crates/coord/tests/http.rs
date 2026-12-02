@@ -301,6 +301,24 @@ async fn live_snapshot_is_public_and_shaped() {
     assert_eq!(v["own_provider"], "prov-own");
 }
 
+/// The screen routes exist only for `-live-screens` (display proof); the
+/// default coordinator answers them with a one-line hint.
+#[tokio::test]
+async fn live_screens_need_the_flag() {
+    let (addr, _s) = start().await;
+    for path in ["/v1/live/screens/prov-1", "/v1/live/screens/prov-1/0.png"] {
+        let (code, body) = get(&addr, path, None).await;
+        assert_eq!(code, 404, "{path}");
+        assert!(body.contains("-live-screens") && body.lines().count() == 1, "{path}: {body}");
+    }
+    let mut cfg = config();
+    cfg.live.screens = true;
+    let (addr, _s) = start_with(cfg).await;
+    let (code, body) = get(&addr, "/v1/live/screens/prov-1", None).await;
+    assert_eq!(code, 404);
+    assert!(body.contains("no screen captures"), "{body}");
+}
+
 /// Without `-live-assets` the page answers with a one-line hint.
 #[tokio::test]
 async fn live_page_needs_assets() {

@@ -172,6 +172,11 @@ fn run(args: &[String]) {
             "kiosk images: the kiosk's systemd unit, whose state (active, restarts) is sent as display telemetry; empty disables",
         )
         .string(
+            "display-proof",
+            "",
+            "display proof images only: the kiosk's screen capture file, sent to the coordinator as each new capture appears; empty disables",
+        )
+        .string(
             "display-stderr",
             "",
             "kiosk images: the kiosk unit's stderr file, whose last 1024 printable bytes are sent with the kiosk state; empty disables",
@@ -262,6 +267,7 @@ fn run(args: &[String]) {
                 display_manifest: Some(fs.str("display-manifest")).filter(|d| !d.is_empty()).map(PathBuf::from),
                 display_unit: Some(fs.str("display-unit")).filter(|u| !u.is_empty()),
                 display_stderr: Some(fs.str("display-stderr")).filter(|p| !p.is_empty()).map(PathBuf::from),
+                display_proof: Some(fs.str("display-proof")).filter(|p| !p.is_empty()).map(PathBuf::from),
                 logger: logger.clone(),
             },
             att.clone(),

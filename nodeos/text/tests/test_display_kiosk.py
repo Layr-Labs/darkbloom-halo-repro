@@ -41,7 +41,10 @@ KIOSK_FILES = ("etc/systemd/system/dbnode-display.service",
                "etc/systemd/system/dbnode.service.d/30-display.conf", "etc/tmpfiles.d/darkbloom-display.conf",
                "etc/udev/rules.d/72-darkbloom-display.rules", "usr/share/darkbloom/display",
                "usr/share/darkbloom/display-assets.sha256")
-SOURCE_KINDS = ("kiosk", "policy", "device", "identity", "path", "udev", "tmpfiles")
+SOURCE_KINDS = ("kiosk", "capture", "joins", "activates", "policy", "device", "identity", "path", "udev", "tmpfiles")
+CAPTURE_UNIT = "dbnode-display-proof.service"
+PROOF_FILES = ("etc/systemd/system/dbnode-display-proof.service", "etc/systemd/system/dbnode-display-proof.timer",
+               "etc/systemd/system/dbnode-display.service.d/40-proof.conf", "etc/tmpfiles.d/darkbloom-display-proof.conf")
 
 
 def load(name, path):
@@ -96,21 +99,24 @@ class DictView:
         return self.files[path]
 
 
-VIEW = NO_ASSETS_VIEW = None
+VIEW = PROOF_VIEW = NO_ASSETS_VIEW = None
 _STAGED = None
 
 
 def setUpModule():
     """Stage a kiosk image's generated files once, as build.sh does."""
-    global VIEW, NO_ASSETS_VIEW, _STAGED
+    global VIEW, PROOF_VIEW, NO_ASSETS_VIEW, _STAGED
     _STAGED = tempfile.TemporaryDirectory(prefix="display-source-")
     base = Path(_STAGED.name)
     (base / "assets").mkdir()
     (base / "assets/index.html").write_text("<!doctype html>\n")
-    subprocess.run([sys.executable, "-I", str(STAGE), str(base / "assets"), str(TEXT), str(base / "generated"),
-                    str(base / "record.json"), str(base / "manifest"), str(base / "kiosk")], check=True)
+    for proof in ("0", "1"):
+        subprocess.run([sys.executable, "-I", str(STAGE), str(base / "assets"), str(TEXT), str(base / f"generated-{proof}"),
+                        str(base / f"record-{proof}.json"), str(base / f"manifest-{proof}"), str(base / f"kiosk-{proof}"),
+                        proof], check=True)
     plain = [ROOT / "nodeos/rootfs", TEXT / "rootfs"]
-    VIEW = SourceView(plain + [base / "generated"])
+    VIEW = SourceView(plain + [base / "generated-0"])
+    PROOF_VIEW = SourceView(plain + [base / "generated-1"])
     NO_ASSETS_VIEW = SourceView(plain)
 
 
@@ -118,8 +124,8 @@ def tearDownModule():
     _STAGED.cleanup()
 
 
-def allow():
-    return KG.allow_rows(ALLOW.read_text())
+def allow(proof=False):
+    return KG.allow_rows(ALLOW.read_text(), proof)
 
 
 def kinds(rows, wanted):
@@ -168,10 +174,23 @@ class GrantsTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(KG.compare(rows, kinds(allow(), SOURCE_KINDS), "source"), [])
 
+    def test_proof_image_grants_are_exactly_the_allowlist_with_its_proof_lines(self):
+        rows, errors = source_rows(PROOF_VIEW)
+        self.assertEqual(errors, [])
+        self.assertEqual(KG.compare(rows, kinds(allow(True), SOURCE_KINDS), "proof source"), [])
+        # The proof adds exactly the capture unit, its timer, the kiosk's
+        # joinable /tmp, the frame file and grim; nothing else changes.
+        plain, proof = kinds(allow(), SOURCE_KINDS), kinds(allow(True), SOURCE_KINDS)
+        self.assertEqual(plain - proof, {("kiosk", "PrivateTmp", "disconnected")})
+        for row in proof - plain:
+            self.assertTrue(row == ("kiosk", "PrivateTmp", "yes") or row[0] == "capture"
+                            or any("display-proof" in f for f in row), row)
+
     def test_image_without_the_page_has_exactly_the_non_kiosk_grants(self):
         rows, errors = source_rows(NO_ASSETS_VIEW)
         self.assertEqual(errors, [])
-        expected = {r for r in kinds(allow(), SOURCE_KINDS) if r[0] != "kiosk" and not KG.is_kiosk_only(r)}
+        expected = {r for r in kinds(allow(), SOURCE_KINDS)
+                    if r[0] not in KG.DISPLAY_UNITS.values() and not KG.is_kiosk_only(r)}
         self.assertEqual(KG.compare(rows, expected, "no-assets source"), [])
 
     def test_group_memberships_are_exactly_the_allowlist(self):
@@ -221,14 +240,20 @@ class GrantsTests(unittest.TestCase):
                 self.assertNotIn(row[1], repository, row)
 
     def test_kiosk_tree_is_the_listed_packages(self):
-        packages, excluded = KIOSK_ROOT.parse_allow(ALLOW.read_text())
+        packages, excluded = KIOSK_ROOT.parse_allow(ALLOW.read_text(), False)
+        proof_packages, proof_excluded = KIOSK_ROOT.parse_allow(ALLOW.read_text(), True)
+        self.assertNotIn("grim", packages)
+        self.assertEqual((set(proof_packages) - set(packages), proof_excluded), ({"grim"}, excluded))
         self.assertTrue({"cage", "cog", "libwlroots-0.18", "libwpewebkit-2.0-1", "libseat1"} <= set(packages))
         self.assertTrue({"seatd", "xwayland", "bubblewrap", "xdg-dbus-proxy"} <= set(excluded))
         for name in packages:
             self.assertNotIn(name, ("seatd", "xwayland", "bash", "dash", "coreutils", "busybox", "systemd", "dbus"))
         source = (TEXT / "Containerfile").read_text()
         stage = source.split("FROM ${BASE} AS kiosk-root", 1)[1].split("\nFROM ${BASE}\n", 1)[0]
-        self.assertIn("python3 -I /kiosk-build/kiosk-root.py /kiosk-build/grants.allow /out", stage)
+        self.assertIn('python3 -I /kiosk-build/kiosk-root.py /kiosk-build/grants.allow /out "$DISPLAY_PROOF"', stage)
+        self.assertIn('case "$DISPLAY_KIOSK$DISPLAY_PROOF" in', stage)
+        self.assertIn("00) test -z", stage)
+        self.assertIn("10|11) apt-get update", stage)
         # The script imports tempfile, which python3-minimal does not ship.
         self.assertIn("import tempfile", (TEXT / "scripts/kiosk-root.py").read_text())
         self.assertIn("--no-install-recommends ca-certificates python3 ;;", stage)
@@ -388,7 +413,7 @@ class ImageCheckTests(unittest.TestCase):
     def test_build_runs_the_check_on_every_image(self):
         source = (TEXT / "build.sh").read_text()
         rootfs = source.split("\nrootfs)\n", 1)[1].split("\n    ;;\n", 1)[0]
-        check = 'python3 -I "$PROFILE/scripts/check-image-grants.py" "$OUT/rootfs.tar" "$PROFILE/display/grants.allow" "$DISPLAY_KIOSK"'
+        check = 'python3 -I "$PROFILE/scripts/check-image-grants.py" "$OUT/rootfs.tar" "$PROFILE/display/grants.allow" "$DISPLAY_KIOSK" "$DISPLAY_PROOF"'
         self.assertEqual(rootfs.count(check), 1)
         self.assertLess(rootfs.index('podman export -o "$OUT/rootfs.tar"'), rootfs.index(check))
         self.assertLess(rootfs.index(check), rootfs.index("mkfs.erofs"))
@@ -413,6 +438,54 @@ def systemd_escape_path(path):
         else:
             out.append("\\x%02x" % ord(ch))
     return "".join(out)
+
+
+class CaptureUnitTests(unittest.TestCase):
+    """The display proof's screen capture (proof images only)."""
+
+    def setUp(self):
+        self.unit = KG.effective(PROOF_VIEW, CAPTURE_UNIT)
+        self.service = self.unit["Service"]
+        self.kiosk = KG.effective(PROOF_VIEW, KIOSK_UNIT)["Service"]
+
+    def test_only_proof_images_have_it(self):
+        self.assertEqual(KG.effective(VIEW, CAPTURE_UNIT), {})
+        self.assertNotIn("dbnode-display-proof.timer", KG.unit_names(VIEW))
+        self.assertEqual(KG.effective(VIEW, KIOSK_UNIT)["Service"]["PrivateTmp"], ["disconnected"])
+
+    def test_it_reaches_cages_socket_through_the_kiosks_tmp(self):
+        # systemd shares /tmp between units only with PrivateTmp=yes on both.
+        self.assertEqual(self.unit["Unit"]["JoinsNamespaceOf"], [KIOSK_UNIT])
+        self.assertEqual(self.service["PrivateTmp"], ["yes"])
+        self.assertEqual(self.kiosk["PrivateTmp"][-1], "yes")
+        self.assertEqual(self.service["RootDirectory"], self.kiosk["RootDirectory"])
+        self.assertEqual((self.service["User"], self.service["Group"]), (self.kiosk["User"], self.kiosk["Group"]))
+        kiosk_env = dict(w.split("=", 1) for w in words(self.kiosk["Environment"]))
+        env = dict(w.split("=", 1) for w in words(self.service["Environment"]))
+        self.assertEqual(env["XDG_RUNTIME_DIR"], kiosk_env["XDG_RUNTIME_DIR"])
+        self.assertEqual(env["WAYLAND_DISPLAY"], "wayland-0")
+
+    def test_it_writes_one_half_size_png_to_the_file_dbnode_reads(self):
+        self.assertEqual(self.service["Type"], ["oneshot"])
+        self.assertEqual(self.service["ExecStart"], ["/usr/bin/grim -s 0.5 -t png -"])
+        (stdout,) = self.service["StandardOutput"]
+        kind, _, path = stdout.partition(":")
+        stage = load("stage_display", STAGE)
+        self.assertEqual((kind, path), ("truncate", stage.PROOF_FRAME))
+        tmpfiles = [l.split() for l in (DISPLAY / "proof/etc/tmpfiles.d/darkbloom-display-proof.conf").read_text().splitlines()
+                    if l and not l.startswith("#")]
+        self.assertEqual(tmpfiles, [["d", str(Path(path).parent), "0750", "root", "dbnode", "-", "-"],
+                                    ["f", path, "0640", "root", "dbnode", "-", "-"]])
+        # No bind: the frame directory is outside the capture's (and the kiosk's) view.
+        for unit in (self.service, self.kiosk):
+            for key in ("BindPaths", "BindReadOnlyPaths"):
+                self.assertFalse(any("display-proof" in v for v in unit.get(key, [])), key)
+
+    def test_the_timer_starts_it_every_10_seconds(self):
+        timer = KG.effective(PROOF_VIEW, "dbnode-display-proof.timer")
+        self.assertEqual(timer["Timer"]["OnCalendar"], ["*-*-* *:*:00/10"])
+        self.assertEqual(timer["Timer"]["Unit"], [CAPTURE_UNIT])
+        self.assertEqual(timer["Install"]["WantedBy"], ["timers.target"])
 
 
 class KioskUnitTests(unittest.TestCase):
@@ -596,6 +669,11 @@ class KioskRootScriptTests(unittest.TestCase):
 
     def test_accepts_the_closure_with_reviewed_exclusions(self):
         KIOSK_ROOT.check_closure(self.control(), {"xwayland": "x", "bwrap": "x"}, self.compare)
+        # A proof tree has grim as a third root; a plain tree may not list it.
+        grim = self.control(grim={"Version": "1.0", "Depends": "libc"})
+        KIOSK_ROOT.check_closure(grim, {"xwayland": "x", "bwrap": "x"}, self.compare, proof=True)
+        with self.assertRaises(SystemExit):
+            KIOSK_ROOT.check_closure(grim, {"xwayland": "x", "bwrap": "x"}, self.compare)
 
     def test_rejects_gaps_extras_versions_and_stale_exclusions(self):
         cases = {
@@ -610,14 +688,18 @@ class KioskRootScriptTests(unittest.TestCase):
 
     def test_allowlist_parser_rejects_duplicates_and_needs_cage_and_cog(self):
         with self.assertRaises(SystemExit):
-            KIOSK_ROOT.parse_allow("package cage 1\npackage cog 1\nexclude cage dup\n")
+            KIOSK_ROOT.parse_allow("package cage 1\npackage cog 1\nexclude cage dup\n", False)
         with self.assertRaises(SystemExit):
-            KIOSK_ROOT.parse_allow("package cage 1\n")
-        packages, excluded = KIOSK_ROOT.parse_allow("kiosk User x\npackage cage 1.0-1\npackage cog 2:1.0\nexclude seatd noop\n")
+            KIOSK_ROOT.parse_allow("package cage 1\n", False)
+        with self.assertRaises(SystemExit):
+            KIOSK_ROOT.parse_allow("package cage 1\npackage cog 1\n", True)  # a proof tree needs grim
+        text = "kiosk User x\npackage cage 1.0-1\npackage cog 2:1.0\nexclude seatd noop\nproof package grim 1\n"
+        self.assertEqual(KIOSK_ROOT.parse_allow(text, True)[0]["grim"], "1")
+        packages, excluded = KIOSK_ROOT.parse_allow(text, False)
         self.assertEqual((packages, excluded), ({"cage": "1.0-1", "cog": "2:1.0"}, {"seatd": "noop"}))
 
     def test_builder_tools_never_enter_the_tree(self):
-        packages, _ = KIOSK_ROOT.parse_allow(ALLOW.read_text())
+        packages, _ = KIOSK_ROOT.parse_allow(ALLOW.read_text(), True)
         tools = KIOSK_ROOT.tool_versions(packages)
         self.assertEqual(tools[0], "fontconfig=" + packages["fontconfig-config"])
         for tool in tools:
@@ -759,15 +841,42 @@ class StagingTests(unittest.TestCase):
         (self.source / "grid-live.js").write_text("// fixture\n")
         (self.source / "fonts/Fixture-Regular.woff2").write_bytes(b"\0fixture")
 
-    def stage(self):
+    def stage(self, proof="0"):
         generated, kiosk = self.base / "generated", self.base / "kiosk"
         shutil.rmtree(generated, ignore_errors=True)
         shutil.rmtree(kiosk, ignore_errors=True)
         generated.mkdir()
         record, manifest = self.base / "record.json", self.base / "manifest.sha256"
         result = subprocess.run([sys.executable, "-I", str(STAGE), str(self.source), str(TEXT), str(generated),
-                                 str(record), str(manifest), str(kiosk)], capture_output=True, text=True)
+                                 str(record), str(manifest), str(kiosk), proof], capture_output=True, text=True)
         return result, generated, record, manifest
+
+    def test_proof_adds_its_files_to_the_attested_manifest(self):
+        result, generated, record, manifest = self.stage()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plain_manifest, plain_record = manifest.read_bytes(), json.loads(record.read_text())
+        for relative in PROOF_FILES:
+            self.assertFalse((generated / relative).exists(), relative)
+        self.assertNotIn("-display-proof", (generated / "etc/systemd/system/dbnode.service.d/30-display.conf").read_text())
+        self.assertNotIn("proof", plain_record)
+        result, generated, record, manifest = self.stage("1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        proof_manifest, proof_record = manifest.read_bytes(), json.loads(record.read_text())
+        # The plain lines first, unchanged; then one line per proof file.
+        self.assertTrue(proof_manifest.startswith(plain_manifest))
+        extra = proof_manifest[len(plain_manifest):].decode().splitlines()
+        self.assertEqual([l.split("  ", 1)[1] for l in extra], sorted("/" + r for r in PROOF_FILES))
+        for line in extra:
+            digest, path = line.split("  ", 1)
+            self.assertEqual(digest, hashlib.sha256((generated / path.lstrip("/")).read_bytes()).hexdigest())
+            self.assertEqual((generated / path.lstrip("/")).read_bytes(), (DISPLAY / "proof" / path.lstrip("/")).read_bytes())
+        # So the attested display digest differs: a release pins one kind only.
+        self.assertNotEqual(proof_record["manifest_sha256"], plain_record["manifest_sha256"])
+        self.assertEqual(proof_record["manifest_sha256"], hashlib.sha256(proof_manifest).hexdigest())
+        self.assertEqual((proof_record["proof"], proof_record["files"]), (True, plain_record["files"]))
+        drop_in = KG.parse((generated / "etc/systemd/system/dbnode.service.d/30-display.conf").read_text())["Service"]
+        self.assertEqual(drop_in["ExecStart"][1].split()[-2:], ["-display-proof", "/run/darkbloom/display-proof/frame.png"])
+        self.assertEqual(self.stage("2")[0].returncode != 0, True)
 
     def test_copy_manifest_record_units_and_drop_in_agree(self):
         result, generated, record, manifest = self.stage()

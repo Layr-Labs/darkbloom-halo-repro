@@ -227,6 +227,7 @@ async fn start_flow_display(
             display_manifest: None,
             display_unit: None,
             display_stderr: None,
+            display_proof: None,
             logger: agent_log,
         },
         att.clone(),

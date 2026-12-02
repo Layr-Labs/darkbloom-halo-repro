@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Build the kiosk root tree from the pinned packages in display/grants.allow.
 
-Usage: kiosk-root.py GRANTS_ALLOW OUT_DIR
+Usage: kiosk-root.py GRANTS_ALLOW OUT_DIR PROOF
 
 The Containerfile's kiosk-root stage runs this as root in a throwaway Debian
 builder, and only for kiosk images (DARKBLOOM_DISPLAY_ASSETS). It writes the
@@ -9,6 +9,10 @@ tree to OUT_DIR/usr/lib/darkbloom/kiosk-root; the final stage copies OUT_DIR
 into the measured image. dbnode-display.service runs with RootDirectory= that
 tree, so the kiosk sees only these packages' files and the paths its unit binds.
 
+- PROOF is 1 for a display proof image (DARKBLOOM_DISPLAY_PROOF=1), else 0.
+  Lines that start with `proof` count only for a proof image (its tree adds
+  grim, the screen capture tool, as a third root), lines that start with
+  `noproof` only for other images.
 - `package NAME VERSION` lines are the whole tree. Each package is fetched at
   exactly that version (apt verifies it against the signed archive) and
   unpacked with dpkg-deb. Maintainer scripts never run.
@@ -32,6 +36,18 @@ import sys
 import tempfile
 
 ROOTS = ("cage", "cog")
+PROOF_ROOTS = ("grim",)
+
+
+def mode_line(raw, proof):
+    """The words of a grants.allow line for this image kind, without its
+    proof/noproof tag; [] for a comment, a blank line or the other kind."""
+    line = raw.split("#", 1)[0].split()
+    if line and line[0] in ("proof", "noproof"):
+        if (line[0] == "proof") != proof:
+            return []
+        line = line[1:]
+    return line
 TREE = "usr/lib/darkbloom/kiosk-root"
 LOADER = "/usr/lib64/ld-linux-x86-64.so.2"
 CHROOT = "/usr/sbin/chroot"
@@ -43,11 +59,11 @@ NAME = re.compile(r"[a-z0-9][a-z0-9+.-]+\Z")
 VERSION = re.compile(r"[0-9][A-Za-z0-9.+~:-]*\Z")
 
 
-def parse_allow(text):
+def parse_allow(text, proof):
     """Return ({package: version}, {excluded package: reason}) from grants.allow."""
     packages, excluded = {}, {}
     for number, raw in enumerate(text.splitlines(), 1):
-        line = raw.split("#", 1)[0].split()
+        line = mode_line(raw, proof)
         if not line or line[0] not in ("package", "exclude"):
             continue
         if line[0] == "package":
@@ -63,10 +79,14 @@ def parse_allow(text):
         if line[1] in packages or line[1] in excluded:
             raise SystemExit(f"grants.allow:{number}: {line[1]} is listed twice")
         target[line[1]] = value
-    for root in ROOTS:
+    for root in roots(proof):
         if root not in packages:
             raise SystemExit(f"grants.allow lists no {root} package")
     return packages, excluded
+
+
+def roots(proof):
+    return ROOTS + PROOF_ROOTS if proof else ROOTS
 
 
 def relations(text):
@@ -83,7 +103,7 @@ def relations(text):
     return groups
 
 
-def check_closure(control, excluded, compare):
+def check_closure(control, excluded, compare, proof=False):
     """control: {name: {'Version', 'Depends', 'Pre-Depends', 'Provides'}}. Raise on any gap."""
     provides = {}
     for name, fields in control.items():
@@ -101,7 +121,7 @@ def check_closure(control, excluded, compare):
                 found.append(provider)
         return found
 
-    errors, reached, used_exclusions, queue = [], set(), set(), list(ROOTS)
+    errors, reached, used_exclusions, queue = [], set(), set(), list(roots(proof))
     while queue:
         name = queue.pop()
         if name in reached:
@@ -119,7 +139,7 @@ def check_closure(control, excluded, compare):
                 continue
             errors.append(f"{name} depends on '{' | '.join(a[0] for a in group)}', which is neither listed nor excluded")
     for name in sorted(set(control) - reached):
-        errors.append(f"{name} is listed but neither cage nor cog needs it")
+        errors.append(f"{name} is listed but nothing in {'/'.join(roots(proof))} needs it")
     for name in sorted(set(excluded) - used_exclusions):
         errors.append(f"exclusion {name} is stale: no listed package needs it")
     if errors:
@@ -192,11 +212,11 @@ def check_tree(root):
         raise SystemExit("kiosk root tree check failed:\n  " + "\n  ".join(errors))
 
 
-def build(packages, excluded, out):
+def build(packages, excluded, out, proof):
     root = out / TREE
     with tempfile.TemporaryDirectory(prefix="kiosk-debs-") as work:
         control = fetch(packages, work)
-        check_closure(control, excluded, dpkg_compare)
+        check_closure(control, excluded, dpkg_compare, proof)
         root.mkdir(parents=True)
         for name in sorted(control):
             run("dpkg-deb", "--extract", str(control[name]["deb"]), str(root))
@@ -215,14 +235,15 @@ def build(packages, excluded, out):
 
 
 def main(argv):
-    if len(argv) != 3:
+    if len(argv) != 4 or argv[3] not in ("0", "1"):
         raise SystemExit(__doc__)
-    packages, excluded = parse_allow(Path(argv[1]).read_text())
+    proof = argv[3] == "1"
+    packages, excluded = parse_allow(Path(argv[1]).read_text(), proof)
     out = Path(argv[2])
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} is not empty")
     os.umask(0o022)
-    build(packages, excluded, out)
+    build(packages, excluded, out, proof)
     print(f"kiosk root: {len(packages)} packages, {len(excluded)} reviewed exclusions")
 
 

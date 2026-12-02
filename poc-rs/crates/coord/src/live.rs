@@ -22,6 +22,16 @@ const GPU_FRESH_MS: i64 = 10_000;
 /// How often the snapshot goes to providers with `-live-to-providers`.
 const PUSH_INTERVAL: Duration = Duration::from_secs(1);
 const NOT_CONFIGURED: &str = "live page not configured: start dbcoord with -live-assets DIR\n";
+const SCREENS_OFF: &str = "live screens not enabled: start dbcoord with -live-screens (display proof only)\n";
+/// Screen captures kept per provider with `-live-screens` (the oldest go first).
+pub(crate) const SCREENS_KEPT: usize = 120;
+
+/// One provider's kept screen captures (display proof only).
+#[derive(Debug, Default)]
+pub(crate) struct Screens {
+    next: u64,
+    frames: std::collections::VecDeque<(wire::LiveScreen, axum::body::Bytes)>,
+}
 
 fn ms(t: &GoTime) -> i64 {
     t.datetime().timestamp_millis()
@@ -133,24 +143,84 @@ pub(crate) fn build(st: &State, started: &GoTime, own_provider: Option<String>, 
         finished += 1;
         finished <= FINISHED_JOBS
     });
-    let t = &st.totals;
     wire::LiveSnapshot {
         v: wire::LIVE_VERSION,
         now_ms,
         started_ms: ms(started),
         own_provider,
-        totals: wire::LiveTotals {
-            requests: t.requests,
-            delivered: t.delivered,
-            failed: t.failed,
-            in_flight: st.in_flight(),
-            prompt_tokens: t.prompt_tokens,
-            completion_tokens: t.completion_tokens,
-            billed_micro_usd: t.billed_micro_usd,
-        },
+        totals: totals(st),
         providers,
         jobs: jobs.into_iter().map(live_job).collect(),
     }
+}
+
+/// The snapshot totals of `st`.
+fn totals(st: &State) -> wire::LiveTotals {
+    let t = &st.totals;
+    wire::LiveTotals {
+        requests: t.requests,
+        delivered: t.delivered,
+        failed: t.failed,
+        in_flight: st.in_flight(),
+        prompt_tokens: t.prompt_tokens,
+        completion_tokens: t.completion_tokens,
+        billed_micro_usd: t.billed_micro_usd,
+    }
+}
+
+/// Keeps a display proof capture from `provider`, stamped with its receive
+/// time and the snapshot totals at that moment. A capture that is not one
+/// whole PNG within the size cap, or has no capture time, is dropped.
+pub(crate) fn store_screen(st: &mut State, provider: &str, screen: wire::Screen, now: &GoTime) -> bool {
+    if screen.captured_ms <= 0 || !wire::screen_png_complete(&screen.png) {
+        return false;
+    }
+    let stamp = totals(st);
+    let kept = st.screens.entry(provider.to_owned()).or_default();
+    let item = wire::LiveScreen { n: kept.next, captured_ms: screen.captured_ms, received_ms: ms(now), totals: stamp };
+    kept.next += 1;
+    kept.frames.push_back((item, axum::body::Bytes::from(screen.png)));
+    while kept.frames.len() > SCREENS_KEPT {
+        kept.frames.pop_front();
+    }
+    true
+}
+
+/// `GET /v1/live/screens/{provider}`: the kept captures, oldest first
+/// (`-live-screens` only).
+pub(crate) async fn handle_screens(AxState(s): AxState<Arc<Server>>, UrlPath(provider): UrlPath<String>) -> Response {
+    if !s.cfg.live.screens {
+        return text(StatusCode::NOT_FOUND, SCREENS_OFF);
+    }
+    let list: Option<Vec<wire::LiveScreen>> = s.lock().screens.get(&provider).map(|k| k.frames.iter().map(|(i, _)| i.clone()).collect());
+    match list {
+        Some(list) => no_store(crate::json_response(StatusCode::OK, &list)),
+        None => text(StatusCode::NOT_FOUND, "no screen captures from this provider\n"),
+    }
+}
+
+/// `GET /v1/live/screens/{provider}/{n}.png` (`-live-screens` only).
+pub(crate) async fn handle_screen_png(
+    AxState(s): AxState<Arc<Server>>,
+    UrlPath((provider, file)): UrlPath<(String, String)>,
+) -> Response {
+    if !s.cfg.live.screens {
+        return text(StatusCode::NOT_FOUND, SCREENS_OFF);
+    }
+    let Some(n) = file.strip_suffix(".png").and_then(|n| n.parse::<u64>().ok()) else {
+        return text(StatusCode::NOT_FOUND, "not found\n");
+    };
+    let png = s.lock().screens.get(&provider).and_then(|k| k.frames.iter().find(|(i, _)| i.n == n).map(|(_, png)| png.clone()));
+    let Some(png) = png else {
+        return text(StatusCode::NOT_FOUND, "not found\n");
+    };
+    let r = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/png")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(png))
+        .unwrap_or_else(|_| Response::new(Body::empty()));
+    no_store(r)
 }
 
 fn snapshot(s: &Server) -> wire::LiveSnapshot {
@@ -597,6 +667,33 @@ mod tests {
         let snap = build(&st, &GoTime::now_utc(), None, &much_later);
         let p = &snap.providers[0];
         assert_eq!((p.leased, p.joined_ms, p.last_tok_s), (false, None, None));
+    }
+
+    fn png(tag: &[u8]) -> Vec<u8> {
+        [b"\x89PNG\r\n\x1a\n".as_slice(), tag, b"\0\0\0\0IEND\xaeB`\x82"].concat()
+    }
+
+    #[test]
+    fn screens_keep_the_last_120_whole_captures_with_their_totals() {
+        let (mut st, _rx) = state();
+        let now = GoTime::now_utc();
+        let screen = |captured_ms, png| wire::Screen { msg_type: wire::msg::SCREEN.to_owned(), captured_ms, png };
+        assert!(!store_screen(&mut st, "p", screen(5, png(b"x")[..10].to_vec()), &now), "partial capture kept");
+        assert!(!store_screen(&mut st, "p", screen(0, png(b"x")), &now), "capture without a time kept");
+        assert!(st.screens.is_empty());
+        st.totals.requests = 9;
+        assert!(store_screen(&mut st, "p", screen(5, png(b"first")), &now));
+        let kept = &st.screens["p"];
+        let (item, bytes) = &kept.frames[0];
+        assert_eq!((item.n, item.captured_ms, item.received_ms, item.totals.requests), (0, 5, ms(&now), 9));
+        assert_eq!(bytes.as_ref(), png(b"first").as_slice());
+        for i in 1..=SCREENS_KEPT as i64 + 5 {
+            assert!(store_screen(&mut st, "p", screen(5 + i, png(b"later")), &now));
+        }
+        let kept = &st.screens["p"];
+        assert_eq!(kept.frames.len(), SCREENS_KEPT);
+        assert_eq!(kept.frames.front().unwrap().0.n, 6, "oldest dropped first");
+        assert_eq!(kept.frames.back().unwrap().0.n, SCREENS_KEPT as u64 + 5);
     }
 
     #[test]

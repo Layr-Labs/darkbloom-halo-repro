@@ -15,17 +15,25 @@
 #
 # Guarded objects: /dev/dri, the display node /dev/darkbloom-display, /dev/char,
 # the feed directory /run/darkbloom/display, the kiosk's stderr directory
-# /run/darkbloom/display-diag, the page /usr/share/darkbloom/display,
+# /run/darkbloom/display-diag, the proof frame directory
+# /run/darkbloom/display-proof, the page /usr/share/darkbloom/display,
 # the kiosk tree /usr/lib/darkbloom/kiosk-root, and their parents /run/darkbloom,
 # /usr/share/darkbloom and /usr/lib/darkbloom.
 #
-# Format: KIND FIELDS... ; text after # is a comment.
+# Format: KIND FIELDS... ; text after # is a comment. A line that starts with
+# `proof` counts only for a display proof image (DARKBLOOM_DISPLAY_PROOF=1),
+# one that starts with `noproof` only for other images.
 
 # --- The kiosk unit (dbnode-display.service), grant-bearing settings -------
 # The confinement settings (PrivateDevices=, PrivateNetwork=, NoExecPaths=+/ ...)
 # are fixed by kiosk_grants.FIXED; they remove access and grant nothing. Its
 # identity is an `identity` line below.
 kiosk CapabilityBoundingSet
+# Its /tmp: a fresh tmpfs; in proof images host-backed (RAM overlay) so that
+# the capture unit can join it (40-proof.conf).
+noproof kiosk PrivateTmp disconnected
+proof kiosk PrivateTmp yes
+kiosk StandardOutput null
 kiosk RootDirectory /usr/lib/darkbloom/kiosk-root
 kiosk BindPaths /dev/darkbloom-display:/dev/dri/card0
 kiosk BindReadOnlyPaths /usr/share/darkbloom/display
@@ -45,12 +53,33 @@ kiosk SystemCallFilter @system-service
 kiosk SystemCallFilter ~@debug @mount @module @raw-io @reboot @swap @clock
 kiosk SystemCallFilter mincore
 
+# --- The screen capture unit (dbnode-display-proof.service), proof only -----
+# grim, every 10 s (dbnode-display-proof.timer), in the kiosk tree as the
+# kiosk user; it joins the kiosk's /tmp to reach cage's Wayland socket, and
+# its stdout is the frame file dbnode sends (David, 2026-12-01).
+proof joins dbnode-display-proof.service dbnode-display.service
+proof activates dbnode-display-proof.timer dbnode-display-proof.service
+proof capture CapabilityBoundingSet
+proof capture PrivateTmp yes
+proof capture RootDirectory /usr/lib/darkbloom/kiosk-root
+proof capture TemporaryFileSystem /dev/shm:mode=1777
+proof capture TemporaryFileSystem /dev/hugepages:ro
+proof capture ExecPaths +/usr/bin/grim
+proof capture ExecPaths +/usr/lib/x86_64-linux-gnu
+proof capture RestrictAddressFamilies AF_UNIX
+proof capture StandardOutput truncate:/run/darkbloom/display-proof/frame.png
+proof capture StandardError null
+proof capture SystemCallFilter @system-service
+proof capture SystemCallFilter ~@debug @mount @module @raw-io @reboot @swap @clock
+
 # --- Device access of every unit in the image source ------------------------
 # policy UNIT closed|strict|auto: DevicePolicy= after PrivateDevices= (closed
 # also allows /dev/null, zero, full, random, urandom, tty, ptmx and pts; auto
 # without DeviceAllow= is unrestricted). device UNIT NODE PERMS: DeviceAllow=,
 # plus any grant systemd adds implicitly (ProtectClock= adds char-rtc).
 policy dbnode-display.service strict
+proof policy dbnode-display-proof.service strict
+proof device dbnode-display-proof.service /dev/null rw
 device dbnode-display.service /dev/darkbloom-display rw
 device dbnode-display.service /dev/null rw
 device dbnode-display.service /dev/zero rw
@@ -89,6 +118,8 @@ tmpfiles darkbloom-display.conf d /run/darkbloom 0750 root dbnode - -
 tmpfiles darkbloom-display.conf d /run/darkbloom/display 2750 dbnode dbdisplay - -
 tmpfiles darkbloom-display.conf d /run/darkbloom/display-diag 0750 root dbnode - -
 tmpfiles darkbloom-display.conf f /run/darkbloom/display-diag/kiosk.err 0640 root dbnode - -
+proof tmpfiles darkbloom-display-proof.conf d /run/darkbloom/display-proof 0750 root dbnode - -
+proof tmpfiles darkbloom-display-proof.conf f /run/darkbloom/display-proof/frame.png 0640 root dbnode - -
 
 # --- The DRM card node (udev) ----------------------------------------------
 # Every rule line a card node can reach (GOTO and LABEL followed) that sets an
@@ -135,6 +166,7 @@ member dbnode tss
 member dbnode dbjobs
 member dbengine render
 identity dbnode-display.service dbdisplay dbdisplay -
+proof identity dbnode-display-proof.service dbdisplay dbdisplay -
 identity dbnode.service dbnode dbnode tss,dbjobs
 identity dbnode-llama.service dbengine dbjobs render
 identity dbnode-engine.service root dbnode -
@@ -157,6 +189,8 @@ exclude libcap2-bin only gstreamer's postinst uses it (setcap); no file capabili
 exclude dconf-gsettings-backend pulls in D-Bus and systemd; GSETTINGS_BACKEND=memory
 exclude libinput-bin input helpers and udev rules; cage loads no libinput backend
 exclude debconf maintainer-script configuration only
+# Proof images only: the screen capture tool (its libraries are in the tree).
+proof package grim 1.4.0+ds-2+b1
 package at-spi2-common 2.56.2-1+deb13u2
 package cage 0.2.0-2
 package cog 0.18.4-1

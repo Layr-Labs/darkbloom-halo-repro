@@ -87,6 +87,10 @@ pub struct LiveConfig {
     /// Push the snapshot to every connected provider each second. It shows
     /// each provider the other providers' job metadata: booth use only.
     pub to_providers: bool,
+    /// Keep the last [`live::SCREENS_KEPT`] screen captures each display
+    /// proof image sends and serve them at `/v1/live/screens`. Display
+    /// proof only; off: captures are dropped and the routes answer 404.
+    pub screens: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -267,6 +271,8 @@ pub(crate) struct State {
     pub(crate) next_conn: u64,
     /// Only [`State::add_job`] and [`State::end_job`] change these.
     pub(crate) totals: Totals,
+    /// With [`LiveConfig::screens`]: display proof captures by provider ID.
+    pub(crate) screens: HashMap<String, live::Screens>,
 }
 
 impl State {
@@ -455,6 +461,8 @@ impl Server {
             .route("/v1/completions", post(text::handle_completions))
             .route("/", get(dashboard::handle_dashboard))
             .route("/v1/live", get(live::handle_snapshot))
+            .route("/v1/live/screens/{provider}", get(live::handle_screens))
+            .route("/v1/live/screens/{provider}/{file}", get(live::handle_screen_png))
             .route("/live", get(live::handle_page_redirect))
             .route("/live/", get(live::handle_page_index))
             .route("/live/{*path}", get(live::handle_page_file))
@@ -593,6 +601,42 @@ mod tests {
             live: LiveConfig::default(),
             logger: Logger::discard(),
         }
+    }
+
+    #[tokio::test]
+    async fn screens_are_served_only_with_live_screens() {
+        use axum::extract::{Path as UrlPath, State as AxState};
+        let png = [b"\x89PNG\r\n\x1a\n".as_slice(), b"frame", b"\0\0\0\0IEND\xaeB`\x82"].concat();
+        let screen = wire::Screen { msg_type: wire::msg::SCREEN.to_owned(), captured_ms: 11, png: png.clone() };
+        let body = |r: Response| async move { axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap() };
+        // Default coordinator: the routes answer 404 with a hint.
+        let off = Server::new(config(Some(Tier::DevSimulated))).unwrap();
+        let r = live::handle_screens(AxState(off.clone()), UrlPath("p".to_owned())).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert!(String::from_utf8(body(r).await.to_vec()).unwrap().contains("-live-screens"));
+        let r = live::handle_screen_png(AxState(off), UrlPath(("p".to_owned(), "0.png".to_owned()))).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        // With -live-screens: the list and each kept PNG.
+        let mut cfg = config(Some(Tier::DevSimulated));
+        cfg.live.screens = true;
+        let on = Server::new(cfg).unwrap();
+        let now = GoTime::now_utc();
+        assert!(live::store_screen(&mut on.lock(), "p", screen, &now));
+        let r = live::handle_screens(AxState(on.clone()), UrlPath("p".to_owned())).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let list: serde_json::Value = serde_json::from_slice(&body(r).await).unwrap();
+        assert_eq!(list[0]["n"], 0);
+        assert_eq!(list[0]["captured_ms"], 11);
+        assert_eq!(list[0]["totals"]["requests"], 0);
+        let r = live::handle_screen_png(AxState(on.clone()), UrlPath(("p".to_owned(), "0.png".to_owned()))).await;
+        assert_eq!((r.status(), r.headers()[header::CONTENT_TYPE].to_str().unwrap()), (StatusCode::OK, "image/png"));
+        assert_eq!(body(r).await.as_ref(), png.as_slice());
+        for file in ["1.png", "0", "../0.png", "x.png"] {
+            let r = live::handle_screen_png(AxState(on.clone()), UrlPath(("p".to_owned(), file.to_owned()))).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{file}");
+        }
+        let r = live::handle_screens(AxState(on), UrlPath("other".to_owned())).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

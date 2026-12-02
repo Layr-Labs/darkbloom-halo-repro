@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Check the built root file system's display-stack grants against display/grants.allow.
 
-Usage: check-image-grants.py ROOTFS_TAR GRANTS_ALLOW DISPLAY_KIOSK
+Usage: check-image-grants.py ROOTFS_TAR GRANTS_ALLOW DISPLAY_KIOSK DISPLAY_PROOF
 
 build.sh runs this on the exported root file system of every image, before the
 erofs image is made. It reads what only the built image shows: the units, udev
@@ -21,7 +21,9 @@ grants.allow lists (rows of kind `package-*` are the package-shipped ones):
 - in kiosk images, that no udev rule path gives the card node the uaccess
   (seat ACL) builtin, with the node's tags simulated as udev keeps them.
 
-Rows that name a kiosk-only object are expected only when DISPLAY_KIOSK is 1.
+Rows that name a kiosk-only object are expected only when DISPLAY_KIOSK is 1,
+and grants.allow's `proof` lines only when DISPLAY_PROOF is 1 (its `noproof`
+lines only when it is 0).
 """
 import importlib.util
 from pathlib import Path
@@ -71,32 +73,33 @@ class TarView:
 
 def expected_rows(allow, kiosk):
     rows = set()
+    unit_kinds = tuple(KG.DISPLAY_UNITS.values())
     for row in map(KG.plain, allow):
         if row[0] == "device" and not KG.covers_card(row[2]):
             continue
-        if row[0] not in ("device", "path", "kiosk", "udev", "tmpfiles", "member"):
+        if row[0] not in ("device", "path", "udev", "tmpfiles", "member", "joins", "activates", *unit_kinds):
             continue
-        if not kiosk and (row[0] == "kiosk" or KG.is_kiosk_only(row)):
+        if not kiosk and (row[0] in unit_kinds or KG.is_kiosk_only(row)):
             continue
         rows.add(row)
     return rows
 
 
-def check(view, allow_text, kiosk):
+def check(view, allow_text, kiosk, proof=False):
     units, errors = KG.unit_rows(view, card_only=True)
     if not kiosk:
         errors = []
     elif KG.uaccess_reached(view):
         errors.append("image: the DRM card node reaches udev's uaccess builtin (73-seat-late.rules)")
     found = units | KG.udev_rows(view) | KG.tmpfiles_rows(view) | KG.member_rows(view.read("etc/group"))
-    return errors + KG.compare(found, expected_rows(KG.allow_rows(allow_text), kiosk), "image")
+    return errors + KG.compare(found, expected_rows(KG.allow_rows(allow_text, proof), kiosk), "image")
 
 
 def main(argv):
-    if len(argv) != 4 or argv[3] not in ("0", "1"):
+    if len(argv) != 5 or argv[3] not in ("0", "1") or argv[4] not in ("0", "1") or argv[3:] == ["0", "1"]:
         raise SystemExit(__doc__)
     with TarView(argv[1]) as view:
-        errors = check(view, Path(argv[2]).read_text(), argv[3] == "1")
+        errors = check(view, Path(argv[2]).read_text(), argv[3] == "1", argv[4] == "1")
     if errors:
         raise SystemExit("display grant check failed; review and list each grant in display/grants.allow:\n  "
                          + "\n  ".join(errors))

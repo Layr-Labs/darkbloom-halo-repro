@@ -72,6 +72,10 @@ pub struct Config {
     /// `/run/darkbloom/display-diag/kiosk.err`). Its end is sent as
     /// `kiosk_stderr_tail` with the kiosk state; `None`: not reported.
     pub display_stderr: Option<PathBuf>,
+    /// Display proof images only: the kiosk's screen capture file
+    /// (`/run/darkbloom/display-proof/frame.png`). Each new complete capture
+    /// is sent as a `screen` message; `None`: never.
+    pub display_proof: Option<PathBuf>,
     /// Logger.
     pub logger: Logger,
 }
@@ -520,6 +524,7 @@ impl Session {
         self.tasks.clone().spawn(async move {
             let mut tick = tokio::time::interval(TELEMETRY_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_screen = None;
             loop {
                 tokio::select! {
                     () = token.cancelled() => return,
@@ -542,6 +547,13 @@ impl Session {
                 }
                 if let Some(t) = report {
                     self.try_send(&t);
+                }
+                // Display proof images only: each new complete capture, once.
+                if let Some(path) = self.agent.cfg.display_proof.as_deref()
+                    && let Some((captured, png)) = crate::live::read_screen(path, last_screen)
+                {
+                    last_screen = Some(captured);
+                    self.try_send(&wire::Screen { msg_type: wire::msg::SCREEN.to_owned(), captured_ms: captured.0, png });
                 }
             }
         });

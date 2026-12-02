@@ -345,6 +345,8 @@ export TEXT_MODEL_ID=qwen3-coder-30b-a3b-instruct-q4-k-m
 if [ "$WIFI_MODE" = tpm-sealed ]; then export RETURN_AFTER=5min; fi
 # Optional booth display: a private directory with index.html. Leave unset for no display.
 # export DARKBLOOM_DISPLAY_ASSETS="$PRIVATE_HALO_STAGE/display"
+# Optional display proof (with the display only, never for shipping): screen captures.
+# export DARKBLOOM_DISPLAY_PROOF=1
 bash nodeos/text/scripts/build-patched-systemd-core.sh "$PRIVATE_HALO_STAGE/systemd-build"
 bash nodeos/text/scripts/test-patched-systemd-core.sh "$PRIVATE_HALO_STAGE/systemd-build/artifacts/libsystemd-core-257.so"
 export SYSTEMD_CORE="$PRIVATE_HALO_STAGE/systemd-build/artifacts/libsystemd-core-257.so"
@@ -691,3 +693,21 @@ image keeps the kernel console on, so `lit` is true before the kiosk starts
 too. `kiosk_active` (the kiosk unit runs) and `kiosk_restarts` (how often
 systemd restarted it) show the kiosk itself; other images report them as
 `null`.
+
+For direct proof that the monitor shows live data, build a display proof
+image (`DARKBLOOM_DISPLAY_ASSETS` and `DARKBLOOM_DISPLAY_PROOF=1` in section 2,
+then approve it with `-display-manifest` like any kiosk image) and start the
+coordinator with `--live-screens`. Every 10 s the Halo sends a half-size
+capture of its monitor; the coordinator keeps the last 120 per provider with
+their receive time and the snapshot totals at that moment. Proof images are
+not for shipping.
+
+```bash
+# Mac, terminal A: add --live-screens to the coordinator command above.
+python3 poc-rs/scripts/halo-text.py coord \
+  --live-assets "$MAC_PRIVATE/live" --live-own-provider "$PROVIDER_ID" \
+  --live-to-providers --live-screens
+# Mac, terminal C: the captures and one PNG.
+curl --cacert .halo-e2e/tls/ca.pem "https://127.0.0.1:8790/v1/live/screens/$PROVIDER_ID"
+curl --cacert .halo-e2e/tls/ca.pem -o screen-0.png "https://127.0.0.1:8790/v1/live/screens/$PROVIDER_ID/0.png"
+```

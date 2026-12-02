@@ -5,7 +5,7 @@
 //!   -releases releases/ -release-pub keys/release.pub -min-svn 1 \
 //!   -provider-token TOKEN=account -consumer-key KEY [-dev-root devca/dev-root.pem -allow-dev-releases] \
 //!   [-tls-cert tls/server.pem -tls-key tls/server.key] [-capture-attestation private-dir/] \
-//!   [-live-assets page/ -live-own-provider ID -live-to-providers]
+//!   [-live-assets page/ -live-own-provider ID -live-to-providers -live-screens]
 //! dbcoord devcert -out tls/ -hosts 127.0.0.1,localhost      (development TLS certificate)
 //! ```
 //!
@@ -106,6 +106,11 @@ fn main() {
             "live-to-providers",
             false,
             "push the /v1/live snapshot to every connected provider each second; it shows each provider the other providers' job metadata, so use it only for a booth",
+        )
+        .boolean(
+            "live-screens",
+            false,
+            "display proof only: keep the last 120 screen captures that display proof images send and serve them at /v1/live/screens/{provider}",
         );
     fs.parse_or_exit(&args);
 
@@ -238,11 +243,15 @@ fn main() {
             assets: Some(fs.str("live-assets")).filter(|d| !d.is_empty()).map(std::path::PathBuf::from),
             own_provider: Some(fs.str("live-own-provider")).filter(|id| !id.is_empty()),
             to_providers: fs.bool("live-to-providers"),
+            screens: fs.bool("live-screens"),
         },
         logger: logger.clone(),
     };
     if cfg.live.to_providers {
         logf!(logger, "live feed: pushing /v1/live snapshots to connected providers (booth mode)");
+    }
+    if cfg.live.screens {
+        logf!(logger, "live feed: keeping display proof screen captures at /v1/live/screens (proof only)");
     }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap_or_else(|e| fail(e));
     rt.block_on(async move {
