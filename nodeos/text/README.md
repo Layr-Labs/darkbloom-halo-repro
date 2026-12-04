@@ -60,7 +60,24 @@ holds no other device node, and has no network, input device, JIT or
 inspector. It reads only the page and the live feed that `dbnode` writes to
 `/run/darkbloom/display/`. The engine holds only its render node and
 `/dev/kfd`. The kernel's fbdev console stays on, so the monitor stays awake and
-keeps hotplug detect until cage takes it over. Connect the monitor before boot.
+keeps hotplug detect until cage takes it over.
+
+A monitor is optional. The kiosk is a template unit, one instance per DRM card
+(`dbnode-display@card0.service`); the amdgpu card's own device starts it under
+the card's kernel name. Before every start, systemd's own restarts included,
+one root-side decision (`dbnode display-decide check`, the unit's
+`ExecCondition=`) reads the card's connectors until their status and EDID hold
+for 2 s. With no monitor connected the start is skipped quietly: no crash, no
+restart, and the telemetry reports `no_display`. Serving never depends on the
+display, and no boot step waits for a monitor. When a monitor is plugged in,
+unplugged or swapped, udev starts `dbnode-display-reconcile@<card>.service`,
+which compares the settled connectors with the ones the kiosk started on and
+starts, stops or restarts the kiosk: the page is on screen about 3 s after a
+monitor is plugged in, with no reboot. While a monitor is connected, every
+exit of the kiosk is restarted with systemd's backoff (5 s growing to 60 s),
+without end. The decision is written to
+`/run/darkbloom/display-decision/decision.json` (a root-owned directory outside
+the kiosk's view), which `dbnode` reads for its telemetry.
 `dbnode` attests the digest of the asset list, so the release must approve the
 kiosk with `dbrelease build -display-manifest`. `dbnode` also reports the kiosk
 unit's state (`kiosk_active`, `kiosk_restarts`) in its telemetry, read-only
@@ -116,12 +133,12 @@ Residual risks of a kiosk image, accepted for booth use:
 
 `DARKBLOOM_DISPLAY_PROOF=1`, only together with `DARKBLOOM_DISPLAY_ASSETS`,
 builds a display proof image: direct evidence that the monitor shows the page
-with live data (David, 2026-12-01). Without it, kiosk images are unchanged.
+with live data (ruling of 2026-12-01). Without it, kiosk images are unchanged.
 A proof image adds:
 
 - `grim` (Debian trixie 1.4.0+ds-2+b1) to the kiosk root tree;
-- `dbnode-display-proof.service`, started every 10 s by
-  `dbnode-display-proof.timer`: grim asks cage for the output's frame over
+- `dbnode-display-proof@<card>.service`, started every 10 s by
+  `dbnode-display-proof@<card>.timer`, which the card's kiosk pulls: grim asks cage for the output's frame over
   wlr-screencopy and writes a half-size PNG to its stdout, the root-owned file
   `/run/darkbloom/display-proof/frame.png`. The unit runs in the kiosk tree as
   the kiosk user with the kiosk's confinement, joins the kiosk's `/tmp`
@@ -152,22 +169,22 @@ telemetry, read-only from systemd, and the booth feed shows it as
 | `kiosk_result` | `Result` | `success`, `exit-code`, `signal`, `core-dump`, `timeout`, `resources` (systemd could not set the unit up). |
 | `kiosk_exit_code` | `ExecMainCode` | How cage last ended: `exited`, `killed` or `dumped`. |
 | `kiosk_exit_status` | `ExecMainStatus` | With `exited` the exit status, with `killed` or `dumped` the signal number. |
-| `display_device_active` | the display node's device unit `ActiveState` | `false`: udev has not named the card node, so the kiosk cannot start. |
-| `display_node` | the device unit's `SysFSPath` | The card node's kernel name. The kiosk expects `card0` (see below). |
+| `display_state` | `dbnode`, from `decision.json`, systemd and sysfs | `no_display`: no monitor is connected, the kiosk is not started (normal). `starting`: a monitor is connected and the kiosk is starting. `showing`: the kiosk runs and the decided connector has a mode set (`enabled`); kernel and systemd facts only. `crashed`: the last run failed and systemd waits to restart it. |
+| `page_started` | the unit's diagnostics file (page-reported, kiosk-written) | `true`: the page printed its start line since the kiosk started. Never used for `display_state`. |
+| `display_device_active` | the display card's device unit `ActiveState` | `false`: udev has not announced the card. |
+| `display_node` | the device unit's `SysFSPath` | The display card's kernel name, the kiosk unit's instance. |
 | `kiosk_stderr_tail` | the unit's `StandardOutput=`/`StandardError=` file | The last 1024 bytes cage and cog wrote since the last start (printable ASCII only): wlroots and WebKit errors, and the page's console messages (`--enable-write-console-messages-to-stdout`), including WebKit's own reason when it refuses to load the feed. |
 | `feed_writes` | `dbnode` | How often `dbnode` wrote `/run/darkbloom/display/live.json` since it started. `0` while the coordinator pushes snapshots means the feed never reached the file. |
 | `feed_write_error` | `dbnode` | The last reason a write failed or was skipped (`display directory missing`, an OS error, `malformed live snapshot`); it stays after later writes succeed. |
 
-The kiosk binds the card node into its private `/dev` at its kernel name,
-`/dev/dri/card0`, because libdrm tells a primary node from a render node only
-by the name `/dev/dri/card<minor>`, and wlroots refuses a node it cannot
-classify ("Cannot use DRM dumb buffers with non-primary DRM FD"). The Halo has
-one DRM card, so the unit names `card0`. If `display_node` is another name, the
-kiosk cannot start: change `BindPaths=` and `WLR_DRM_DEVICES=` in
-`display/etc/systemd/system/dbnode-display.service` and `kiosk BindPaths` in
-`display/grants.allow` to that name. The general form, not built, is a
-template unit instantiated per kernel name by the udev rule
-(`ENV{SYSTEMD_WANTS}+="dbnode-display@%k.service"`).
+The kiosk binds the card node into its private `/dev` at its kernel name
+(`/dev/dri/card0` for the instance `card0`), because libdrm tells a primary
+node from a render node only by the name `/dev/dri/card<minor>`, and wlroots
+refuses a node it cannot classify ("Cannot use DRM dumb buffers with
+non-primary DRM FD"). The udev rule instantiates the unit with the card's
+kernel name (`ENV{SYSTEMD_WANTS}+="dbnode-display@%k.service"`), so any name
+works. The display card is the amdgpu card with the lowest number; the
+decision and `dbnode`'s telemetry use the same selection.
 
 Read `kiosk_exit_code` and `kiosk_exit_status` together:
 

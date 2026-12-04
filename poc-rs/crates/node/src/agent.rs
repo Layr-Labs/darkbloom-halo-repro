@@ -64,9 +64,10 @@ pub struct Config {
     /// [`crate::live::DISPLAY_MANIFEST`]). When the file exists, its SHA-256
     /// is attested as `runtime.display_sha256`; `None` or no file: no kiosk.
     pub display_manifest: Option<PathBuf>,
-    /// The kiosk's systemd unit (kiosk images: `dbnode-display.service`).
-    /// Its state is read-only queried and sent as `kiosk_active` and
-    /// `kiosk_restarts` telemetry; `None`: not reported.
+    /// The kiosk's systemd unit template (kiosk images:
+    /// `dbnode-display@.service`). The instance of the display card
+    /// ([`crate::display::display_card`]) is read-only queried and sent as
+    /// `kiosk_*` telemetry, with `display_state`; `None`: not reported.
     pub display_unit: Option<String>,
     /// The kiosk unit's stderr file (kiosk images:
     /// `/run/darkbloom/display-diag/kiosk.err`). Its end is sent as
@@ -117,6 +118,8 @@ pub struct Agent {
     display_hash: String,
     /// The kiosk feed's writes (kiosk images), reported in telemetry.
     feed: crate::live::FeedStats,
+    /// The kiosk's restarts since the agent started, monotonic.
+    kiosk_restarts: crate::live::RestartTotal,
     log: Logger,
 }
 
@@ -153,7 +156,17 @@ impl Agent {
         let status = cfg.status.clone().unwrap_or_else(|| Arc::new(collect_status));
         let log = cfg.logger.clone();
         let display_hash = display_hash(cfg.display_manifest.as_deref());
-        Arc::new(Self { cfg, status, att, engine, agent_hash: self_hash(), display_hash, feed: crate::live::FeedStats::default(), log })
+        Arc::new(Self {
+            cfg,
+            status,
+            att,
+            engine,
+            agent_hash: self_hash(),
+            display_hash,
+            feed: crate::live::FeedStats::default(),
+            kiosk_restarts: crate::live::RestartTotal::default(),
+            log,
+        })
     }
 
     /// SHA-256 of the running agent binary.
@@ -166,26 +179,36 @@ impl Agent {
     /// fresh job and receipt keys, so keys from a previous session cannot
     /// open new jobs. Returns an error only for fatal TPM failures.
     pub async fn run(self: Arc<Self>, shutdown: CancellationToken) -> Result<(), FatalError> {
-        let mut backoff = Duration::from_secs(1);
+        let mut backoff = Backoff::default();
         loop {
-            let res = self.clone().session(shutdown.clone()).await;
+            let began = std::time::Instant::now();
+            let (res, leased) = self.clone().session(shutdown.clone()).await;
             if shutdown.is_cancelled() {
                 return Ok(());
             }
+            let ceiling = backoff.after_session(leased && began.elapsed() >= Backoff::HEALTHY_AFTER);
+            let delay = full_jitter(ceiling, random_u64());
             match res {
                 Err(SessionError::Fatal(e)) => return Err(e),
-                Err(SessionError::Other(e)) => logf!(self.log, "session ended: {e}; reconnecting in {}s", backoff.as_secs()),
-                Ok(()) => logf!(self.log, "session ended; reconnecting in {}s", backoff.as_secs()),
+                Err(SessionError::Other(e)) => logf!(self.log, "session ended: {e}; reconnecting in {} ms", delay.as_millis()),
+                Ok(()) => logf!(self.log, "session ended; reconnecting in {} ms", delay.as_millis()),
             }
             tokio::select! {
                 () = shutdown.cancelled() => return Ok(()),
-                () = tokio::time::sleep(backoff) => {}
+                () = tokio::time::sleep(delay) => {}
             }
-            backoff = (backoff * 2).min(Duration::from_secs(30));
         }
     }
 
-    async fn session(self: Arc<Self>, shutdown: CancellationToken) -> Result<(), SessionError> {
+    /// One session, and whether it held a lease (the coordinator accepted its
+    /// attestation).
+    async fn session(self: Arc<Self>, shutdown: CancellationToken) -> (Result<(), SessionError>, bool) {
+        let mut leased = false;
+        let res = self.session_inner(shutdown, &mut leased).await;
+        (res, leased)
+    }
+
+    async fn session_inner(self: Arc<Self>, shutdown: CancellationToken, leased: &mut bool) -> Result<(), SessionError> {
         let ws_cfg = WebSocketConfig::default().max_message_size(Some(READ_LIMIT)).max_frame_size(Some(READ_LIMIT));
         // Used for wss:// only; ws:// stays plain.
         let tls = match &self.cfg.tls {
@@ -225,6 +248,7 @@ impl Agent {
             display_warned: AtomicBool::new(false),
         });
         let result = session.clone().serve(&mut stream).await;
+        *leased = !lock(&session.release).is_empty();
         // The session's TPM-bound key dies with the session, but only after
         // the jobs that may still be using it have stopped.
         let flush = async {
@@ -237,6 +261,58 @@ impl Agent {
         end_session(&token, &session.tasks, flush).await;
         let _ = writer.await;
         result
+    }
+}
+
+/// The reconnect delay's ceiling: it doubles after each session that was not
+/// healthy, up to [`Backoff::MAX`], and starts again at [`Backoff::FIRST`]
+/// after a healthy one: a session that held a lease (the coordinator accepted
+/// its TPM attestation) for at least [`Backoff::HEALTHY_AFTER`]. A session
+/// the coordinator keeps rejecting (a calibration boot), or one cut right
+/// after its lease, still backs off. The delay itself is drawn from
+/// `[0, ceiling]` ([`full_jitter`]), so providers do not all reconnect at
+/// once after a coordinator restart.
+#[derive(Debug)]
+struct Backoff {
+    next: Duration,
+}
+
+impl Backoff {
+    const FIRST: Duration = Duration::from_secs(1);
+    const MAX: Duration = Duration::from_secs(30);
+    const HEALTHY_AFTER: Duration = Duration::from_secs(30);
+
+    /// The ceiling of the delay before the next connection, after a session
+    /// that was healthy or not.
+    fn after_session(&mut self, healthy: bool) -> Duration {
+        if healthy {
+            self.next = Self::FIRST;
+        }
+        let ceiling = self.next;
+        self.next = (ceiling * 2).min(Self::MAX);
+        ceiling
+    }
+}
+
+/// A delay drawn uniformly from `[0, ceiling]` by `r` (a random `u64`): "full
+/// jitter".
+fn full_jitter(ceiling: Duration, r: u64) -> Duration {
+    let ms = u64::try_from(ceiling.as_millis()).unwrap_or(u64::MAX);
+    Duration::from_millis(u64::try_from(u128::from(ms) * u128::from(r) / u128::from(u64::MAX)).unwrap_or(ms))
+}
+
+fn random_u64() -> u64 {
+    let mut b = [0u8; 8];
+    // A failed draw gives the whole ceiling: never faster than the backoff.
+    if getrandom::fill(&mut b).is_err() {
+        return u64::MAX;
+    }
+    u64::from_le_bytes(b)
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self { next: Self::FIRST }
     }
 }
 
@@ -532,26 +608,46 @@ impl Session {
                     () = token.cancelled() => return,
                     _ = tick.tick() => {}
                 }
-                let mut report = crate::live::read_telemetry(Path::new(crate::live::DRM_CLASS));
-                if let Some(unit) = self.agent.cfg.display_unit.as_deref()
-                    && let Some((kiosk, device)) = crate::live::read_kiosk(unit).await
-                {
-                    let t = report.get_or_insert_with(|| wire::Telemetry {
-                        msg_type: wire::msg::TELEMETRY.to_owned(),
-                        ..wire::Telemetry::default()
-                    });
-                    (t.kiosk_active, t.kiosk_restarts) = (Some(kiosk.active), Some(kiosk.restarts));
-                    (t.kiosk_result, t.kiosk_substate) = (kiosk.result, kiosk.substate);
-                    (t.kiosk_exit_code, t.kiosk_exit_status) = (kiosk.exit_code, kiosk.exit_status);
-                    (t.display_device_active, t.display_node) =
-                        device.map_or((None, None), |d| (d.active, d.node));
-                    t.kiosk_stderr_tail = self.agent.cfg.display_stderr.as_deref().and_then(crate::live::read_stderr_tail);
+                let drm = Path::new(crate::live::DRM_CLASS);
+                let mut report = crate::live::read_telemetry(drm);
+                if let Some(template) = self.agent.cfg.display_unit.as_deref() {
+                    let t = report
+                        .get_or_insert_with(|| wire::Telemetry { msg_type: wire::msg::TELEMETRY.to_owned(), ..wire::Telemetry::default() });
+                    // The kiosk unit of the display card, the card the display
+                    // decision uses; no display card, no kiosk unit.
+                    let card = crate::display::display_card(drm).map(|(c, _)| c);
+                    let unit = card.as_deref().and_then(|c| crate::display::kiosk_unit(template, c));
+                    let kiosk = match unit {
+                        Some(u) => crate::live::read_kiosk(&u).await,
+                        None => None,
+                    };
+                    let decision = crate::display::read_decision(Path::new(crate::display::DECISION_DIR), false);
+                    let stderr = self.agent.cfg.display_stderr.as_deref();
+                    let state = kiosk.as_ref().map(|(k, _)| k).cloned().unwrap_or_default();
+                    t.display_state = Some(
+                        crate::display::display_state(
+                            decision.as_ref(),
+                            card.as_deref(),
+                            state.active,
+                            state.substate.as_deref(),
+                            decision.as_ref().is_some_and(|d| crate::display::decided_lit(drm, d)),
+                        )
+                        .as_str()
+                        .to_owned(),
+                    );
+                    // Page-reported (kiosk-written), separate from display_state.
+                    t.page_started = Some(state.active && stderr.is_some_and(crate::display::page_started));
+                    if let Some((kiosk, device)) = kiosk {
+                        (t.kiosk_active, t.kiosk_restarts) = (Some(kiosk.active), Some(self.agent.kiosk_restarts.total(kiosk.restarts)));
+                        (t.kiosk_result, t.kiosk_substate) = (kiosk.result, kiosk.substate);
+                        (t.kiosk_exit_code, t.kiosk_exit_status) = (kiosk.exit_code, kiosk.exit_status);
+                        (t.display_device_active, t.display_node) = device.map_or((None, None), |d| (d.active, d.node));
+                        t.kiosk_stderr_tail = stderr.and_then(crate::live::read_stderr_tail);
+                    }
                 }
                 if self.agent.cfg.display_dir.is_some() {
-                    let t = report.get_or_insert_with(|| wire::Telemetry {
-                        msg_type: wire::msg::TELEMETRY.to_owned(),
-                        ..wire::Telemetry::default()
-                    });
+                    let t = report
+                        .get_or_insert_with(|| wire::Telemetry { msg_type: wire::msg::TELEMETRY.to_owned(), ..wire::Telemetry::default() });
                     let (writes, error) = self.agent.feed.report();
                     (t.feed_writes, t.feed_write_error) = (Some(writes), error);
                 }
@@ -881,6 +977,35 @@ mod tests {
             tx.send(Message::text("frame")).await.unwrap();
             tokio::time::timeout(Duration::from_secs(5), writer).await.expect("writer wedged on the connection").unwrap();
             assert!(token.is_cancelled(), "session not ended (broken={broken})");
+        }
+    }
+
+    // Seen on a Halo on 2026-12-04: after a calibration boot's
+    // rejected sessions, a Wi-Fi drop of a healthy session cost 30 s.
+    #[test]
+    fn a_healthy_session_resets_the_reconnect_backoff() {
+        let mut backoff = Backoff::default();
+        let rejected: Vec<u64> = (0..7).map(|_| backoff.after_session(false).as_secs()).collect();
+        assert_eq!(rejected, [1, 2, 4, 8, 16, 30, 30], "unhealthy sessions back off to the cap");
+        // A long, leased session, then a drop: reconnect within 1 s.
+        assert_eq!(backoff.after_session(true), Duration::from_secs(1));
+        // Its next failures back off again from the start.
+        assert_eq!(backoff.after_session(false), Duration::from_secs(2));
+        assert_eq!(backoff.after_session(false), Duration::from_secs(4));
+        assert_eq!(backoff.after_session(true), Duration::from_secs(1));
+        // Healthy means leased for at least 30 s.
+        assert_eq!(Backoff::HEALTHY_AFTER, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn the_delay_is_drawn_from_zero_to_the_ceiling() {
+        let ceiling = Duration::from_secs(8);
+        assert_eq!(full_jitter(ceiling, 0), Duration::ZERO);
+        assert_eq!(full_jitter(ceiling, u64::MAX), ceiling);
+        assert_eq!(full_jitter(ceiling, u64::MAX / 2), Duration::from_millis(3999));
+        assert_eq!(full_jitter(Duration::ZERO, 12345), Duration::ZERO);
+        for _ in 0..100 {
+            assert!(full_jitter(ceiling, random_u64()) <= ceiling);
         }
     }
 

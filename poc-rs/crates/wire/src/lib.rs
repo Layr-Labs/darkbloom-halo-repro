@@ -1093,6 +1093,53 @@ pub struct Telemetry {
     /// [`FEED_ERROR_MAX`] printable ASCII bytes, [`short_text`]). Kiosk images only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feed_write_error: Option<String>,
+    /// The booth display's state, one of [`DISPLAY_STATES`]: derived by the
+    /// agent from the display decision file (root-written) and systemd and
+    /// kernel facts only, never from kiosk-written text. Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_state: Option<String>,
+    /// Page-reported, kiosk-written: whether the kiosk's diagnostics file,
+    /// since the kiosk's last start, holds the page's start line (and the
+    /// kiosk unit is active). Never used to derive [`Self::display_state`]
+    /// (ruling of 2026-12-04). Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_started: Option<bool>,
+}
+
+/// The booth display's states ([`Telemetry::display_state`], [`LiveDisplay::state`]):
+/// - `no_display`: no monitor is connected to the display card (or there is no
+///   display card); the kiosk is not started. A normal state, not a fault.
+/// - `starting`: the display decision found a monitor, and the kiosk is
+///   starting or does not show the page yet.
+/// - `showing`: the kiosk unit is active and a connector of the decision is
+///   driven by a CRTC (`enabled`). Kernel and systemd facts only; the page's
+///   own report is [`Telemetry::page_started`].
+/// - `crashed`: the kiosk's last run failed and systemd is waiting to restart it.
+pub const DISPLAY_STATES: [&str; 4] = ["no_display", "starting", "showing", "crashed"];
+
+/// One of [`DISPLAY_STATES`], as the agent derives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayState {
+    /// `no_display`.
+    NoDisplay,
+    /// `starting`.
+    Starting,
+    /// `showing`.
+    Showing,
+    /// `crashed`.
+    Crashed,
+}
+
+impl DisplayState {
+    /// The state's word in [`DISPLAY_STATES`].
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoDisplay => "no_display",
+            Self::Starting => "starting",
+            Self::Showing => "showing",
+            Self::Crashed => "crashed",
+        }
+    }
 }
 
 /// The most kiosk stderr text a telemetry report carries ([`Telemetry::kiosk_stderr_tail`]).
@@ -1103,7 +1150,12 @@ pub const KIOSK_STDERR_MAX: usize = 1024;
 /// agent that reads it and again by the coordinator that receives it.
 pub fn kiosk_stderr_tail(text: &[u8]) -> String {
     let start = text.len().saturating_sub(KIOSK_STDERR_MAX);
-    text.get(start..).unwrap_or_default().iter().filter(|b| b.is_ascii_graphic() || **b == b' ' || **b == b'\n').map(|b| char::from(*b)).collect()
+    text.get(start..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|b| b.is_ascii_graphic() || **b == b' ' || **b == b'\n')
+        .map(|b| char::from(*b))
+        .collect()
 }
 
 /// Whether `name` is a DRM node's kernel name (`card0`, `renderD128`): the
@@ -1257,10 +1309,15 @@ pub struct LiveGpu {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LiveDisplay {
-    /// A monitor is connected to the amdgpu card.
-    pub connected: bool,
-    /// A connected monitor has a mode set (by the kiosk or the kernel console).
-    pub lit: bool,
+    /// The display's state (one of [`DISPLAY_STATES`]); `null` on images
+    /// without the kiosk.
+    pub state: Option<String>,
+    /// A monitor is connected to the amdgpu card; `null` when no connector
+    /// is readable (no display card).
+    pub connected: Option<bool>,
+    /// A connected monitor has a mode set (by the kiosk or the kernel
+    /// console); `null` with [`Self::connected`].
+    pub lit: Option<bool>,
     /// The kiosk unit is running; `null` on images without the kiosk.
     pub kiosk_active: Option<bool>,
     /// Restarts of the kiosk unit since boot; `null` on images without the kiosk.
@@ -1285,6 +1342,10 @@ pub struct LiveDisplay {
     pub feed_writes: Option<i64>,
     /// The last failed or skipped `live.json` write; `null` if none or without the kiosk.
     pub feed_write_error: Option<String>,
+    /// Page-reported (kiosk-written, [`Telemetry::page_started`]): the page
+    /// printed its start line since the kiosk started; `null` on images
+    /// without the kiosk.
+    pub page_started: Option<bool>,
 }
 
 /// A job on the live feed (metadata only).
@@ -1586,6 +1647,8 @@ mod tests {
             kiosk_stderr_tail: Some("[backend/drm] no outputs\n".to_owned()),
             feed_writes: Some(3),
             feed_write_error: Some("display directory missing".to_owned()),
+            display_state: Some("crashed".to_owned()),
+            page_started: Some(false),
         };
         assert_eq!(
             String::from_utf8(marshal(&t).unwrap()).unwrap(),
@@ -1594,7 +1657,7 @@ mod tests {
                 r#""display_lit":false,"kiosk_active":false,"kiosk_restarts":2,"kiosk_result":"exit-code","#,
                 r#""kiosk_exit_code":"exited","kiosk_exit_status":159,"kiosk_substate":"auto-restart","display_device_active":true,"#,
                 r#""display_node":"card0","kiosk_stderr_tail":"[backend/drm] no outputs\n","feed_writes":3,"#,
-                r#""feed_write_error":"display directory missing"}"#
+                r#""feed_write_error":"display directory missing","display_state":"crashed","page_started":false}"#
             )
         );
         let back: Telemetry = db_gojson::from_slice(marshal(&t).unwrap().as_slice()).unwrap();
@@ -1617,19 +1680,22 @@ mod tests {
         };
         let live = Live { msg_type: msg::LIVE.to_owned(), snapshot: snap.clone() };
         let text = String::from_utf8(marshal(&live).unwrap()).unwrap();
-        assert!(text.starts_with(r#"{"type":"live","snapshot":{"v":1,"now_ms":2,"started_ms":1,"own_provider":null,"totals":{"requests":1,"#), "{text}");
+        assert!(
+            text.starts_with(r#"{"type":"live","snapshot":{"v":1,"now_ms":2,"started_ms":1,"own_provider":null,"totals":{"requests":1,"#),
+            "{text}"
+        );
         assert!(text.contains(r#""gpu":null,"display":null,"last_tok_s":null,"serving":[]"#), "{text}");
         assert!(text.contains(r#""started_ms":null,"finished_ms":null"#), "{text}");
         let back: Live = db_gojson::from_slice(text.as_bytes()).unwrap();
         assert_eq!(back.snapshot, snap);
         // The kiosk fields are null, not left out, on images without the kiosk.
-        let display = LiveDisplay { connected: true, lit: true, ..LiveDisplay::default() };
+        let display = LiveDisplay { connected: Some(true), lit: Some(true), ..LiveDisplay::default() };
         assert_eq!(
             String::from_utf8(marshal(&display).unwrap()).unwrap(),
             concat!(
-                r#"{"connected":true,"lit":true,"kiosk_active":null,"kiosk_restarts":null,"kiosk_result":null,"#,
+                r#"{"state":null,"connected":true,"lit":true,"kiosk_active":null,"kiosk_restarts":null,"kiosk_result":null,"#,
                 r#""kiosk_exit_code":null,"kiosk_exit_status":null,"kiosk_substate":null,"display_device_active":null,"#,
-                r#""display_node":null,"kiosk_stderr_tail":null,"feed_writes":null,"feed_write_error":null}"#
+                r#""display_node":null,"kiosk_stderr_tail":null,"feed_writes":null,"feed_write_error":null,"page_started":null}"#
             )
         );
         let kiosk = LiveDisplay {
@@ -1640,14 +1706,15 @@ mod tests {
             kiosk_exit_status: Some(31),
             kiosk_substate: Some("auto-restart".to_owned()),
             display_device_active: Some(true),
+            state: Some("crashed".to_owned()),
             ..display
         };
         assert_eq!(
             String::from_utf8(marshal(&kiosk).unwrap()).unwrap(),
             concat!(
-                r#"{"connected":true,"lit":true,"kiosk_active":false,"kiosk_restarts":3,"kiosk_result":"signal","#,
+                r#"{"state":"crashed","connected":true,"lit":true,"kiosk_active":false,"kiosk_restarts":3,"kiosk_result":"signal","#,
                 r#""kiosk_exit_code":"killed","kiosk_exit_status":31,"kiosk_substate":"auto-restart","display_device_active":true,"#,
-                r#""display_node":null,"kiosk_stderr_tail":null,"feed_writes":null,"feed_write_error":null}"#
+                r#""display_node":null,"kiosk_stderr_tail":null,"feed_writes":null,"feed_write_error":null,"page_started":null}"#
             )
         );
         assert_eq!(short_text("os error 2:\n\x1b[1m no such file", 18), "os error 2:[1m no ");
@@ -1670,7 +1737,19 @@ mod tests {
         let s = Screen { msg_type: msg::SCREEN.to_owned(), captured_ms: 7, png: b"ab".to_vec() };
         assert_eq!(String::from_utf8(marshal(&s).unwrap()).unwrap(), r#"{"type":"screen","captured_ms":7,"png":"YWI="}"#);
         assert_eq!(db_gojson::from_slice::<Screen>(br#"{"type":"screen","captured_ms":7,"png":"YWI="}"#).unwrap(), s);
-        for (name, ok) in [("card0", true), ("card12", true), ("renderD128", true), ("card", false), ("card0000", false), ("cardx", false), ("dri/card0", false)] {
+        let words: Vec<&str> = [DisplayState::NoDisplay, DisplayState::Starting, DisplayState::Showing, DisplayState::Crashed]
+            .map(DisplayState::as_str)
+            .to_vec();
+        assert_eq!(words, DISPLAY_STATES);
+        for (name, ok) in [
+            ("card0", true),
+            ("card12", true),
+            ("renderD128", true),
+            ("card", false),
+            ("card0000", false),
+            ("cardx", false),
+            ("dri/card0", false),
+        ] {
             assert_eq!(drm_node_name(name), ok, "{name}");
         }
     }

@@ -1,0 +1,22 @@
+[Unit]
+# Kiosk images only. The kiosk's diagnostics file (kiosk.err, the kiosk
+# unit's StandardOutput=/StandardError= truncate: file) lives on its own
+# 1 MiB tmpfs (security review, finding 8): a kiosk that writes without end
+# fills 1 MiB, not its 2 GiB MemoryMax=, and the file stays small while the
+# kiosk is stopped (no monitor is a normal, long-lived state). Mounted before
+# systemd-tmpfiles-setup.service, which then sets the directory's owner and
+# mode and creates the file (darkbloom-display.conf). A full file only makes
+# cage's and cog's further writes fail; dbnode reads its start and its end.
+Description=Darkbloom GridLive kiosk diagnostics (1 MiB tmpfs)
+DefaultDependencies=no
+Conflicts=umount.target
+Before=systemd-tmpfiles-setup.service local-fs.target umount.target
+
+[Mount]
+What=tmpfs
+Where=/run/darkbloom/display-diag
+Type=tmpfs
+Options=mode=0750,size=1M,nr_inodes=16,nosuid,nodev,noexec
+
+[Install]
+WantedBy=local-fs.target

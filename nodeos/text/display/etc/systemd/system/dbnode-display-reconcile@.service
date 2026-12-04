@@ -1,0 +1,59 @@
+[Unit]
+# Kiosk images only. One instance per DRM card (%i, for example card0).
+Description=Darkbloom GridLive display: follow a monitor change on %i
+ConditionPathExists=/usr/share/darkbloom/display/index.html
+# 72-darkbloom-display.rules restarts this unit (systemctl --no-block
+# restart) on every connector hotplug event of the card: an event during a
+# run starts the step again, so it always ends on the latest connectors. It never runs at boot by itself,
+# and nothing waits for it.
+
+[Service]
+# The display decision's reconcile step (dbnode display-decide): it waits
+# until the card's connectors (status and EDID) hold for 2 s and compares
+# them with the decision the kiosk started on. Then it starts, stops or
+# restarts dbnode-display@%i.service with systemctl, waits for that job and
+# looks again. A stop writes /run/darkbloom/display-decision/decision.json
+# first. Root: it asks PID 1 for jobs over its private socket and writes the
+# decision into its root-owned directory.
+Type=oneshot
+ExecStart=/usr/lib/darkbloom/dbnode display-decide reconcile %i
+# A job on the kiosk waits for its ExecCondition= (2 s or more) and, early
+# in boot, for the kiosk's ordering; the step runs at most 8 rounds.
+TimeoutStartSec=5min
+KillMode=control-group
+UMask=0077
+LimitCORE=0
+# uid 0 with no capability (security review, finding 1): PID 1 accepts jobs
+# from a root caller on its private socket by uid, and the decision
+# directory is root's own (owner write, no DAC override). Checked on
+# systemd 257 on a Halo.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run/darkbloom/display-decision
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=closed
+PrivateNetwork=yes
+IPAddressDeny=any
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=strict
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# @clock here instead of ProtectClock=, which would also grant char-rtc (as
+# in the kiosk unit); with PrivateDevices= there is no clock device anyway.
+SystemCallFilter=~@debug @mount @module @raw-io @reboot @swap @obsolete @privileged @resources @clock
