@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
-use db_coord::{Config, Server};
+use db_coord::{Config, LiveConfig, Server};
 use db_log::Logger;
 use db_tpmattest::{Tier, Verifier};
 use ed25519_dalek::SigningKey;
@@ -40,12 +40,17 @@ fn config() -> Config {
         min_tier: Some(Tier::DevSimulated),
         max_result_bytes: 0,
         capture_attestation: None,
+        live: LiveConfig::default(),
         logger: Logger::discard(),
     }
 }
 
 async fn start() -> (String, Arc<Server>) {
-    let server = Server::new(config()).unwrap();
+    start_with(config()).await
+}
+
+async fn start_with(cfg: Config) -> (String, Arc<Server>) {
+    let server = Server::new(cfg).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(db_coord::serve(listener, server.clone()));
@@ -261,4 +266,140 @@ async fn tls_serves_https_and_wss() {
     let err = tokio_tungstenite::connect_async_tls_with_config(url.as_str(), None, false, Some(wrong)).await.unwrap_err();
     assert!(err.to_string().contains("UnknownIssuer"), "{err}");
     assert!(tokio_tungstenite::connect_async(format!("ws://{addr}/v1/provider/ws")).await.is_err(), "plain WS answered on the TLS port");
+}
+
+/// The live feed is public like the dashboard, never cached, and has the
+/// contract's shape before any provider connects.
+#[tokio::test]
+async fn live_snapshot_is_public_and_shaped() {
+    let (addr, _s) = start().await;
+    let rsp = http().get(format!("http://{addr}/v1/live")).send().await.unwrap();
+    assert_eq!(rsp.status().as_u16(), 200);
+    assert_eq!(rsp.headers()["content-type"], "application/json");
+    assert_eq!(rsp.headers()["cache-control"], "no-store");
+    let v: serde_json::Value = serde_json::from_str(&rsp.text().await.unwrap()).unwrap();
+    let mut got: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    let mut want = vec!["v", "now_ms", "started_ms", "own_provider", "totals", "providers", "jobs"];
+    want.sort_unstable();
+    got.sort_unstable();
+    assert_eq!(got, want);
+    assert_eq!(v["v"], 1);
+    assert!(v["own_provider"].is_null());
+    assert_eq!(
+        v["totals"],
+        serde_json::json!({"requests":0,"delivered":0,"failed":0,"in_flight":0,"prompt_tokens":0,"completion_tokens":0,"billed_micro_usd":0})
+    );
+    assert_eq!((v["providers"].clone(), v["jobs"].clone()), (serde_json::json!([]), serde_json::json!([])));
+    assert!(v["now_ms"].as_i64().unwrap() >= v["started_ms"].as_i64().unwrap());
+
+    let mut cfg = config();
+    cfg.live.own_provider = Some("prov-own".to_owned());
+    let (addr, _s) = start_with(cfg).await;
+    let (code, body) = get(&addr, "/v1/live", None).await;
+    assert_eq!(code, 200);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["own_provider"], "prov-own");
+}
+
+/// The screen routes exist only for `-live-screens` (display proof); the
+/// default coordinator answers them with a one-line hint.
+#[tokio::test]
+async fn live_screens_need_the_flag() {
+    let (addr, _s) = start().await;
+    for path in ["/v1/live/screens/prov-1", "/v1/live/screens/prov-1/0.png"] {
+        let (code, body) = get(&addr, path, None).await;
+        assert_eq!(code, 404, "{path}");
+        assert!(body.contains("-live-screens") && body.lines().count() == 1, "{path}: {body}");
+    }
+    let mut cfg = config();
+    cfg.live.screens = true;
+    let (addr, _s) = start_with(cfg).await;
+    let (code, body) = get(&addr, "/v1/live/screens/prov-1", None).await;
+    assert_eq!(code, 404);
+    assert!(body.contains("no screen captures"), "{body}");
+}
+
+/// Without `-live-assets` the page answers with a one-line hint.
+#[tokio::test]
+async fn live_page_needs_assets() {
+    let (addr, _s) = start().await;
+    for path in ["/live", "/live/", "/live/app.js"] {
+        let (code, body) = get(&addr, path, None).await;
+        assert_eq!(code, 404, "{path}");
+        assert!(body.contains("-live-assets DIR") && body.lines().count() == 1, "{path}: {body}");
+    }
+    let mut cfg = config();
+    cfg.live.assets = Some(PathBuf::from("/nonexistent/live-assets"));
+    assert!(Server::new(cfg).unwrap_err().to_string().contains("not a directory"));
+}
+
+/// The page is served from the assets directory only, with fixed content
+/// types and no caching; traversal, hidden files, unknown types and
+/// symlinks out of the directory are refused.
+#[tokio::test]
+async fn live_page_serves_assets_and_refuses_traversal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let assets = tmp.path().join("assets");
+    std::fs::create_dir_all(assets.join("fonts")).unwrap();
+    let files: [(&str, &[u8]); 6] = [
+        ("index.html", b"<!doctype html><p>live"),
+        ("app.js", b"console.log(1)"),
+        ("fonts/face.ttf", b"\0\x01\0\0"),
+        ("data.json", b"{}"),
+        ("logo.png", b"\x89PNG"),
+        ("style.css", b"p{}"),
+    ];
+    for (name, body) in files {
+        std::fs::write(assets.join(name), body).unwrap();
+    }
+    std::fs::write(assets.join(".hidden.json"), b"{}").unwrap();
+    std::fs::write(assets.join("tool.exe"), b"MZ").unwrap();
+    std::fs::write(tmp.path().join("secret.js"), b"SECRET").unwrap();
+    let mut cfg = config();
+    cfg.live.assets = Some(assets.clone());
+    let (addr, _s) = start_with(cfg).await;
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+
+    let rsp = client.get(format!("http://{addr}/live")).send().await.unwrap();
+    assert_eq!(rsp.status().as_u16(), 307);
+    assert_eq!(rsp.headers()["location"], "/live/");
+    let want: [(&str, &str, &[u8]); 7] = [
+        ("/live/", "text/html; charset=utf-8", b"<!doctype html><p>live"),
+        ("/live/index.html", "text/html; charset=utf-8", b"<!doctype html><p>live"),
+        ("/live/app.js", "text/javascript; charset=utf-8", b"console.log(1)"),
+        ("/live/fonts/face.ttf", "font/ttf", b"\0\x01\0\0"),
+        ("/live/data.json", "application/json", b"{}"),
+        ("/live/logo.png", "image/png", b"\x89PNG"),
+        ("/live/style.css", "text/css; charset=utf-8", b"p{}"),
+    ];
+    for (path, ty, body) in want {
+        let rsp = client.get(format!("http://{addr}{path}")).send().await.unwrap();
+        assert_eq!(rsp.status().as_u16(), 200, "{path}");
+        assert_eq!(rsp.headers()["content-type"], ty, "{path}");
+        assert_eq!(rsp.headers()["cache-control"], "no-store", "{path}");
+        assert_eq!(rsp.headers()["x-content-type-options"], "nosniff", "{path}");
+        assert_eq!(rsp.bytes().await.unwrap().as_ref(), body, "{path}");
+    }
+
+    let secret = std::fs::canonicalize(tmp.path().join("secret.js")).unwrap();
+    let absolute = secret.to_str().unwrap().replace('/', "%2F");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret, assets.join("link.js")).unwrap();
+    for path in [
+        "/live/..%2Fsecret.js".to_owned(),
+        "/live/fonts%2F..%2F..%2Fsecret.js".to_owned(),
+        "/live/fonts/..%2F..%2Fsecret.js".to_owned(),
+        format!("/live/{absolute}"),
+        "/live/link.js".to_owned(),
+        "/live/.hidden.json".to_owned(),
+        "/live/tool.exe".to_owned(),
+        "/live/fonts".to_owned(),
+        "/live/missing.js".to_owned(),
+    ] {
+        let rsp = client.get(format!("http://{addr}{path}")).send().await.unwrap();
+        let code = rsp.status().as_u16();
+        let body = rsp.text().await.unwrap();
+        assert!(code == 404 || code == 400, "{path}: {code}");
+        assert!(!body.contains("SECRET"), "{path} served a file outside the assets");
+    }
 }

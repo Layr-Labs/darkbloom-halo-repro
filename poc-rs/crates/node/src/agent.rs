@@ -14,6 +14,8 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use futures_util::{SinkExt as _, StreamExt as _};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
@@ -34,6 +36,8 @@ const READ_LIMIT: usize = 40 << 20;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Per-job deadline.
 const JOB_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// GPU telemetry interval (display only).
+const TELEMETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Reports firmware/kernel/GPU status for statements.
 pub type StatusFn = Arc<dyn Fn() -> Status + Send + Sync>;
@@ -52,6 +56,26 @@ pub struct Config {
     pub job_kem: String,
     /// Status source (default [`collect_status`]).
     pub status: Option<StatusFn>,
+    /// Directory for the kiosk's `live.json` (normally
+    /// [`crate::live::DISPLAY_DIR`]). Snapshots are dropped while it does
+    /// not exist; `None` drops them always.
+    pub display_dir: Option<PathBuf>,
+    /// The image's display asset manifest (normally
+    /// [`crate::live::DISPLAY_MANIFEST`]). When the file exists, its SHA-256
+    /// is attested as `runtime.display_sha256`; `None` or no file: no kiosk.
+    pub display_manifest: Option<PathBuf>,
+    /// The kiosk's systemd unit (kiosk images: `dbnode-display.service`).
+    /// Its state is read-only queried and sent as `kiosk_active` and
+    /// `kiosk_restarts` telemetry; `None`: not reported.
+    pub display_unit: Option<String>,
+    /// The kiosk unit's stderr file (kiosk images:
+    /// `/run/darkbloom/display-diag/kiosk.err`). Its end is sent as
+    /// `kiosk_stderr_tail` with the kiosk state; `None`: not reported.
+    pub display_stderr: Option<PathBuf>,
+    /// Display proof images only: the kiosk's screen capture file
+    /// (`/run/darkbloom/display-proof/frame.png`). Each new complete capture
+    /// is sent as a `screen` message; `None`: never.
+    pub display_proof: Option<PathBuf>,
     /// Logger.
     pub logger: Logger,
 }
@@ -90,6 +114,9 @@ pub struct Agent {
     att: Arc<Attester>,
     engine: Arc<dyn Engine>,
     agent_hash: String,
+    display_hash: String,
+    /// The kiosk feed's writes (kiosk images), reported in telemetry.
+    feed: crate::live::FeedStats,
     log: Logger,
 }
 
@@ -105,6 +132,18 @@ fn self_hash() -> String {
     db_release::file_sha256(&exe).map(|(sum, _)| hex::encode(sum)).unwrap_or_default()
 }
 
+/// SHA-256 of the display asset manifest: empty when the image has none.
+/// A manifest that exists but cannot be read reports a value no release
+/// pins, so the verifier rejects it instead of seeing "no kiosk".
+fn display_hash(manifest: Option<&Path>) -> String {
+    let Some(path) = manifest else { return String::new() };
+    match db_release::file_sha256(path) {
+        Ok((sum, _)) => hex::encode(sum),
+        Err(_) if !path.exists() => String::new(),
+        Err(_) => "unreadable".to_owned(),
+    }
+}
+
 impl Agent {
     /// Creates an agent.
     pub fn new(mut cfg: Config, att: Arc<Attester>, engine: Arc<dyn Engine>) -> Arc<Self> {
@@ -113,7 +152,8 @@ impl Agent {
         }
         let status = cfg.status.clone().unwrap_or_else(|| Arc::new(collect_status));
         let log = cfg.logger.clone();
-        Arc::new(Self { cfg, status, att, engine, agent_hash: self_hash(), log })
+        let display_hash = display_hash(cfg.display_manifest.as_deref());
+        Arc::new(Self { cfg, status, att, engine, agent_hash: self_hash(), display_hash, feed: crate::live::FeedStats::default(), log })
     }
 
     /// SHA-256 of the running agent binary.
@@ -182,6 +222,7 @@ impl Agent {
             receipt_key: SigningKey::from_bytes(&*random32().map_err(SessionError::other)?),
             bound: Mutex::new(None),
             tasks: TaskTracker::new(),
+            display_warned: AtomicBool::new(false),
         });
         let result = session.clone().serve(&mut stream).await;
         // The session's TPM-bound key dies with the session, but only after
@@ -273,6 +314,8 @@ struct Session {
     bound: Mutex<Option<Arc<BoundKey>>>,
     /// In-flight job tasks, joined before the bound key is flushed.
     tasks: TaskTracker,
+    /// Whether a failed `live.json` write was logged this session.
+    display_warned: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -418,9 +461,14 @@ impl Session {
             }
             wire::msg::LEASE => match record_lease(&self.release, data) {
                 None => logf!(a.log, "ignoring malformed lease"),
-                Some((l, true)) => logf!(a.log, "lease granted: tier={} release={} until {}", l.tier, l.release, l.expires_at.rfc3339()),
+                Some((l, true)) => {
+                    logf!(a.log, "lease granted: tier={} release={} until {}", l.tier, l.release, l.expires_at.rfc3339());
+                    // Enrollment is over, so the coordinator now reads any frame type.
+                    self.clone().start_telemetry();
+                }
                 Some(_) => {}
             },
+            wire::msg::LIVE => self.on_live(data).await,
             wire::msg::JOB => {
                 let j: wire::Job = db_gojson::from_slice(data).map_err(SessionError::other)?;
                 // Bound the work a coordinator can queue on this machine, and
@@ -471,6 +519,81 @@ impl Session {
         Ok(())
     }
 
+    /// Sends GPU and monitor telemetry every [`TELEMETRY_INTERVAL`] until the session
+    /// ends. A report that cannot be queued at once is dropped.
+    fn start_telemetry(self: Arc<Self>) {
+        let token = self.token.clone();
+        self.tasks.clone().spawn(async move {
+            let mut tick = tokio::time::interval(TELEMETRY_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_screen = None;
+            loop {
+                tokio::select! {
+                    () = token.cancelled() => return,
+                    _ = tick.tick() => {}
+                }
+                let mut report = crate::live::read_telemetry(Path::new(crate::live::DRM_CLASS));
+                if let Some(unit) = self.agent.cfg.display_unit.as_deref()
+                    && let Some((kiosk, device)) = crate::live::read_kiosk(unit).await
+                {
+                    let t = report.get_or_insert_with(|| wire::Telemetry {
+                        msg_type: wire::msg::TELEMETRY.to_owned(),
+                        ..wire::Telemetry::default()
+                    });
+                    (t.kiosk_active, t.kiosk_restarts) = (Some(kiosk.active), Some(kiosk.restarts));
+                    (t.kiosk_result, t.kiosk_substate) = (kiosk.result, kiosk.substate);
+                    (t.kiosk_exit_code, t.kiosk_exit_status) = (kiosk.exit_code, kiosk.exit_status);
+                    (t.display_device_active, t.display_node) =
+                        device.map_or((None, None), |d| (d.active, d.node));
+                    t.kiosk_stderr_tail = self.agent.cfg.display_stderr.as_deref().and_then(crate::live::read_stderr_tail);
+                }
+                if self.agent.cfg.display_dir.is_some() {
+                    let t = report.get_or_insert_with(|| wire::Telemetry {
+                        msg_type: wire::msg::TELEMETRY.to_owned(),
+                        ..wire::Telemetry::default()
+                    });
+                    let (writes, error) = self.agent.feed.report();
+                    (t.feed_writes, t.feed_write_error) = (Some(writes), error);
+                }
+                if let Some(t) = report {
+                    self.try_send(&t);
+                }
+                // Display proof images only: each new complete capture, once.
+                if let Some(path) = self.agent.cfg.display_proof.as_deref()
+                    && let Some((captured, png)) = crate::live::read_screen(path, last_screen)
+                {
+                    last_screen = Some(captured);
+                    self.try_send(&wire::Screen { msg_type: wire::msg::SCREEN.to_owned(), captured_ms: captured.0, png });
+                }
+            }
+        });
+    }
+
+    /// Writes the coordinator's live snapshot for the kiosk. Display only: a
+    /// malformed snapshot or a failed write never ends the session.
+    async fn on_live(&self, data: &[u8]) {
+        let a = &self.agent;
+        let Some(dir) = a.cfg.display_dir.clone() else { return };
+        let Ok(live) = db_gojson::from_slice::<wire::Live>(data) else {
+            logf!(a.log, "ignoring malformed live snapshot");
+            a.feed.record(Err("malformed live snapshot".to_owned()));
+            return;
+        };
+        let id = a.att.provider_id();
+        let written = tokio::task::spawn_blocking(move || crate::live::write_live(&dir, &id, live.snapshot)).await;
+        let outcome = match written {
+            Ok(Ok(done)) => Ok(done),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(e) => Err(format!("write task: {e}")),
+        };
+        if let Err(e) = &outcome
+            && !self.display_warned.swap(true, Ordering::Relaxed)
+        {
+            logf!(a.log, "live display: {e}");
+        }
+        a.feed.record(outcome);
+    }
+
     /// The statement is re-collected for every quote so status changes (for
     /// example DASH being enabled from another OS) show up at the next
     /// challenge.
@@ -493,6 +616,7 @@ impl Session {
                 engine: a.engine.name(),
                 workflows: a.engine.workflows(),
                 models: a.engine.models(),
+                display_sha256: a.display_hash.clone(),
             },
             bound_key: lock(&self.bound).as_ref().map(|bk| bk.public.clone()),
             created_at: GoTime::now_utc().truncate_secs(),
@@ -690,6 +814,19 @@ mod tests {
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll};
+
+    #[test]
+    fn display_hash_reports_only_a_present_manifest() {
+        use sha2::Digest as _;
+        assert_eq!(display_hash(None), "");
+        let dir = std::env::temp_dir().join(format!("dbnode-display-hash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("display-assets.sha256");
+        assert_eq!(display_hash(Some(&manifest)), "", "absent manifest must mean no kiosk");
+        std::fs::write(&manifest, b"aa  /usr/share/darkbloom/display/index.html\n").unwrap();
+        assert_eq!(display_hash(Some(&manifest)), hex::encode(Sha256::digest(b"aa  /usr/share/darkbloom/display/index.html\n")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A connection that never takes a frame (a stalled coordinator).
     struct Stalled;

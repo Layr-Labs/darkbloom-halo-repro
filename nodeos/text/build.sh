@@ -54,6 +54,18 @@ prepare)
     [[ $TEXT_MODEL_ID =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || die 'Invalid text model ID'
     for file in "$AGENT" "$CA_CERT" "$PAIRING_TOKEN_FILE" "$TEXT_MODEL" "$TEXT_WORKFLOW" "$SYSTEMD_CORE" "$SYSTEMD_CORE.sha256" "$SYSTEMD_EXECUTOR" "$SYSTEMD_EXECUTOR.sha256"; do test -s "$file" || die "Missing input: $file"; done
     [[ $WIFI_MODE != embedded ]] || test -s "$WIFI_PROFILE" || die 'Missing private Wi-Fi profile'
+    # Optional private GridLive page for the Halo's own monitor. Unset: no display.
+    DISPLAY_ASSETS=${DARKBLOOM_DISPLAY_ASSETS:-}
+    DISPLAY_KIOSK=0
+    if [[ -n $DISPLAY_ASSETS ]]; then
+        [[ -d $DISPLAY_ASSETS && ! -L $DISPLAY_ASSETS && -s $DISPLAY_ASSETS/index.html ]] || die 'DARKBLOOM_DISPLAY_ASSETS must be a directory with index.html'
+        DISPLAY_KIOSK=1
+    fi
+    # Optional display proof (kiosk images only, not for shipping): a screen
+    # capture of the kiosk every 10 s, sent to the coordinator.
+    DISPLAY_PROOF=${DARKBLOOM_DISPLAY_PROOF:-0}
+    [[ $DISPLAY_PROOF == 0 || $DISPLAY_PROOF == 1 ]] || die 'DARKBLOOM_DISPLAY_PROOF must be 0 or 1'
+    [[ $DISPLAY_PROOF == 0 || $DISPLAY_KIOSK == 1 ]] || die 'DARKBLOOM_DISPLAY_PROOF needs DARKBLOOM_DISPLAY_ASSETS'
     python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$TEXT_WORKFLOW"
     TEXT_MAX_TOKENS=${TEXT_MAX_TOKENS:-1024}
     TEXT_CONTEXT_SIZE=${TEXT_CONTEXT_SIZE:-4096}
@@ -89,7 +101,7 @@ for source in sys.argv[1:]:
 PY
     B=$WORK/build
     rm -rf "$B" "$WORK/nodeos"
-    mkdir -p "$B/apt" "$B/keyrings" "$B/modules" "$B/systemd" "$B/generated/usr/share/darkbloom/text" "$B/secrets/etc/NetworkManager/system-connections" "$WORK/nodeos/text"
+    mkdir -p "$B/apt" "$B/keyrings" "$B/kiosk" "$B/modules" "$B/systemd" "$B/generated/usr/share/darkbloom/text" "$B/secrets/etc/NetworkManager/system-connections" "$WORK/nodeos/text"
     install -m 0644 "$SYSTEMD_CORE" "$B/systemd/libsystemd-core-257.so"
     install -m 0755 "$SYSTEMD_EXECUTOR" "$B/systemd/systemd-executor"
     cp -a "$PROJECT/nodeos/rootfs" "$WORK/nodeos/rootfs"
@@ -180,6 +192,15 @@ DB_TEXT_CONTEXT_SIZE=$TEXT_CONTEXT_SIZE
 DB_TEXT_GPU_LAYERS=$TEXT_GPU_LAYERS
 DB_TEXT_THREADS=$TEXT_THREADS
 EOF
+    # Kiosk files enter the image only here. Without the page, the image has
+    # no kiosk unit, user, tmpfiles entry, udev rule, dbnode feed drop-in or
+    # kiosk root tree ($B/kiosk stays empty, so the kiosk-root stage builds nothing).
+    rm -f "$OUT/display-assets.sha256"
+    if [[ $DISPLAY_KIOSK == 1 ]]; then
+        python3 -I "$PROFILE/scripts/stage-display.py" "$DISPLAY_ASSETS" "$PROFILE" "$B/generated" "$OUT/display-assets.json" "$OUT/display-assets.sha256" "$B/kiosk" "$DISPLAY_PROOF"
+    else
+        printf 'null\n' >"$OUT/display-assets.json"
+    fi
     mkdir -p "$B/generated/etc/systemd/system/nodeos-return.timer.d"
     printf '[Timer]\nOnBootSec=\nOnBootSec=%s\n' "$RETURN_AFTER" >"$B/generated/etc/systemd/system/nodeos-return.timer.d/after.conf"
     printf 'NODEOS_PROFILE=text-uki\nNODEOS_KERNEL=%s\nNODEOS_MODEL_ID=%s\n' "$KVER" "$TEXT_MODEL_ID" >"$B/generated/etc/darkbloom-nodeos-release"
@@ -188,11 +209,11 @@ EOF
     find "$B/generated" "$B/secrets" -type d -exec chmod 0755 {} +
     find "$B/generated" -type f -exec chmod 0644 {} +
     chmod 0700 "$B/secrets/etc/NetworkManager/system-connections"
-    chmod 0755 "$B/modules"
-    python3 - "$OUT/build-inputs.json" "$TEXT_MODEL" "$actual_model" "$TEXT_MODEL_ID" "$LLAMA_VERSION" "$GGML_VERSION" "$KVER" "$RETURN_AFTER" "$MICROCODE_VERSION" "$B/generated/usr/share/darkbloom/amdtee-firmware.json" "$SYSTEMD_CORE_SHA256" "$SYSTEMD_PACKAGE_VERSION" "$SYSTEMD_EXECUTOR_SHA256" "$DEVICE_CONFIG_SHA256" "$WIFI_MODE" <<'PY'
+    chmod 0755 "$B/modules" "$B/kiosk"
+    python3 - "$OUT/build-inputs.json" "$TEXT_MODEL" "$actual_model" "$TEXT_MODEL_ID" "$LLAMA_VERSION" "$GGML_VERSION" "$KVER" "$RETURN_AFTER" "$MICROCODE_VERSION" "$B/generated/usr/share/darkbloom/amdtee-firmware.json" "$SYSTEMD_CORE_SHA256" "$SYSTEMD_PACKAGE_VERSION" "$SYSTEMD_EXECUTOR_SHA256" "$DEVICE_CONFIG_SHA256" "$WIFI_MODE" "$DISPLAY_KIOSK" "$OUT/display-assets.json" "$DISPLAY_PROOF" <<'PY'
 import json, pathlib, sys
-out, model, digest, model_id, llama, ggml, kernel, return_after, microcode, firmware, systemd_core, systemd_package, systemd_executor, device_config, wifi_mode = sys.argv[1:]
-pathlib.Path(out).write_text(json.dumps(dict(profile='text-uki',model_source=str(pathlib.Path(model).resolve()),model_sha256=digest,model_id=model_id,llama_version=llama,ggml_version=ggml,kernel=kernel,return_after=return_after,microcode_version=microcode,amdtee_firmware=json.loads(pathlib.Path(firmware).read_text()),systemd_core_sha256=systemd_core,systemd_package_version=systemd_package,systemd_executor_sha256=systemd_executor,device_config_sha256=device_config,wifi_mode=wifi_mode),indent=2)+'\n')
+out, model, digest, model_id, llama, ggml, kernel, return_after, microcode, firmware, systemd_core, systemd_package, systemd_executor, device_config, wifi_mode, display_kiosk, display_assets, display_proof = sys.argv[1:]
+pathlib.Path(out).write_text(json.dumps(dict(profile='text-uki',model_source=str(pathlib.Path(model).resolve()),model_sha256=digest,model_id=model_id,llama_version=llama,ggml_version=ggml,kernel=kernel,return_after=return_after,microcode_version=microcode,amdtee_firmware=json.loads(pathlib.Path(firmware).read_text()),systemd_core_sha256=systemd_core,systemd_package_version=systemd_package,systemd_executor_sha256=systemd_executor,device_config_sha256=device_config,wifi_mode=wifi_mode,display_kiosk=int(display_kiosk),display_assets=json.loads(pathlib.Path(display_assets).read_text()),**({'display_proof':1} if display_proof=='1' else {})),indent=2)+'\n')
 PY
     printf 'out/\nmodels-stage/\n*.log\n' >"$WORK/.containerignore"
     echo 'Text inputs staged privately; no Tailscale identity or external debug channel included'
@@ -206,7 +227,11 @@ rootfs)
     SYSTEMD_EXECUTOR_SHA256=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["systemd_executor_sha256"])' "$OUT/build-inputs.json")
     WIFI_MODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("wifi_mode","embedded"))' "$OUT/build-inputs.json")
     [[ $WIFI_MODE == embedded || $WIFI_MODE == tpm-sealed ]] || die 'Invalid prepared Wi-Fi mode'
-    podman build -t "$ROOTFS" --build-arg LLAMA_VERSION="$LLAMA_VERSION" --build-arg GGML_VERSION="$GGML_VERSION" --build-arg MICROCODE_VERSION="$MICROCODE_VERSION" --build-arg SYSTEMD_CORE_SHA256="$SYSTEMD_CORE_SHA256" --build-arg SYSTEMD_EXECUTOR_SHA256="$SYSTEMD_EXECUTOR_SHA256" --build-arg WIFI_MODE="$WIFI_MODE" -f "$PROFILE/Containerfile" "$WORK"
+    DISPLAY_KIOSK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("display_kiosk",0))' "$OUT/build-inputs.json")
+    [[ $DISPLAY_KIOSK == 0 || $DISPLAY_KIOSK == 1 ]] || die 'Invalid prepared display mode'
+    DISPLAY_PROOF=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("display_proof",0))' "$OUT/build-inputs.json")
+    [[ $DISPLAY_PROOF == 0 || ( $DISPLAY_PROOF == 1 && $DISPLAY_KIOSK == 1 ) ]] || die 'Invalid prepared display proof mode'
+    podman build -t "$ROOTFS" --build-arg LLAMA_VERSION="$LLAMA_VERSION" --build-arg GGML_VERSION="$GGML_VERSION" --build-arg MICROCODE_VERSION="$MICROCODE_VERSION" --build-arg SYSTEMD_CORE_SHA256="$SYSTEMD_CORE_SHA256" --build-arg SYSTEMD_EXECUTOR_SHA256="$SYSTEMD_EXECUTOR_SHA256" --build-arg WIFI_MODE="$WIFI_MODE" --build-arg DISPLAY_KIOSK="$DISPLAY_KIOSK" --build-arg DISPLAY_PROOF="$DISPLAY_PROOF" -f "$PROFILE/Containerfile" "$WORK"
     podman run --rm --network=none --user=dbnode "$ROOTFS" /bin/sh -eu -c '
         test -x /usr/lib/darkbloom/dbnode
         test -r /usr/share/darkbloom/coordinator-ca.pem
@@ -221,9 +246,28 @@ rootfs)
         test -r /usr/share/darkbloom/agent.env
         test -r /usr/lib/darkbloom/engine/check-network.py
     '
+    if [[ $DISPLAY_KIOSK == 1 ]]; then
+        podman run --rm --network=none --user=dbdisplay "$ROOTFS" /bin/sh -eu -c '
+            test -r /usr/share/darkbloom/display/index.html
+            kiosk=/usr/lib/darkbloom/kiosk-root
+            test -x $kiosk/usr/bin/cage && test -x $kiosk/usr/bin/cog
+            test ! -e /usr/bin/cage && test ! -e /usr/bin/cog && test ! -e /usr/sbin/seatd
+            test ! -w $kiosk && test ! -w $kiosk/etc/passwd
+            test ! -r /usr/share/darkbloom/pairing-token
+            test -z "$(id -G | tr " " "\n" | grep -vx "$(id -g)")"
+        '
+        if [[ $DISPLAY_PROOF == 1 ]]; then
+            podman run --rm --network=none --user=dbdisplay "$ROOTFS" /bin/sh -eu -c 'test -x /usr/lib/darkbloom/kiosk-root/usr/bin/grim'
+        else
+            podman run --rm --network=none --user=dbdisplay "$ROOTFS" /bin/sh -eu -c 'test ! -e /usr/lib/darkbloom/kiosk-root/usr/bin/grim'
+        fi
+    fi
     ctr=$(podman create "$ROOTFS" /bin/true)
     podman export -o "$OUT/rootfs.tar" "$ctr"
     podman rm "$ctr" >/dev/null
+    # Every display-stack grant in the built image, package-shipped ones
+    # included, must be listed in display/grants.allow.
+    python3 -I "$PROFILE/scripts/check-image-grants.py" "$OUT/rootfs.tar" "$PROFILE/display/grants.allow" "$DISPLAY_KIOSK" "$DISPLAY_PROOF"
     ensure_builder
     rm -f "$OUT/root.erofs"
     builder mkfs.erofs --quiet --tar=f out/root.erofs out/rootfs.tar

@@ -343,6 +343,10 @@ export PAIRING_TOKEN_FILE="$PRIVATE_HALO_STAGE/pairing-token"
 export TEXT_MODEL="$PRIVATE_HALO_MODEL/model.gguf"
 export TEXT_MODEL_ID=qwen3-coder-30b-a3b-instruct-q4-k-m
 if [ "$WIFI_MODE" = tpm-sealed ]; then export RETURN_AFTER=5min; fi
+# Optional booth display: a private directory with index.html. Leave unset for no display.
+# export DARKBLOOM_DISPLAY_ASSETS="$PRIVATE_HALO_STAGE/display"
+# Optional display proof (with the display only, never for shipping): screen captures.
+# export DARKBLOOM_DISPLAY_PROOF=1
 bash nodeos/text/scripts/build-patched-systemd-core.sh "$PRIVATE_HALO_STAGE/systemd-build"
 bash nodeos/text/scripts/test-patched-systemd-core.sh "$PRIVATE_HALO_STAGE/systemd-build/artifacts/libsystemd-core-257.so"
 export SYSTEMD_CORE="$PRIVATE_HALO_STAGE/systemd-build/artifacts/libsystemd-core-257.so"
@@ -361,7 +365,9 @@ package versions; do not transplant a prior image. Review `$NODEOS_TEXT_WORK/out
 model hashes, image contents, `build-inputs.json`, and the unsigned UKI
 sections before signing. The initrd checker must find the signed SHA-384
 module and narrow early loader. Debug, external journal export, and free-form
-agent arguments are rejected by the text profile.
+agent arguments are rejected by the text profile. If you set
+`DARKBLOOM_DISPLAY_ASSETS`, also review `display_assets` in `build-inputs.json`
+and `out/display-assets.sha256`; see the [text image README](nodeos/text/README.md).
 
 ## 3. Sign, install, and take a calibration capture
 
@@ -491,8 +497,15 @@ PRIVATE_RUNTIME_TEMPLATE="$PRIVATE_HALO_STAGE/runtime-template.json"
   -shim "$FACTORY_SHIM" -uki "$SIGNED_EFI" -pcr9 "$ZERO64" \
   -agent "$AGENT" -text-model-id "$TEXT_MODEL_ID" \
   -text-model "$TEXT_MODEL" -text-workflow nodeos/text/workflow.json \
+  ${DARKBLOOM_DISPLAY_ASSETS:+-display-manifest "$NODEOS_TEXT_WORK/out/display-assets.sha256"} \
   -out "$PRIVATE_RUNTIME_TEMPLATE"
 ```
+
+A kiosk image (built with `DARKBLOOM_DISPLAY_ASSETS`) must be approved as one.
+`-display-manifest` pins the digest of its display asset list as
+`runtime.display`. The verifier rejects a kiosk image whose release lacks it,
+and a release with it whose image lacks the kiosk. Check that the reviewed
+template shows `runtime.display` only for a kiosk image.
 
 ### Approve the direct shim release on the Mac
 
@@ -634,4 +647,67 @@ redacted, reviewed evidence for sharing.
 ```bash
 sudo /usr/local/sbin/darkbloom-text-e2e-control status
 sudo /usr/local/sbin/darkbloom-text-e2e-control cleanup
+```
+
+## Booth screen (optional)
+
+The booth screen shows real coordinator data only. Each number comes from a
+request that the consumer sealed and verified. The page files are not in this
+repository. Put them in a private directory, for example `$MAC_PRIVATE/live`.
+
+Start the mock coordinator with the page. Add `--live-to-providers` only for a
+booth: it sends each Halo the job metadata of all providers, for its own
+screen.
+
+```bash
+# Mac, terminal A
+python3 poc-rs/scripts/halo-text.py coord \
+  --live-assets "$MAC_PRIVATE/live" --live-own-provider "$PROVIDER_ID" \
+  --live-to-providers
+```
+
+Open `https://127.0.0.1:8790/live/` in a browser that trusts
+`.halo-e2e/tls/ca.pem`. The page reads `GET /v1/live`.
+
+Send real encrypted requests with the load driver. It runs the section 5
+`text` client in a loop with synthetic prompts from the script. The client
+verifies each receipt. A request without a verified receipt counts as failed.
+Press Ctrl-C to stop. The driver then prints the totals.
+
+```bash
+# Mac, terminal B
+python3 tools/halo-e2e/booth_load.py --rate 6 --max-tokens 64
+```
+
+`--rate` is in requests per minute. `--count N` stops after N requests.
+`--provider ID` sends all requests to one Halo. Without it, the client picks
+a leased text provider for each request.
+
+On a Halo booted from a kiosk image (built with `DARKBLOOM_DISPLAY_ASSETS`),
+`dbnode` writes each snapshot to `/run/darkbloom/display/live.json` and the
+Halo's own monitor shows the page. Other images have no display directory and
+write nothing. Use kiosk images for booth or synthetic traffic only.
+
+The booth page shows each Halo's `display` state from its telemetry. A kiosk
+image keeps the kernel console on, so `lit` is true before the kiosk starts
+too. `kiosk_active` (the kiosk unit runs) and `kiosk_restarts` (how often
+systemd restarted it) show the kiosk itself; other images report them as
+`null`.
+
+For direct proof that the monitor shows live data, build a display proof
+image (`DARKBLOOM_DISPLAY_ASSETS` and `DARKBLOOM_DISPLAY_PROOF=1` in section 2,
+then approve it with `-display-manifest` like any kiosk image) and start the
+coordinator with `--live-screens`. Every 10 s the Halo sends a half-size
+capture of its monitor; the coordinator keeps the last 120 per provider with
+their receive time and the snapshot totals at that moment. Proof images are
+not for shipping.
+
+```bash
+# Mac, terminal A: add --live-screens to the coordinator command above.
+python3 poc-rs/scripts/halo-text.py coord \
+  --live-assets "$MAC_PRIVATE/live" --live-own-provider "$PROVIDER_ID" \
+  --live-to-providers --live-screens
+# Mac, terminal C: the captures and one PNG.
+curl --cacert .halo-e2e/tls/ca.pem "https://127.0.0.1:8790/v1/live/screens/$PROVIDER_ID"
+curl --cacert .halo-e2e/tls/ca.pem -o screen-0.png "https://127.0.0.1:8790/v1/live/screens/$PROVIDER_ID/0.png"
 ```

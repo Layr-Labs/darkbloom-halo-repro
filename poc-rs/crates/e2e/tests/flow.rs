@@ -99,6 +99,19 @@ async fn start_flow_profile(
     agent_log: Logger,
     synthetic_production: bool,
 ) -> Option<Flow> {
+    start_flow_display(challenge, engine, tls, agent_log, synthetic_production, None).await
+}
+
+/// [`start_flow_profile`] with a booth display: the coordinator pushes its
+/// live snapshot to providers and the agent writes it into `display`.
+async fn start_flow_display(
+    challenge: Duration,
+    engine: Arc<dyn Engine>,
+    tls: Option<Tls>,
+    agent_log: Logger,
+    synthetic_production: bool,
+    display: Option<std::path::PathBuf>,
+) -> Option<Flow> {
     let mut f = Fixture::new(TEST_CMDLINE)?;
     if synthetic_production {
         f.manifest.channel = "production".to_owned();
@@ -155,6 +168,7 @@ async fn start_flow_profile(
         min_tier: Some(Tier::DevSimulated),
         max_result_bytes: 0,
         capture_attestation: None,
+        live: db_coord::LiveConfig { to_providers: display.is_some(), ..Default::default() },
         logger: Logger::stderr("coord "),
     })
     .unwrap();
@@ -209,6 +223,11 @@ async fn start_flow_profile(
             account_token: "pair-token".to_owned(),
             job_kem: String::new(),
             status: Some(Arc::new(test_status)),
+            display_dir: display,
+            display_manifest: None,
+            display_unit: None,
+            display_stderr: None,
+            display_proof: None,
             logger: agent_log,
         },
         att.clone(),
@@ -924,6 +943,59 @@ async fn engine_unavailable_is_a_fixed_code() {
     assert!(err.contains("job failed: provider: engine_unavailable"), "{err}");
     let err = fl.client.generate(&p.provider_id, &image_request("SECRET-PROMPT-8812", 2), |_, _, _| {}).await.unwrap_err().to_string();
     assert!(err.contains("provider: engine_unavailable") && !err.contains("SECRET"), "{err}");
+    fl.shutdown.cancel();
+    let _ = fl.agent_done.await;
+}
+
+/// The live feed counts a real job from its verified receipt; with
+/// `-live-to-providers` the agent writes the snapshot to its display file,
+/// and neither carries the prompt or the account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_feed_reaches_the_display() {
+    let tmp = tempfile::tempdir().unwrap();
+    let display = tmp.path().join("display");
+    std::fs::create_dir(&display).unwrap();
+    let engine = Arc::new(Fake { delay: Duration::from_millis(5) });
+    let Some(fl) =
+        start_flow_display(Duration::from_millis(500), engine, None, Logger::stderr("node "), false, Some(display.clone())).await
+    else {
+        eprintln!("skipped: swtpm not installed");
+        return;
+    };
+    let p = wait_provider(&fl.client).await;
+    const SECRET: &str = "SECRET-PROMPT-LIVE-5521";
+    fl.client.generate(&p.provider_id, &image_request(SECRET, 2), |_, _, _| {}).await.unwrap();
+    let (status, body) = get(&fl.base, "/v1/live").await;
+    assert_eq!(status, 200);
+    let text = String::from_utf8(body).unwrap();
+    assert!(!text.contains(SECRET) && !text.contains("acct-halo-owner"), "{text}");
+    let snap: wire::LiveSnapshot = serde_json::from_str(&text).unwrap();
+    assert_eq!((snap.totals.requests, snap.totals.delivered, snap.totals.failed, snap.totals.in_flight), (1, 1, 0, 0));
+    assert_eq!(snap.providers.len(), 1);
+    assert_eq!(snap.providers[0].id, p.provider_id);
+    assert!(snap.providers[0].leased);
+    let job = &snap.jobs[0];
+    assert_eq!((job.state.as_str(), job.kind.as_str(), job.provider.as_str()), ("done", "image", p.provider_id.as_str()));
+    assert!(job.started_ms.is_some() && job.finished_ms.is_some());
+    // The pushed copy arrives within a few seconds and shows the same job.
+    let file = display.join("live.json");
+    let mut seen = None;
+    for _ in 0..100 {
+        if let Ok(raw) = std::fs::read(&file)
+            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw)
+            && v["snapshot"]["totals"]["delivered"] == 1
+        {
+            seen = Some(v);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let v = seen.expect("live.json never showed the delivered job");
+    assert_eq!(v["v"], 1);
+    assert_eq!(v["self"], p.provider_id.as_str());
+    assert!(v["received_ms"].as_i64().unwrap() > 0);
+    let raw = std::fs::read_to_string(&file).unwrap();
+    assert!(!raw.contains(SECRET) && !raw.contains("acct-halo-owner"));
     fl.shutdown.cancel();
     let _ = fl.agent_done.await;
 }

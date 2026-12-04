@@ -7,7 +7,7 @@ After=dbnode-gpu.service nftables.service network-online.target
 [Service]
 User=dbengine
 Group=dbjobs
-SupplementaryGroups=render video
+SupplementaryGroups=render
 UMask=0007
 Environment=HOME=/run/dbnode-engine/home TMPDIR=/run/dbnode-engine/tmp
 EnvironmentFile=/usr/share/darkbloom/engine.env
@@ -34,8 +34,11 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectProc=invisible
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# ROCm/HIP (libhsakmt) opens only /dev/kfd and the GPU's render node. The
+# display (card) node is not granted: on kiosk images cage must be its first
+# opener, and no image needs it for compute.
 DeviceAllow=/dev/kfd rw
-DeviceAllow=char-drm rw
+DeviceAllow=/dev/dri/renderD128 rw
 DevicePolicy=closed
 CapabilityBoundingSet=
 SystemCallFilter=@system-service

@@ -23,6 +23,55 @@ signs the measured UKI on the workstation with a separately enrolled boot key.
 The signer key, TLS and release keys, pairing token, Wi-Fi profile, model
 weights, event logs and generated images belong in ignored private directories.
 
+## Live booth feed
+
+The coordinator keeps a live feed for a booth screen. It holds routing
+metadata and counters only. It never holds prompts, outputs, keys, tokens,
+account IDs, session IDs or provider error text.
+
+| Endpoint | Content |
+| --- | --- |
+| `GET /v1/live` | The snapshot as JSON (version 1). No API key, like the dashboard at `/`. Not cached. |
+| `GET /live` | Redirects to `/live/`. |
+| `GET /live/` and `GET /live/{path}` | The page files from `-live-assets`. 404 with a one-line hint when the flag is not set. |
+
+The snapshot has counters since the coordinator started (requests, delivered,
+failed, in flight, tokens from verified receipts, billed micro-USD from the
+ledger), the connected providers, every unfinished job and the newest 64
+finished jobs. Every time is in unix milliseconds on the coordinator clock.
+
+| Flag | Use |
+| --- | --- |
+| `dbcoord -live-assets DIR` | Serve the page from `DIR`: `index.html` and its `.html`, `.js`, `.css`, `.json`, `.ttf`, `.woff2`, `.png` and `.svg` files. The coordinator refuses absolute paths, `..`, hidden names and symlinks that lead out of `DIR`. The page files are not in this repository. |
+| `dbcoord -live-own-provider ID` | Report `ID` as `own_provider`. |
+| `dbcoord -live-to-providers` | Send the snapshot to each connected provider every second. Each provider then sees the job metadata of all providers. Use it only for a booth. Off by default. |
+| `dbcoord -live-screens` | Display proof only. Keep the last 120 screen captures each display proof image sends (with receive time and the snapshot totals at that moment) and serve them: `GET /v1/live/screens/{provider}` lists them (`n`, `captured_ms`, `received_ms`, `totals`), `GET /v1/live/screens/{provider}/{n}.png` returns one. Off by default: captures are dropped and the routes answer 404. |
+| `dbnode run -display-dir DIR` | Write each received snapshot to `DIR/live.json`. The default is empty: off. Only kiosk images set it, to `/run/darkbloom/display`, through a generated `dbnode.service` drop-in. The agent does not create `DIR`; while it is absent, the agent writes nothing. |
+| `dbnode run -display-unit UNIT` | Kiosk images set it to `dbnode-display.service`: the agent reads the unit's state read-only with `systemctl show` (`ActiveState`, `NRestarts`, `SubState`, `Result`, `ExecMainCode`, `ExecMainStatus`, and the `ActiveState` of the device unit in its `BindsTo`) and sends it as `kiosk_*` and `display_device_active` telemetry. The default is empty: not reported. |
+| `dbnode run -display-stderr FILE` | Kiosk images set it to `/run/darkbloom/display-diag/kiosk.err`, the kiosk unit's `StandardError=` file: with the kiosk state, the agent sends its last 1024 bytes, printable ASCII and newlines only, as `kiosk_stderr_tail`. The default is empty: not reported. |
+| `dbnode run -display-proof FILE` | Display proof images set it to `/run/darkbloom/display-proof/frame.png`, the screen capture unit's `StandardOutput=` file: each new capture that is one whole PNG of at most 512 KB is sent once as a `screen` message (`captured_ms` is the file's modification time). The default is empty: never. |
+| `dbnode run -display-manifest FILE` | When `FILE` exists (default `/usr/share/darkbloom/display-assets.sha256`, present only in kiosk images), the agent attests its SHA-256 as `runtime.display_sha256`. The verifier then requires a release that pins the same digest in `runtime.display`. |
+
+After its first lease, `dbnode` sends a `telemetry` frame every 2 s. It reads
+`gpu_busy_percent` and VRAM plus GTT memory from the amdgpu card in
+`/sys/class/drm`, and leaves out values that the card does not expose. It
+also reads the card's connectors (`cardN-*/status` and `enabled`):
+`display_connected` is true when a monitor is connected, and `display_lit` is
+true when a connected monitor has a mode set, by the kiosk or by the kernel
+console. On kiosk images (`-display-unit`) it adds `kiosk_active` (the kiosk
+unit's `ActiveState` is `active`), `kiosk_restarts` (`NRestarts`), and the
+diagnostics `kiosk_result`, `kiosk_exit_code`, `kiosk_exit_status`,
+`kiosk_substate`, `display_device_active`, `display_node`, `kiosk_stderr_tail`,
+`feed_writes` and `feed_write_error` (see the
+[text image README](../nodeos/text/README.md) to read them). The coordinator
+keeps systemd state words and 8-bit statuses only, keeps the latest report per
+connection and shows them as `providers[].display` (`connected`, `lit` and the
+kiosk fields, which are `null` on other images; or `null` when the Halo did not
+report the monitor). Kiosk images keep the kernel console on, so `display.lit` is true
+without the kiosk too; `display.kiosk_active` is the signal that the kiosk runs.
+It does not prove what the page shows. This data never changes admission,
+routing or billing.
+
 ## Local source checks
 
 From the repository root, run `bash tools/repro/check.sh`. For focused Rust

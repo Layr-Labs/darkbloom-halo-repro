@@ -140,6 +140,11 @@ pub struct Runtime {
     pub workflows: Option<Vec<Artifact>>,
     /// Approved models.
     pub models: Option<Vec<Model>>,
+    /// The booth display kiosk, when the image carries one: SHA-256 and
+    /// size of the image's sorted display asset manifest
+    /// (`/usr/share/darkbloom/display-assets.sha256`). Absent: no kiosk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<Artifact>,
 }
 
 /// Release-specific requirements; they only add to the verifier's fixed
@@ -209,6 +214,11 @@ impl Manifest {
         let rt = &self.runtime;
         let mut runtime: Vec<&Artifact> = vec![&rt.agent];
         runtime.extend(rt.workflows());
+        if let Some(d) = &rt.display
+            && !is_sha256_hex(&d.sha256)
+        {
+            return Err(Error::invalid("display kiosk digest must be 64 hex characters"));
+        }
         for m in rt.models() {
             if m.files().is_empty() {
                 return Err(Error::invalid(format!("model {:?} pins no files", m.id)));

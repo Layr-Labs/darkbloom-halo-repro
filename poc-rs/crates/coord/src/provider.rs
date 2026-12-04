@@ -3,8 +3,8 @@
 
 use crate::dispatch::{self, DispatchGuard};
 use crate::{
-    Attested, Job, LedgerEntry, MAX_LEDGER, MAX_STORED_RESULT_BYTES, Outgoing, PROVIDER_READ_LIMIT, Provider, ProviderState, Server,
-    continuity, random_id,
+    Attested, End, Job, LedgerEntry, MAX_STORED_RESULT_BYTES, Outgoing, PROVIDER_READ_LIMIT, Provider, ProviderState, Server, continuity,
+    random_id,
 };
 use axum::body::Bytes;
 use axum::extract::State;
@@ -109,12 +109,18 @@ async fn connection(s: Arc<Server>, socket: WebSocket) {
                         break;
                     };
                     let started = {
-                        let st = writer_server.lock();
-                        if !dispatch::authorized(&writer_server, &st, &guard, &GoTime::now_utc()) {
+                        let mut st = writer_server.lock();
+                        let now = GoTime::now_utc();
+                        if !dispatch::authorized(&writer_server, &st, &guard, &now) {
                             false
                         } else {
                             match Pin::new(&mut sink).start_send(Message::Text(t.into())) {
-                                Ok(()) => true,
+                                Ok(()) => {
+                                    if let Some(j) = st.jobs.get_mut(&guard.job_id) {
+                                        j.dispatched = Some(now);
+                                    }
+                                    true
+                                }
                                 Err(_) => {
                                     let _ = ack.send(false);
                                     writer_cancel.cancel();
@@ -360,6 +366,25 @@ async fn on_provider_frame(s: &Arc<Server>, p: &Arc<Provider>, data: &[u8]) -> R
         wire::msg::JOB_ACCEPTED | wire::msg::JOB_PROGRESS | wire::msg::JOB_CHUNK | wire::msg::JOB_DONE | wire::msg::JOB_ERROR => {
             on_job_frame(s, p, &t.msg_type, data)
         }
+        wire::msg::TELEMETRY => {
+            // Display data only: a malformed report is dropped, never fatal.
+            if let Some(t) = crate::live::sane_telemetry(data)
+                && let Some((_, ps)) = s.lock().conns.get_mut(&p.conn_id)
+            {
+                ps.telemetry = Some((t, GoTime::now_utc()));
+            }
+            Ok(())
+        }
+        wire::msg::SCREEN => {
+            // Display proof only: kept with -live-screens, otherwise dropped.
+            // A malformed or partial capture is dropped, never fatal.
+            if s.cfg.live.screens
+                && let Ok(screen) = db_gojson::from_slice::<wire::Screen>(data)
+            {
+                crate::live::store_screen(&mut s.lock(), &p.id, screen, &GoTime::now_utc());
+            }
+            Ok(())
+        }
         wire::msg::CREDENTIAL_RESPONSE => {
             let r: wire::CredentialResponse = match db_gojson::from_slice::<wire::CredentialResponse>(data) {
                 Ok(r) if !r.request_id.is_empty() => r,
@@ -476,6 +501,10 @@ async fn verify_attestation(s: &Arc<Server>, p: &Arc<Provider>, a: wire::Attesta
             ps.have_quote = true;
         }
         ps.last_clock = v.clock;
+        let now = GoTime::now_utc();
+        if !Server::leased(ps, &now) {
+            ps.lease_since = Some(now);
+        }
         ps.verdict = Some(v.clone());
         ps.evidence = Some(ev.clone());
         ps.stmt = v.statement.clone();
@@ -484,7 +513,7 @@ async fn verify_attestation(s: &Arc<Server>, p: &Arc<Provider>, a: wire::Attesta
             ps.lease_id = random_id(8);
         }
         let ttl = chrono::Duration::from_std(s.cfg.lease_ttl).unwrap_or(chrono::Duration::zero());
-        ps.lease_until = GoTime::now_utc().add(ttl);
+        ps.lease_until = now.add(ttl);
         let lease = wire::Lease {
             msg_type: wire::msg::LEASE.to_owned(),
             lease_id: ps.lease_id.clone(),
@@ -520,18 +549,11 @@ fn disconnect(s: &Server, p: &Provider) {
     if st.providers.get(&p.id) == Some(&p.conn_id) {
         st.providers.remove(&p.id);
     }
-    let mut released = 0;
-    for j in st.jobs.values_mut() {
-        if j.provider_id == p.id && j.session_id == p.session_id && (j.state == "queued" || j.state == "running") {
-            if j.chunks.take().is_some() {
-                released += j.size;
-            }
-            j.state = "error";
-            j.err = "provider disconnected".to_owned();
-            j.mark_finished();
-        }
+    let lost: Vec<String> =
+        st.jobs.values().filter(|j| j.provider_id == p.id && j.session_id == p.session_id && !j.finished()).map(|j| j.id.clone()).collect();
+    for id in lost {
+        st.end_job(&id, End::Failed("provider disconnected".to_owned()));
     }
-    st.stored_bytes -= released;
     drop(st);
     logf!(s.cfg.logger, "provider {} disconnected: {reason}", p.id);
 }
@@ -609,24 +631,17 @@ fn on_job_frame(s: &Server, p: &Provider, typ: &str, data: &[u8]) -> Result<(), 
             let max_job_bytes = if j.parsed.kind == "text" { 1 << 20 } else { s.cfg.max_result_bytes };
             let max_chunks = usize::try_from(max_job_bytes / db_sealbox::CHUNK_SIZE as i64).unwrap_or(0) + 2;
             if j.size > max_job_bytes || have >= max_chunks || st.stored_bytes > MAX_STORED_RESULT_BYTES {
-                st.stored_bytes -= j.size;
-                j.state = "error";
-                j.err = "result too large".to_owned();
-                j.chunks = None;
-                j.mark_finished();
+                // The chunk's bytes are already counted in j.size and the
+                // budget; ending the job releases both.
+                st.end_job(&head.job_id, End::Failed("result too large".to_owned()));
                 return Ok(());
             }
             j.chunks.get_or_insert_with(Vec::new).push(Bytes::from(m.data));
         }
         wire::msg::JOB_ERROR => {
             let m: wire::JobError = db_gojson::from_slice(data).unwrap_or_default();
-            if j.chunks.take().is_some() {
-                st.stored_bytes -= j.size;
-            }
             // Codes only: provider-supplied text is never stored or displayed.
-            j.state = "error";
-            j.err = format!("provider: {}", code_only(&m.code));
-            j.mark_finished();
+            st.end_job(&head.job_id, End::Failed(format!("provider: {}", code_only(&m.code))));
         }
         wire::msg::JOB_DONE => {
             let m: wire::JobDone = db_gojson::from_slice(data).map_err(|e| e.to_string())?;
@@ -635,23 +650,13 @@ fn on_job_frame(s: &Server, p: &Provider, typ: &str, data: &[u8]) -> Result<(), 
             let rc = match checked {
                 Ok(rc) => rc,
                 Err(e) => {
-                    if j.chunks.take().is_some() {
-                        st.stored_bytes -= j.size;
-                    }
-                    j.state = "error";
-                    j.err = format!("invalid receipt: {e}");
-                    j.mark_finished();
-                    let id = j.id.clone();
+                    st.end_job(&head.job_id, End::Failed(format!("invalid receipt: {e}")));
                     if let Some((_, ps)) = st.conns.get_mut(&p.conn_id) {
                         ps.lease_until = GoTime::zero();
                     }
-                    return Err(format!("job {id}: {e}"));
+                    return Err(format!("job {}: {e}", head.job_id));
                 }
             };
-            j.state = "done";
-            j.receipt = m.receipt;
-            j.receipt_sig = m.receipt_sig;
-            j.mark_finished();
             // Billable units come from the routed metadata the coordinator
             // validated; the provider's own figures are kept for GPU time only.
             let mut units = units_from_meta(&j.parsed);
@@ -671,13 +676,9 @@ fn on_job_frame(s: &Server, p: &Provider, typ: &str, data: &[u8]) -> Result<(), 
                 release: rc.release.clone(),
                 at: GoTime::now_utc(),
             };
-            let (id, size) = (j.id.clone(), j.size);
-            st.ledger.push(entry);
-            if st.ledger.len() > MAX_LEDGER {
-                let excess = st.ledger.len() - MAX_LEDGER;
-                st.ledger.drain(..excess);
-            }
-            logf!(s.cfg.logger, "job {id} done on {}: {size} sealed bytes, receipt verified", p.id);
+            let size = j.size;
+            st.end_job(&head.job_id, End::Done { receipt: m.receipt, receipt_sig: m.receipt_sig, entry });
+            logf!(s.cfg.logger, "job {} done on {}: {size} sealed bytes, receipt verified", head.job_id, p.id);
         }
         _ => {}
     }

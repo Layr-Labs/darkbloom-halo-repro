@@ -1,0 +1,378 @@
+# Kiosk grants: the one checked-in list of what the display kiosk holds.
+#
+# Two checks read it, with the same rules (scripts/kiosk_grants.py):
+# - tests/test_display_kiosk.py, over the image source in this repository: the
+#   kiosk unit with its drop-ins, the identity, device access and guarded path
+#   settings of every unit of every type, every udev rule a DRM card node can
+#   reach, every tmpfiles line that names a guarded object, every group
+#   membership and the package list;
+# - scripts/check-image-grants.py, run by build.sh on the built root file
+#   system: the same for what Debian packages ship (`package-*` lines) and the
+#   final /etc/group.
+# Both fail on any grant that is not on a line here, and on any line here that
+# the image no longer grants. scripts/kiosk-root.py builds the kiosk root tree
+# from exactly the `package` lines. A new grant is a reviewed change to this file.
+#
+# Guarded objects: /dev/dri, the display node /dev/darkbloom-display, /dev/char,
+# the feed directory /run/darkbloom/display, the kiosk's stderr directory
+# /run/darkbloom/display-diag, the proof frame directory
+# /run/darkbloom/display-proof, the page /usr/share/darkbloom/display,
+# the kiosk tree /usr/lib/darkbloom/kiosk-root, and their parents /run/darkbloom,
+# /usr/share/darkbloom and /usr/lib/darkbloom.
+#
+# Format: KIND FIELDS... ; text after # is a comment. A line that starts with
+# `proof` counts only for a display proof image (DARKBLOOM_DISPLAY_PROOF=1),
+# one that starts with `noproof` only for other images.
+
+# --- The kiosk unit (dbnode-display.service), grant-bearing settings -------
+# The confinement settings (PrivateDevices=, PrivateNetwork=, NoExecPaths=+/ ...)
+# are fixed by kiosk_grants.FIXED; they remove access and grant nothing. Its
+# identity is an `identity` line below.
+kiosk CapabilityBoundingSet
+# Its /tmp: a fresh tmpfs; in proof images host-backed (RAM overlay) so that
+# the capture unit can join it (40-proof.conf).
+noproof kiosk PrivateTmp disconnected
+proof kiosk PrivateTmp yes
+kiosk StandardOutput truncate:/run/darkbloom/display-diag/kiosk.err
+kiosk RootDirectory /usr/lib/darkbloom/kiosk-root
+kiosk BindPaths /dev/darkbloom-display:/dev/dri/card0
+kiosk BindReadOnlyPaths /usr/share/darkbloom/display
+kiosk BindReadOnlyPaths /run/darkbloom/display
+kiosk TemporaryFileSystem /dev/shm:mode=1777
+kiosk TemporaryFileSystem /dev/hugepages:ro
+kiosk ExecPaths +/usr/bin/cage
+kiosk ExecPaths +/usr/bin/cog
+kiosk ExecPaths +/usr/lib/x86_64-linux-gnu
+kiosk RestrictAddressFamilies AF_UNIX
+kiosk RestrictAddressFamilies AF_NETLINK
+# Its stderr: a root-owned file outside its view (diagnostics, David 2026-12-01).
+kiosk StandardError truncate:/run/darkbloom/display-diag/kiosk.err
+# System calls: the @system-service set minus the denied sets, plus mincore
+# (Mesa EGL; David 2026-12-01).
+kiosk SystemCallFilter @system-service
+kiosk SystemCallFilter ~@debug @mount @module @raw-io @reboot @swap @clock
+kiosk SystemCallFilter mincore
+
+# --- The screen capture unit (dbnode-display-proof.service), proof only -----
+# grim, every 10 s (dbnode-display-proof.timer), in the kiosk tree as the
+# kiosk user; it joins the kiosk's /tmp to reach cage's Wayland socket, and
+# its stdout is the frame file dbnode sends (David, 2026-12-01).
+proof joins dbnode-display-proof.service dbnode-display.service
+proof activates dbnode-display-proof.timer dbnode-display-proof.service
+proof capture CapabilityBoundingSet
+proof capture PrivateTmp yes
+proof capture RootDirectory /usr/lib/darkbloom/kiosk-root
+proof capture TemporaryFileSystem /dev/shm:mode=1777
+proof capture TemporaryFileSystem /dev/hugepages:ro
+proof capture ExecPaths +/usr/bin/grim
+proof capture ExecPaths +/usr/lib/x86_64-linux-gnu
+proof capture RestrictAddressFamilies AF_UNIX
+proof capture StandardOutput truncate:/run/darkbloom/display-proof/frame.png
+proof capture StandardError null
+proof capture SystemCallFilter @system-service
+proof capture SystemCallFilter ~@debug @mount @module @raw-io @reboot @swap @clock
+
+# --- Device access of every unit in the image source ------------------------
+# policy UNIT closed|strict|auto: DevicePolicy= after PrivateDevices= (closed
+# also allows /dev/null, zero, full, random, urandom, tty, ptmx and pts; auto
+# without DeviceAllow= is unrestricted). device UNIT NODE PERMS: DeviceAllow=,
+# plus any grant systemd adds implicitly (ProtectClock= adds char-rtc).
+policy dbnode-display.service strict
+proof policy dbnode-display-proof.service strict
+proof device dbnode-display-proof.service /dev/null rw
+device dbnode-display.service /dev/darkbloom-display rw
+device dbnode-display.service /dev/null rw
+device dbnode-display.service /dev/zero rw
+device dbnode-display.service /dev/urandom r
+device dbnode-display.service /dev/random r
+policy dbnode-llama.service closed
+device dbnode-llama.service /dev/kfd rw
+device dbnode-llama.service /dev/dri/renderD128 rw
+policy dbnode.service closed
+device dbnode.service /dev/tpmrm0 rw
+policy darkbloom-sealed-wifi.service closed
+device darkbloom-sealed-wifi.service /dev/tpmrm0 rw
+policy darkbloom-offline-calibration.service closed
+device darkbloom-offline-calibration.service /dev/tpmrm0 rw
+device darkbloom-offline-calibration.service ESP_DEVICE rw  # build.sh drop-in, tpm-sealed images only
+policy dbnode-boot-health.service closed
+policy dbnode-engine.service closed
+policy dbnode-gpu.service auto  # root, waits for /dev/kfd and the render node; opens no device
+policy emergency.service auto  # reboots
+policy rescue.service auto  # reboots
+policy nodeos-return.service auto  # reboots
+# Shipped by the systemd package (root daemons; only the grants that cover the
+# card node are checked in the built image). logind would open a card node only
+# for a login session, and Node OS has no login.
+package-device systemd-journald.service char-* rw
+package-device systemd-logind.service char-drm rw
+package-device systemd-networkd.service char-* rw
+
+# --- Path settings that name a guarded object (all units but the kiosk) ----
+path dbnode.service ReadWritePaths /run/darkbloom/display  # 30-display.conf: dbnode writes the feed
+path dbnode-boot-health.service RuntimeDirectory darkbloom  # /run/darkbloom: the boot census
+path dbnode-boot-health.service ReadWritePaths /run/darkbloom
+
+# --- tmpfiles lines that name a guarded object ------------------------------
+tmpfiles darkbloom-display.conf d /run/darkbloom 0750 root dbnode - -
+tmpfiles darkbloom-display.conf d /run/darkbloom/display 2750 dbnode dbdisplay - -
+tmpfiles darkbloom-display.conf d /run/darkbloom/display-diag 0750 root dbnode - -
+tmpfiles darkbloom-display.conf f /run/darkbloom/display-diag/kiosk.err 0640 root dbnode - -
+proof tmpfiles darkbloom-display-proof.conf d /run/darkbloom/display-proof 0750 root dbnode - -
+proof tmpfiles darkbloom-display-proof.conf f /run/darkbloom/display-proof/frame.png 0640 root dbnode - -
+
+# --- The DRM card node (udev) ----------------------------------------------
+# Every rule line a card node can reach (GOTO and LABEL followed) that sets an
+# owner, group, mode, tag, symlink, program or security label.
+udev 72-darkbloom-display.rules OWNER:="dbdisplay" MODE:="0600" TAG="systemd" SYMLINK+="darkbloom-display"
+# Shipped by the udev and systemd packages. MODE:="0600" above leaves the video
+# group no access; TAG="systemd" above clears the uaccess tag (sticky copy
+# included), so 73-seat-late.rules does not run the uaccess builtin for the
+# node (both checks simulate the tags to prove it); the rest are names, logind
+# seat tags (cleared too) and module loading.
+package-udev 50-udev-default.rules GROUP="video"
+package-udev 60-drm.rules SYMLINK+="dri/by-path/$env{ID_PATH}-card"
+package-udev 60-drm.rules SYMLINK+="dri/by-path/$env{ID_PATH_WITH_USB_REVISION}-card"
+package-udev 60-fido-id.rules TAG+="security-device"
+package-udev 70-uaccess.rules TAG+="uaccess"
+package-udev 71-seat.rules TAG+="seat"
+package-udev 71-seat.rules TAG+="master-of-seat"
+package-udev 71-seat.rules TAG+="seat" TAG+="master-of-seat"
+package-udev 73-seat-late.rules TAG+="$env{ID_SEAT}"
+package-udev 73-seat-late.rules RUN{builtin}+="uaccess"
+package-udev 80-drivers.rules RUN{builtin}+="kmod load"
+package-udev 99-systemd.rules TAG+="systemd"
+# Shipped by dmsetup: gated on device-mapper properties a card node never has
+# (listed because the check cannot decide ENV{} matches).
+package-udev 60-persistent-storage-dm.rules SYMLINK+="disk/by-id/dm-name-$env{DM_NAME}"
+package-udev 60-persistent-storage-dm.rules SYMLINK+="disk/by-id/dm-uuid-$env{DM_UUID}"
+package-udev 60-persistent-storage-dm.rules SYMLINK+="disk/by-diskseq/$env{DISKSEQ}"
+package-udev 60-persistent-storage-dm.rules SYMLINK+="disk/by-label/$env{ID_FS_LABEL_ENC}"
+package-udev 60-persistent-storage-dm.rules SYMLINK+="disk/by-partlabel/$env{ID_PART_ENTRY_NAME}"
+package-udev 60-persistent-storage-dm.rules SYMLINK+="disk/by-partuuid/$env{ID_PART_ENTRY_UUID}"
+package-udev 60-persistent-storage-dm.rules SYMLINK+="disk/by-uuid/$env{ID_FS_UUID_ENC}"
+package-udev 60-persistent-storage-dm.rules SYMLINK+="gpt-auto-root"
+package-udev 95-dm-notify.rules RUN+="/usr/sbin/dmsetup udevcomplete $env{DM_COOKIE}"
+
+# --- Users, primary groups and supplementary groups --------------------------
+# user NAME PRIMARY and member NAME GROUP: the Containerfile's useradd lines
+# (and, in the built image, every membership in /etc/group). identity UNIT
+# USER GROUP SUPPLEMENTARY: every service's User=, Group= and
+# SupplementaryGroups= ("-": unset, so root and its own group).
+user dbnode dbnode
+user dbengine dbjobs
+user dbdisplay dbdisplay
+member dbnode tss
+member dbnode dbjobs
+member dbengine render
+identity dbnode-display.service dbdisplay dbdisplay -
+proof identity dbnode-display-proof.service dbdisplay dbdisplay -
+identity dbnode.service dbnode dbnode tss,dbjobs
+identity dbnode-llama.service dbengine dbjobs render
+identity dbnode-engine.service root dbnode -
+identity dbnode-boot-health.service root dbnode -
+identity darkbloom-sealed-wifi.service - - tss
+identity darkbloom-offline-calibration.service - - tss
+identity dbnode-gpu.service - - -
+identity emergency.service - - -
+identity rescue.service - - -
+identity nodeos-return.service - - -
+
+# --- The kiosk root tree: Debian trixie packages, exact versions ------------
+# The closure of cage and cog (Depends and Pre-Depends, no Recommends) minus
+# the exclusions below. Maintainer scripts never run.
+exclude xwayland cage depends on it; cog is a Wayland client and no X11 client runs
+exclude seatd libseat1 depends on seatd or logind; cage uses LIBSEAT_BACKEND=noop
+exclude bubblewrap WebKit's own sandbox is off; nothing runs bwrap
+exclude xdg-dbus-proxy WebKit's own sandbox is off; there is no D-Bus
+exclude libcap2-bin only gstreamer's postinst uses it (setcap); no file capability in the tree
+exclude dconf-gsettings-backend pulls in D-Bus and systemd; GSETTINGS_BACKEND=memory
+exclude libinput-bin input helpers and udev rules; cage loads no libinput backend
+exclude debconf maintainer-script configuration only
+# Proof images only: the screen capture tool (its libraries are in the tree).
+proof package grim 1.4.0+ds-2+b1
+package at-spi2-common 2.56.2-1+deb13u2
+package cage 0.2.0-2
+package cog 0.18.4-1
+package fontconfig-config 2.15.0-2.3
+package fonts-dejavu-core 2.37-8
+package fonts-dejavu-mono 2.37-8
+package gcc-14-base 14.2.0-19
+package glib-networking 2.80.1-1
+package glib-networking-common 2.80.1-1
+package glib-networking-services 2.80.1-1
+package gsettings-desktop-schemas 48.0-1
+package iso-codes 4.18.0-1
+package libabsl20240722 20240722.0-4
+package libaom3 3.12.1-1+deb13u1
+package libasound2-data 1.2.14-1+deb13u1
+package libasound2t64 1.2.14-1+deb13u1
+package libatk1.0-0t64 2.56.2-1+deb13u2
+package libatomic1 14.2.0-19
+package libavif16 1.2.1-1.2
+package libblkid1 2.41.5-0+deb13u1
+package libbrotli1 1.1.0-2+deb13u1
+package libbsd0 0.12.2-2
+package libbz2-1.0 1.0.8-6
+package libc6 2.41-12+deb13u5
+package libcairo2 1.18.4-1+b1
+package libcap2 1:2.75-10+deb13u1+b3
+package libcom-err2 1.47.2-3+b12
+package libcurl3t64-gnutls 8.14.1-2+deb13u7
+package libdav1d7 1.5.1-1
+package libdb5.3t64 5.3.28+dfsg2-9
+package libdisplay-info2 0.2.0-2
+package libdrm-amdgpu1 2.4.124-2
+package libdrm-common 2.4.124-2
+package libdrm-intel1 2.4.124-2
+package libdrm2 2.4.124-2
+package libduktape207 2.7.0-2+b2
+package libedit2 3.1-20250104-1
+package libegl-mesa0 25.0.7-2+deb13u1
+package libegl1 1.7.0-1+b2
+package libelf1t64 0.192-4
+package libepoxy0 1.5.10-2
+package libevdev2 1.13.4+dfsg-1
+package libexpat1 2.9.0-1~deb13u1
+package libffi8 3.4.8-2
+package libflite1 2.2-7
+package libfontconfig1 2.15.0-2.3
+package libfreetype6 2.13.3+dfsg-1+deb13u2
+package libgav1-1 0.19.0-3+b1
+package libgbm1 25.0.7-2+deb13u1
+package libgcc-s1 14.2.0-19
+package libgcrypt20 1.11.0-7+deb13u1
+package libgl1 1.7.0-1+b2
+package libgl1-mesa-dri 25.0.7-2+deb13u1
+package libgles2 1.7.0-1+b2
+package libglib2.0-0t64 2.84.4-3~deb13u5
+package libglvnd0 1.7.0-1+b2
+package libglx-mesa0 25.0.7-2+deb13u1
+package libglx0 1.7.0-1+b2
+package libgmp10 2:6.3.0+dfsg-3
+package libgnutls30t64 3.8.9-3+deb13u4
+package libgpg-error0 1.51-4
+package libgraphite2-3 1.3.14-2+deb13u1
+package libgssapi-krb5-2 1.21.3-5+deb13u2
+package libgssdp-1.6-0 1.6.4-1~deb13u1
+package libgstreamer-gl1.0-0 1.26.2-1+deb13u2
+package libgstreamer-plugins-bad1.0-0 1.26.2-3+deb13u3
+package libgstreamer-plugins-base1.0-0 1.26.2-1+deb13u2
+package libgstreamer1.0-0 1.26.2-2
+package libgudev-1.0-0 238-6
+package libgupnp-1.6-0 1.6.8-2
+package libgupnp-igd-1.6-0 1.6.0-4+b1
+package libharfbuzz-icu0 10.2.0-1+deb13u1
+package libharfbuzz0b 10.2.0-1+deb13u1
+package libhidapi-hidraw0 0.14.0-1+b2
+package libhogweed6t64 3.10.1-1
+package libhwy1t64 1.2.0-2+b2
+package libicu76 76.1-4
+package libidn2-0 2.3.8-2
+package libinput10 1.28.1-1+deb13u1
+package libjpeg62-turbo 1:2.1.5-4
+package libjxl0.11 0.11.2-0.1~deb13u3
+package libk5crypto3 1.21.3-5+deb13u2
+package libkeyutils1 1.6.3-6
+package libkrb5-3 1.21.3-5+deb13u2
+package libkrb5support0 1.21.3-5+deb13u2
+package liblcms2-2 2.16-2+deb13u2
+package libldap2 2.6.10+dfsg-1
+package libliftoff0 0.5.0-1.1
+package libllvm19 1:19.1.7-3+b1
+package liblzma5 5.8.1-1+deb13u2
+package libmanette-0.2-0 0.2.12-1
+package libmd0 1.1.0-2+b1
+package libmount1 2.41.5-0+deb13u1
+package libmtdev1t64 1.1.7-1
+package libnettle8t64 3.10.1-1
+package libnghttp2-14 1.64.0-1.1+deb13u2
+package libnghttp3-9 1.8.0-1
+package libngtcp2-16 1.11.0-1+deb13u1
+package libngtcp2-crypto-gnutls8 1.11.0-1+deb13u1
+package libnice10 0.1.22-1
+package liborc-0.4-0t64 1:0.4.41-1
+package libp11-kit0 0.25.5-3
+package libpciaccess0 0.17-3+b3
+package libpcre2-8-0 10.46-1~deb13u3
+package libpixman-1-0 0.44.0-3
+package libpng16-16t64 1.6.48-1+deb13u6
+package libproxy1v5 0.5.9-1
+package libpsl5t64 0.21.2-1.1+b1
+package librav1e0.7 0.7.1-9+b2
+package librtmp1 2.4+20151223.gitfa8646d.1-2+b5
+package libsasl2-2 2.1.28+dfsg1-9
+package libsasl2-modules-db 2.1.28+dfsg1-9
+package libseat1 0.9.1-1
+package libseccomp2 2.6.0-2
+package libselinux1 3.8.1-1
+package libsensors-config 1:3.6.2-2
+package libsensors5 1:3.6.2-2
+package libsharpyuv0 1.5.0-0.1
+package libsoup-3.0-0 3.6.5-3
+package libsoup-3.0-common 3.6.5-3
+package libsqlite3-0 3.46.1-7+deb13u2
+package libssh2-1t64 1.11.1-1+deb13u2
+package libssl3t64 3.5.9-1~deb13u1
+package libstdc++6 14.2.0-19
+package libsvtav1enc2 2.3.0+dfsg-1
+package libsystemd0 257.13-1~deb13u1
+package libtasn1-6 4.20.0-2+deb13u1
+package libtinfo6 6.5+20250216-2
+package libudev1 257.13-1~deb13u1
+package libunistring5 1.3-2
+package libva-drm2 2.22.0-3
+package libva2 2.22.0-3
+package libvulkan1 1.4.309.0-1
+package libwacom-common 2.14.0-1
+package libwacom9 2.14.0-1
+package libwayland-client0 1.23.1-3
+package libwayland-cursor0 1.23.1-3
+package libwayland-egl1 1.23.1-3
+package libwayland-server0 1.23.1-3
+package libwebp7 1.5.0-0.1
+package libwebpdemux2 1.5.0-0.1
+package libwebpmux3 1.5.0-0.1
+package libwlroots-0.18 0.18.2-3
+package libwoff1 1.0.2-2+b2
+package libwpe-1.0-1 1.16.2-1
+package libwpebackend-fdo-1.0-1 1.16.0-1
+package libwpewebkit-2.0-1 2.48.3-1
+package libx11-6 2:1.8.12-1
+package libx11-data 2:1.8.12-1
+package libx11-xcb1 2:1.8.12-1
+package libxau6 1:1.0.11-1
+package libxcb-composite0 1.17.0-2+b1
+package libxcb-dri3-0 1.17.0-2+b1
+package libxcb-errors0 1.0.1-4
+package libxcb-ewmh2 0.4.2-1
+package libxcb-glx0 1.17.0-2+b1
+package libxcb-icccm4 0.4.2-1
+package libxcb-present0 1.17.0-2+b1
+package libxcb-randr0 1.17.0-2+b1
+package libxcb-render-util0 0.3.10-1
+package libxcb-render0 1.17.0-2+b1
+package libxcb-res0 1.17.0-2+b1
+package libxcb-shm0 1.17.0-2+b1
+package libxcb-sync1 1.17.0-2+b1
+package libxcb-xfixes0 1.17.0-2+b1
+package libxcb-xinput0 1.17.0-2+b1
+package libxcb-xkb1 1.17.0-2+b1
+package libxcb1 1.17.0-2+b1
+package libxdmcp6 1:1.1.5-1
+package libxext6 2:1.3.4-1+b3
+package libxkbcommon-x11-0 1.7.0-2
+package libxkbcommon0 1.7.0-2
+package libxml2 2.12.7+dfsg+really2.9.14-2.1+deb13u3
+package libxrender1 1:0.9.12-1
+package libxshmfence1 1.3.3-1
+package libxslt1.1 1.1.35-1.2+deb13u3
+package libxxf86vm1 1:1.1.4-1+b4
+package libyuv0 0.0.1904.20250204-1
+package libz3-4 4.13.3-1
+package libzstd1 1.5.7+dfsg-1+deb13u1
+package mesa-libgallium 25.0.7-2+deb13u1
+package openssl-provider-legacy 3.5.9-1~deb13u1
+package shared-mime-info 2.4-5+b2
+package xkb-data 2.42-1
+package zlib1g 1:1.3.dfsg+really1.3.1-1+deb13u1

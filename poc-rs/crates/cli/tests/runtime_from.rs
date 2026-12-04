@@ -52,6 +52,7 @@ fn reviewed_template() -> Manifest {
                 kind: "text".to_owned(),
                 files: Some(vec![artifact("model.gguf", b"GGUF test bytes")]),
             }]),
+            display: Some(artifact("gridlive-kiosk", b"reviewed display manifest")),
         },
         ..Manifest::default()
     }
@@ -145,7 +146,7 @@ fn reviewed_runtime_is_copied_but_new_uki_is_measured() {
     let production = Command::new(bin).args(base).args(["-channel", "production"]).output().unwrap();
     assert!(!production.status.success());
     assert!(String::from_utf8_lossy(&production.stderr).contains("production UKI release requires -platform-eventlog"));
-    for conflict in ["agent", "engine", "models-dir", "hash-cache", "text-model-id", "text-model", "text-workflow"] {
+    for conflict in ["agent", "engine", "models-dir", "hash-cache", "text-model-id", "text-model", "text-workflow", "display-manifest"] {
         let failed = Command::new(bin).args(base).arg(format!("-{conflict}")).arg("").output().unwrap();
         assert!(!failed.status.success(), "-{conflict} should conflict even when empty");
         assert!(String::from_utf8_lossy(&failed.stderr).contains(&format!("cannot be combined with -{conflict}")));

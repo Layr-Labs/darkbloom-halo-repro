@@ -1,0 +1,16 @@
+# Kiosk images only. The amdgpu display (primary) node: one stable name, and
+# only the kiosk user may open it. Nothing else in the image is granted it:
+# the engine holds only its render node and /dev/kfd, and no user is in the
+# video group.
+# - The file sorts after 70-uaccess.rules and 71-seat.rules and before
+#   73-seat-late.rules. TAG= (assign) clears every tag the node has so far,
+#   sticky ones included, and leaves only "systemd". So the uaccess tag that
+#   70-uaccess.rules added is gone, and 73-seat-late.rules never runs the
+#   uaccess (seat ACL) builtin for this node. TAG-= is not enough: it removes
+#   only the current tag, and udev matches TAG== against the sticky tags while
+#   the device has no database entry yet (its first event at boot). The seat
+#   tags of 71-seat.rules go too; Node OS has no login seat.
+# - := makes owner and mode final; MODE 0600 leaves the default group (video,
+#   50-udev-default.rules) with no access.
+# - TAG "systemd" gives dbnode-display.service a device unit to bind to.
+ACTION!="remove", SUBSYSTEM=="drm", ENV{DEVTYPE}=="drm_minor", KERNEL=="card[0-9]*", DRIVERS=="amdgpu", OWNER:="dbdisplay", MODE:="0600", TAG="systemd", SYMLINK+="darkbloom-display"

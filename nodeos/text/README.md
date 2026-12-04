@@ -32,6 +32,168 @@ test provider pairing token. Keep build inputs and images in private storage.
 - `WIFI_MODE=embedded` includes the lab profile specified by `WIFI_PROFILE`
   and uses the direct shim path. This remains the builder's default.
 
+`DARKBLOOM_DISPLAY_ASSETS` is optional. It names a private directory that holds
+the booth display page (`index.html` and its scripts, fonts and images). The
+page is not in this repository. When the variable is set, `prepare` copies the
+directory to `/usr/share/darkbloom/display/`, lists each file's SHA-256 in
+`/usr/share/darkbloom/display-assets.sha256` (also `out/display-assets.sha256`)
+and records the same rows in `build-inputs.json`. Only then does the image get
+the kiosk root tree, the `dbdisplay` user, the kiosk unit, tmpfiles entry and
+udev rule from [`display/`](display/), and a `dbnode.service` drop-in that
+turns on the feed and the kiosk state report. Without the variable, the image
+has none of these. Both kinds of image get the same kernel command line.
+
+The kiosk root tree is `/usr/lib/darkbloom/kiosk-root`, inside the measured
+root image. A separate Containerfile stage unpacks into it exactly the Debian
+packages that [`display/grants.allow`](display/grants.allow) lists: `cage`,
+`cog` and their libraries at pinned versions, without seatd, Xwayland, a shell
+or any other program. The kiosk unit runs with that tree as its root, so the
+host `/etc`, the engine libraries, the pairing token and the Wi-Fi profile are
+not in its view. The build stops if a pinned version is no longer in the
+archive; update `grants.allow` in a reviewed change.
+
+The kiosk shows the page on the Halo's own monitor. It starts after the boot
+health census and runs as `dbdisplay` with no capability and no supplementary
+group. cage opens the display (card) node itself and is its DRM master; no
+seat manager or other root process takes part. The kiosk renders in software,
+holds no other device node, and has no network, input device, JIT or
+inspector. It reads only the page and the live feed that `dbnode` writes to
+`/run/darkbloom/display/`. The engine holds only its render node and
+`/dev/kfd`. The kernel's fbdev console stays on, so the monitor stays awake and
+keeps hotplug detect until cage takes it over. Connect the monitor before boot.
+`dbnode` attests the digest of the asset list, so the release must approve the
+kiosk with `dbrelease build -display-manifest`. `dbnode` also reports the kiosk
+unit's state (`kiosk_active`, `kiosk_restarts`) in its telemetry, read-only
+from systemd; with the console on, that, not a lit monitor, shows the kiosk
+runs.
+
+The udev rule makes the card node `dbdisplay`-owned with mode 0600 and
+replaces its tags with `systemd` alone (`TAG=`). That removes the uaccess tag
+that `70-uaccess.rules` adds, sticky copy included, so `73-seat-late.rules`
+never runs the uaccess (seat ACL) builtin for the node. `TAG-=` would not: udev
+matches `TAG==` against the sticky tags on a device's first event. The checks
+simulate the node's tags through every rule file to prove it.
+
+`display/grants.allow` is the one list of what the kiosk holds: the kiosk
+unit's grants, the identity, device access and guarded-path settings of every
+unit, the udev rules and tmpfiles lines that reach the card node, the feed, the
+page or the tree, all group memberships and the tree's packages. The source
+checks read this repository; `build.sh rootfs` reads the built root file system
+with the same rules (`scripts/check-image-grants.py`), so grants that Debian
+packages ship are checked too. Both fail on any grant that is not on the list.
+
+Residual risks of a kiosk image, accepted for booth use:
+
+- cage, as DRM master, can submit GPU work on the display node. No narrower
+  amdgpu grant exists; `enforce_isolation` still separates GPU clients.
+- cage and WebKit share one uid and view (WebKit's own sandbox would need user
+  namespaces). With `PrivatePIDs=yes` cage is PID 1 of the kiosk's PID
+  namespace, so when cage exits every kiosk process is killed and none remains
+  to take DRM master.
+- `AF_NETLINK` is allowed for the whole unit (wlroots needs a udev monitor),
+  inside an empty network namespace.
+- The kiosk can read all of `/sys`. Narrowing gains little: `/sys/devices` is
+  most of sysfs. This is marked for a ruling.
+- `ExecPaths=` includes `/usr/lib/x86_64-linux-gnu` inside the kiosk tree, for
+  the loader and the libraries; it also allows the helper programs there. Exec
+  of a `memfd` is not blocked. Code that can use either already runs as the
+  kiosk user.
+- The system call filter adds `mincore` to `@system-service` (Mesa's EGL calls
+  it). It shows which pages of a mapping are in the page cache; since Linux 5.2
+  only for anonymous memory and for files the caller could write.
+- The kernel console stays on: before cage starts, and if it stops, the
+  console can drive the monitor.
+- Display proof images (`DARKBLOOM_DISPLAY_PROOF=1`) send screen pixels to
+  the coordinator: only what the page shows, which holds no secret. They also
+  give the kiosk a host-backed `/tmp` and add grim to its tree. Proof images
+  are not for shipping.
+- Diagnostics leave the box: the kiosk unit's systemd state (its exit status
+  is 8 bits the kiosk controls per exit) and the last 1024 printable bytes of
+  its stderr, written to a root-owned file outside its view. The kiosk sees no
+  secrets, so it can send only what it can already see.
+
+### Display proof images (not for shipping)
+
+`DARKBLOOM_DISPLAY_PROOF=1`, only together with `DARKBLOOM_DISPLAY_ASSETS`,
+builds a display proof image: direct evidence that the monitor shows the page
+with live data (David, 2026-12-01). Without it, kiosk images are unchanged.
+A proof image adds:
+
+- `grim` (Debian trixie 1.4.0+ds-2+b1) to the kiosk root tree;
+- `dbnode-display-proof.service`, started every 10 s by
+  `dbnode-display-proof.timer`: grim asks cage for the output's frame over
+  wlr-screencopy and writes a half-size PNG to its stdout, the root-owned file
+  `/run/darkbloom/display-proof/frame.png`. The unit runs in the kiosk tree as
+  the kiosk user with the kiosk's confinement, joins the kiosk's `/tmp`
+  (`JoinsNamespaceOf=`, where cage's Wayland socket is) and holds only its
+  output descriptor, never the directory;
+- a kiosk drop-in, `PrivateTmp=yes`: systemd shares a private `/tmp` only
+  between units with `PrivateTmp=yes`, not `disconnected`;
+- `-display-proof` for `dbnode`, which sends each new complete capture (one
+  whole PNG of at most 512 KB) to the coordinator as a `screen` message.
+
+The proof files' hashes are lines of `display-assets.sha256`, so a proof
+image's attested display digest differs from a plain kiosk image's: a release
+approves one kind or the other, never both. A coordinator keeps the captures
+only when started with `-live-screens`; see the
+[runbook](../../RUNBOOK.md#booth-screen-optional).
+
+### Kiosk troubleshooting
+
+Node OS has no console session. `dbnode` reports the kiosk unit's state in its
+telemetry, read-only from systemd, and the booth feed shows it as
+`providers[].display`:
+
+| Field | systemd property | Meaning |
+|---|---|---|
+| `kiosk_active` | `ActiveState` | `true`: the kiosk runs. |
+| `kiosk_restarts` | `NRestarts` | Restarts since boot; a rising count is a crash loop. |
+| `kiosk_substate` | `SubState` | For example `running`, or `auto-restart` between tries. |
+| `kiosk_result` | `Result` | `success`, `exit-code`, `signal`, `core-dump`, `timeout`, `resources` (systemd could not set the unit up). |
+| `kiosk_exit_code` | `ExecMainCode` | How cage last ended: `exited`, `killed` or `dumped`. |
+| `kiosk_exit_status` | `ExecMainStatus` | With `exited` the exit status, with `killed` or `dumped` the signal number. |
+| `display_device_active` | the display node's device unit `ActiveState` | `false`: udev has not named the card node, so the kiosk cannot start. |
+| `display_node` | the device unit's `SysFSPath` | The card node's kernel name. The kiosk expects `card0` (see below). |
+| `kiosk_stderr_tail` | the unit's `StandardOutput=`/`StandardError=` file | The last 1024 bytes cage and cog wrote since the last start (printable ASCII only): wlroots and WebKit errors, and the page's console messages (`--enable-write-console-messages-to-stdout`), including WebKit's own reason when it refuses to load the feed. |
+| `feed_writes` | `dbnode` | How often `dbnode` wrote `/run/darkbloom/display/live.json` since it started. `0` while the coordinator pushes snapshots means the feed never reached the file. |
+| `feed_write_error` | `dbnode` | The last reason a write failed or was skipped (`display directory missing`, an OS error, `malformed live snapshot`); it stays after later writes succeed. |
+
+The kiosk binds the card node into its private `/dev` at its kernel name,
+`/dev/dri/card0`, because libdrm tells a primary node from a render node only
+by the name `/dev/dri/card<minor>`, and wlroots refuses a node it cannot
+classify ("Cannot use DRM dumb buffers with non-primary DRM FD"). The Halo has
+one DRM card, so the unit names `card0`. If `display_node` is another name, the
+kiosk cannot start: change `BindPaths=` and `WLR_DRM_DEVICES=` in
+`display/etc/systemd/system/dbnode-display.service` and `kiosk BindPaths` in
+`display/grants.allow` to that name. The general form, not built, is a
+template unit instantiated per kernel name by the udev rule
+(`ENV{SYSTEMD_WANTS}+="dbnode-display@%k.service"`).
+
+Read `kiosk_exit_code` and `kiosk_exit_status` together:
+
+- `killed` or `dumped` with signal 31 (SIGSYS): cage made a system call that
+  the unit's `SystemCallFilter=` denies; 11 (SIGSEGV) or 6 (SIGABRT): cage
+  crashed.
+- `exited` with 128 + N: cog, cage's client, was killed by signal N (cage
+  returns its client's status). 159 is SIGSYS in cog or a WebKit library it
+  loaded, 139 SIGSEGV, 134 SIGABRT.
+- `exited` with 1: cage or cog failed to start (no output, no display node,
+  no Wayland socket), or cog exited with an error. `kiosk_stderr_tail` names
+  which: cage's wlroots messages start with a time and `[backend/...]` or
+  `[render/...]`; cog's start with `cog` or a GLib domain.
+- `exited` with 200 to 245: systemd could not set the unit up, before cage
+  ran. Common ones: 200 `CHDIR`, 203 `EXEC` (the program is missing or not
+  executable in the tree, see `ExecPaths=`), 210 `CHROOT` (`RootDirectory=`),
+  216 `GROUP`, 217 `USER`, 218 `CAPABILITIES`, 219 `CGROUP`, 225 `NETWORK`,
+  226 `NAMESPACE` (a bind, tmpfs or `/dev` setup failed), 228 `SECCOMP`,
+  232 `ADDRESS_FAMILIES`, 233 `RUNTIME_DIRECTORY`, 245 `BPF`. The full list is
+  "Process Exit Codes" in systemd.exec(5).
+
+**Kiosk images serve booth or synthetic traffic only.** The kiosk adds a
+browser engine without Debian security support to the measured image, and it
+shares the CPU with the engine. Never send real consumer traffic to a kiosk
+image.
+
 The runbook sets `NODEOS_TEXT_WORK` to a private absolute directory. Read
 outputs in its `out/` subdirectory. The default is ignored
 `nodeos/text/.work/out/`. The builder hashes the entire model.

@@ -1,0 +1,128 @@
+[Unit]
+# Kiosk images only (the build took DARKBLOOM_DISPLAY_ASSETS).
+Description=Darkbloom GridLive display kiosk (cage + cog, software rendering, read-only feed)
+ConditionPathExists=/usr/share/darkbloom/display/index.html
+# The display node (72-darkbloom-display.rules) must exist before the device
+# allow-list is resolved, and the kiosk stops if it goes away. Start after the
+# once-only pre-admission boot census and after the engine has loaded its model,
+# so a kiosk fault can never enter the census or block serving.
+BindsTo=dev-darkbloom\x2ddisplay.device
+After=dev-darkbloom\x2ddisplay.device dbnode-gpu.service dbnode-boot-health.service systemd-tmpfiles-setup.service
+
+[Service]
+# Every grant below is listed in display/grants.allow; tests/test_display_kiosk.py
+# fails on any other. PID 1 is the only grantor: no broker, no seat manager.
+User=dbdisplay
+Group=dbdisplay
+UMask=0077
+# An empty view: the kiosk root tree holds only the pinned packages in
+# grants.allow (cage, cog and their libraries; no shell, no seatd, no Xwayland).
+# Bind sources are host paths; destinations are inside the tree.
+RootDirectory=/usr/lib/darkbloom/kiosk-root
+BindReadOnlyPaths=/usr/share/darkbloom/display /run/darkbloom/display
+# The one display node, at its kernel name: libdrm tells a primary node from a
+# render node only by access("/dev/dri/card<minor>"), and wlroots' dumb
+# allocator refuses a node it cannot classify. A bind-mounted node is not a
+# symlink, so libseat's noop backend (O_NOFOLLOW) opens it. This assumes the
+# amdgpu card is card0, the Halo's only DRM card; dbnode reports the real name
+# as display_node (nodeos/text/README.md, kiosk troubleshooting).
+BindPaths=/dev/darkbloom-display:/dev/dri/card0
+# Runtime state lives in the private /tmp.
+Environment=HOME=/tmp XDG_RUNTIME_DIR=/tmp TMPDIR=/tmp
+Environment=XDG_CACHE_HOME=/tmp/cache XDG_DATA_HOME=/tmp/data XDG_CONFIG_HOME=/tmp/config
+# cage opens the display node itself and becomes DRM master as its first
+# opener (libseat noop backend: no seat manager, no VT handling). Only the DRM
+# backend is loaded: no libinput backend, so no keyboard, pointer or touch
+# device is opened.
+Environment=LIBSEAT_BACKEND=noop WLR_BACKENDS=drm WLR_DRM_DEVICES=/dev/dri/card0
+# Software rendering only. The compositor and WebKit submit no GPU work, so the
+# engine stays the only GPU client (amdgpu enforce_isolation serializes all GPU
+# clients and runs the cleaner shader between them).
+Environment=WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_SKIA_ENABLE_CPU_RENDERING=1
+# JavaScriptCore runs interpreted: no JIT and no WebAssembly.
+Environment=JSC_useJIT=false JSC_useWasm=false
+# WPE WebKit 2.48 (2.0 API) always asks for its bubblewrap sandbox, which needs
+# user namespaces and mount system calls that this unit forbids. This variable
+# is WebKit's only switch for it; the systemd sandbox below is the boundary.
+Environment=WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+# GStreamer scans its (empty) plugin set in-process; GSettings keeps settings in
+# memory (the tree has no dconf and there is no D-Bus).
+Environment=GST_REGISTRY_FORK=no GSETTINGS_BACKEND=memory
+Environment=COG_PLATFORM_WL_VIEW_FULLSCREEN=1
+UnsetEnvironment=WEBKIT_INSPECTOR_SERVER WEBKIT_INSPECTOR_HTTP_SERVER DISPLAY WAYLAND_DISPLAY
+# The page reads one other local file (the feed) with XHR. No inspector, no
+# automation. The page's console messages (WebKit's own load and security
+# errors among them) go to stdout, the diagnostics file below, so a feed
+# that never loads names its reason. A crashed WebKit web process is restarted.
+ExecStart=/usr/bin/cage -- /usr/bin/cog --platform=wl --webprocess-failure=restart \
+  --allow-file-access-from-file-urls=true --allow-universal-access-from-file-urls=false \
+  --enable-developer-extras=false --enable-write-console-messages-to-stdout=true \
+  file:///usr/share/darkbloom/display/index.html?feed=file:///run/darkbloom/display/live.json
+# cage exits 0 when cog exits, so restart on every exit, not only on failure.
+Restart=always
+RestartSec=5
+TimeoutStopSec=5
+KillMode=control-group
+# The kiosk yields CPU and memory to the agent and engine.
+Nice=10
+CPUWeight=20
+MemoryMax=2G
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=disconnected
+# A private /dev with only the devices allowed below (strict: not even the
+# pseudo TTYs). The host /dev/shm and /dev/hugepages are replaced by empty
+# private instances.
+PrivateDevices=yes
+DevicePolicy=strict
+DeviceAllow=/dev/darkbloom-display rw
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/zero rw
+DeviceAllow=/dev/urandom r
+DeviceAllow=/dev/random r
+TemporaryFileSystem=/dev/shm:mode=1777 /dev/hugepages:ro
+# Executables: cage, cog and the library directory (shared libraries and
+# WebKit's own helper processes need exec mappings). + means inside the tree.
+NoExecPaths=+/
+ExecPaths=+/usr/bin/cage +/usr/bin/cog +/usr/lib/x86_64-linux-gnu
+PrivatePIDs=yes
+PrivateIPC=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=strict
+ProtectHostname=yes
+ProtectProc=invisible
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+# AF_NETLINK: the wlroots session needs a udev monitor socket. PrivateNetwork
+# keeps it in an empty network namespace.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# @clock here instead of ProtectClock=, which would also grant char-rtc.
+SystemCallFilter=~@debug @mount @module @raw-io @reboot @swap @clock
+# Mesa's EGL calls mincore(2), which @system-service lacks (the kiosk died
+# with SIGSYS without it). Since Linux 5.2 it reports page-cache residency
+# only for anonymous memory and files the caller could write.
+SystemCallFilter=mincore
+# Diagnostics (David, 2026-12-01): cage's and cog's error messages and the
+# page's console messages go to a root-owned file outside the kiosk's view,
+# emptied at each start. systemd opens it on the host, as root, before it
+# enters RootDirectory=, once: stdout and stderr name the same file, so stderr
+# is a duplicate of stdout's descriptor (one offset, nothing overwritten). The
+# kiosk holds only that write descriptor. tmpfiles creates the file root:dbnode
+# 0640, and O_TRUNC keeps that owner and mode, so dbnode can read it for
+# telemetry.
+StandardOutput=truncate:/run/darkbloom/display-diag/kiosk.err
+StandardError=truncate:/run/darkbloom/display-diag/kiosk.err
+
+[Install]
+WantedBy=multi-user.target

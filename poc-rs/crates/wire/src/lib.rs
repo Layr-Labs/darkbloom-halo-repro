@@ -37,6 +37,10 @@ pub mod msg {
     pub const JOB_DONE: &str = "job_done";
     /// [`super::JobError`].
     pub const JOB_ERROR: &str = "job_error";
+    /// [`super::Telemetry`].
+    pub const TELEMETRY: &str = "telemetry";
+    /// [`super::Screen`] (display proof images only).
+    pub const SCREEN: &str = "screen";
     // coordinator -> provider
     /// [`super::Welcome`].
     pub const WELCOME: &str = "welcome";
@@ -52,6 +56,8 @@ pub mod msg {
     pub const JOB_CANCEL: &str = "job_cancel";
     /// [`super::ErrorMsg`].
     pub const ERROR: &str = "error";
+    /// [`super::Live`].
+    pub const LIVE: &str = "live";
 }
 
 /// Encodes a frame or API body exactly like Go's `json.Marshal`.
@@ -1013,6 +1019,314 @@ pub struct JobStatus {
     pub chunks: i64,
 }
 
+/// GPU load, memory and monitor state from the provider's amdgpu sysfs,
+/// sent every 2 s after the first lease. Display data only: it never changes
+/// admission, routing or billing. A field the device does not expose is left
+/// out.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Telemetry {
+    /// [`msg::TELEMETRY`].
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    /// `gpu_busy_percent` (0..=100).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_busy_pct: Option<i64>,
+    /// VRAM plus GTT in use (the Halo has unified memory).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_used_bytes: Option<i64>,
+    /// VRAM plus GTT size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_total_bytes: Option<i64>,
+    /// Whether a connector of the amdgpu card has a monitor (`status` is
+    /// `connected`). Absent when no connector is readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_connected: Option<bool>,
+    /// Whether a connected connector is driven by a CRTC (`enabled` is
+    /// `enabled`): something set a mode on the monitor. Absent with
+    /// [`Self::display_connected`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_lit: Option<bool>,
+    /// Whether the kiosk unit is running (systemd `ActiveState` is
+    /// `active`). Kiosk images only. The kernel console also lights the
+    /// monitor, so this, not [`Self::display_lit`], shows the kiosk runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiosk_active: Option<bool>,
+    /// How often systemd restarted the kiosk unit since boot (`NRestarts`).
+    /// Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiosk_restarts: Option<i64>,
+    /// The kiosk unit's `Result` (`success`, `exit-code`, `signal`,
+    /// `core-dump`, `resources`, ...). Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiosk_result: Option<String>,
+    /// How the kiosk's main process last ended (`ExecMainCode`: `exited`,
+    /// `killed` or `dumped`). Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiosk_exit_code: Option<String>,
+    /// Its exit status or signal number (`ExecMainStatus`). Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiosk_exit_status: Option<i64>,
+    /// The kiosk unit's `SubState` (`running`, `auto-restart`, ...). Kiosk
+    /// images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiosk_substate: Option<String>,
+    /// Whether the display node's device unit, which the kiosk unit binds
+    /// to, is active. Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_device_active: Option<bool>,
+    /// The display node's kernel name (`card0`), from its device unit. The
+    /// kiosk binds the node at `/dev/dri/card0`. Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_node: Option<String>,
+    /// The end of the kiosk's stderr since its last start (cage's and cog's
+    /// error messages), at most [`KIOSK_STDERR_MAX`] bytes of printable
+    /// ASCII and newlines ([`kiosk_stderr_tail`]). Kiosk-written text.
+    /// Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiosk_stderr_tail: Option<String>,
+    /// How often the agent wrote the kiosk's `live.json` since it started.
+    /// Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feed_writes: Option<i64>,
+    /// The last reason a `live.json` write failed or was skipped (at most
+    /// [`FEED_ERROR_MAX`] printable ASCII bytes, [`short_text`]). Kiosk images only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feed_write_error: Option<String>,
+}
+
+/// The most kiosk stderr text a telemetry report carries ([`Telemetry::kiosk_stderr_tail`]).
+pub const KIOSK_STDERR_MAX: usize = 1024;
+
+/// The last [`KIOSK_STDERR_MAX`] bytes of `text` with only printable ASCII
+/// and newlines kept: the one rule for kiosk-written text, applied by the
+/// agent that reads it and again by the coordinator that receives it.
+pub fn kiosk_stderr_tail(text: &[u8]) -> String {
+    let start = text.len().saturating_sub(KIOSK_STDERR_MAX);
+    text.get(start..).unwrap_or_default().iter().filter(|b| b.is_ascii_graphic() || **b == b' ' || **b == b'\n').map(|b| char::from(*b)).collect()
+}
+
+/// Whether `name` is a DRM node's kernel name (`card0`, `renderD128`): the
+/// only form [`Telemetry::display_node`] takes, on both sides of the wire.
+pub fn drm_node_name(name: &str) -> bool {
+    ["card", "renderD"]
+        .iter()
+        .any(|p| name.strip_prefix(p).is_some_and(|n| (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// The largest screen capture a [`Screen`] message may carry.
+pub const SCREEN_MAX_BYTES: usize = 512 * 1024;
+
+/// Whether `png` is one whole PNG file of at most [`SCREEN_MAX_BYTES`]: the
+/// PNG signature first and the `IEND` chunk (with its fixed CRC) last. A
+/// capture still being written ends elsewhere, so the agent never sends it
+/// and the coordinator never stores it.
+pub fn screen_png_complete(png: &[u8]) -> bool {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    const IEND: &[u8] = b"\0\0\0\0IEND\xaeB`\x82";
+    png.len() <= SCREEN_MAX_BYTES && png.len() >= SIGNATURE.len() + IEND.len() && png.starts_with(SIGNATURE) && png.ends_with(IEND)
+}
+
+/// One screen capture of a display proof image's monitor (what the kiosk
+/// shows), sent when a new capture exists. Display proof only: it never
+/// changes admission, routing or billing.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Screen {
+    /// [`msg::SCREEN`].
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    /// When the capture was written (the file's modification time, the
+    /// provider's clock, unix ms).
+    pub captured_ms: i64,
+    /// The PNG ([`screen_png_complete`]).
+    #[serde(with = "db_gojson::b64")]
+    pub png: Vec<u8>,
+}
+
+/// One stored capture, as `GET /v1/live/screens/{provider}` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveScreen {
+    /// Sequence number per provider: the PNG is `/v1/live/screens/{provider}/{n}.png`.
+    pub n: u64,
+    /// [`Screen::captured_ms`].
+    pub captured_ms: i64,
+    /// When the coordinator received it (coordinator clock).
+    pub received_ms: i64,
+    /// The snapshot totals at that moment.
+    pub totals: LiveTotals,
+}
+
+/// The longest [`Telemetry::feed_write_error`].
+pub const FEED_ERROR_MAX: usize = 160;
+
+/// The first `max` bytes of `text` with only printable ASCII kept (no
+/// newlines): the rule for [`Telemetry::feed_write_error`], on both sides.
+pub fn short_text(text: &str, max: usize) -> String {
+    text.bytes().filter(|b| b.is_ascii_graphic() || *b == b' ').take(max).map(char::from).collect()
+}
+
+/// The live feed snapshot version.
+pub const LIVE_VERSION: i64 = 1;
+
+/// The coordinator's live feed (`GET /v1/live`, and the [`Live`] frame).
+/// All times are unix milliseconds on the coordinator clock. It holds
+/// routing metadata and counters only: never prompts, outputs, keys,
+/// tokens, account or session IDs, or provider error text.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveSnapshot {
+    /// [`LIVE_VERSION`].
+    pub v: i64,
+    /// Coordinator time of the snapshot.
+    pub now_ms: i64,
+    /// Coordinator start.
+    pub started_ms: i64,
+    /// The provider this screen belongs to (`dbcoord -live-own-provider`).
+    pub own_provider: Option<String>,
+    /// Counters since the coordinator started.
+    pub totals: LiveTotals,
+    /// Connected providers, by ID.
+    pub providers: Vec<LiveProvider>,
+    /// Every unfinished job and the newest finished ones, newest first.
+    pub jobs: Vec<LiveJob>,
+}
+
+/// Monotonic counters since the coordinator started (`in_flight` is the
+/// difference). Tokens come only from verified receipts; the billed amount
+/// is the sum of ledger prices.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveTotals {
+    /// Jobs accepted for routing.
+    pub requests: u64,
+    /// Jobs that ended with a verified receipt.
+    pub delivered: u64,
+    /// Jobs that ended without one.
+    pub failed: u64,
+    /// Jobs not yet ended.
+    pub in_flight: u64,
+    /// Input tokens from verified text receipts.
+    pub prompt_tokens: i64,
+    /// Generated tokens from verified text receipts.
+    pub completion_tokens: i64,
+    /// Sum of ledger prices (micro-USD).
+    pub billed_micro_usd: i64,
+}
+
+/// A connected provider on the live feed.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveProvider {
+    /// Provider ID.
+    pub id: String,
+    /// A short label derived from the device identity (not the identity).
+    pub device: String,
+    /// Whether it holds a live TPM-attested lease.
+    pub leased: bool,
+    /// Start of the current lease.
+    pub joined_ms: Option<i64>,
+    /// Model IDs it serves.
+    pub models: Vec<String>,
+    /// Its latest telemetry, if fresh.
+    pub gpu: Option<LiveGpu>,
+    /// Its monitor state from the same telemetry, if fresh and reported.
+    pub display: Option<LiveDisplay>,
+    /// Generated tokens per GPU second from its latest verified text receipt.
+    pub last_tok_s: Option<f64>,
+    /// IDs of its unfinished jobs.
+    pub serving: Vec<String>,
+}
+
+/// A provider's latest [`Telemetry`] and when the coordinator received it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveGpu {
+    /// GPU busy percent.
+    pub busy_pct: Option<i64>,
+    /// Memory in use.
+    pub mem_used_bytes: Option<i64>,
+    /// Memory size.
+    pub mem_total_bytes: Option<i64>,
+    /// Receive time.
+    pub at_ms: i64,
+}
+
+/// A provider's monitor and kiosk state from its latest [`Telemetry`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveDisplay {
+    /// A monitor is connected to the amdgpu card.
+    pub connected: bool,
+    /// A connected monitor has a mode set (by the kiosk or the kernel console).
+    pub lit: bool,
+    /// The kiosk unit is running; `null` on images without the kiosk.
+    pub kiosk_active: Option<bool>,
+    /// Restarts of the kiosk unit since boot; `null` on images without the kiosk.
+    pub kiosk_restarts: Option<i64>,
+    /// The kiosk unit's `Result`; `null` on images without the kiosk.
+    pub kiosk_result: Option<String>,
+    /// How its main process last ended (`exited`, `killed`, `dumped`); `null`
+    /// on images without the kiosk or before it first ended.
+    pub kiosk_exit_code: Option<String>,
+    /// That exit status or signal number; `null` as [`Self::kiosk_exit_code`].
+    pub kiosk_exit_status: Option<i64>,
+    /// The kiosk unit's `SubState`; `null` on images without the kiosk.
+    pub kiosk_substate: Option<String>,
+    /// The display node's device unit is active; `null` on images without the kiosk.
+    pub display_device_active: Option<bool>,
+    /// The display node's kernel name (`card0`); `null` on images without the kiosk.
+    pub display_node: Option<String>,
+    /// The end of the kiosk's stderr (kiosk-written, bounded and filtered by
+    /// [`kiosk_stderr_tail`]); `null` on images without the kiosk.
+    pub kiosk_stderr_tail: Option<String>,
+    /// `live.json` writes since the agent started; `null` on images without the kiosk.
+    pub feed_writes: Option<i64>,
+    /// The last failed or skipped `live.json` write; `null` if none or without the kiosk.
+    pub feed_write_error: Option<String>,
+}
+
+/// A job on the live feed (metadata only).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveJob {
+    /// Job ID.
+    pub id: String,
+    /// Provider ID.
+    pub provider: String,
+    /// Model ID.
+    pub model: String,
+    /// `text`, `image` or `video`.
+    pub kind: String,
+    /// `queued`, `running`, `done` or `error`.
+    pub state: String,
+    /// Accepted for routing.
+    pub created_ms: i64,
+    /// Handed to the provider's connection.
+    pub started_ms: Option<i64>,
+    /// Ended.
+    pub finished_ms: Option<i64>,
+    /// Input tokens from the verified receipt.
+    pub prompt_tokens: i64,
+    /// Generated tokens from the verified receipt.
+    pub completion_tokens: i64,
+    /// GPU time from the verified receipt.
+    pub gpu_ms: i64,
+}
+
+/// Pushes the live feed to a provider's display (only with
+/// `dbcoord -live-to-providers`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Live {
+    /// [`msg::LIVE`].
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    /// The snapshot.
+    pub snapshot: LiveSnapshot,
+}
+
 /// SHA-256 (hex) of a sealed request: each of `enc`, `tpm_ephemeral` and
 /// `ciphertext` with a 4-byte big-endian length prefix.
 pub fn request_digest(s: &Sealed) -> String {
@@ -1250,6 +1564,115 @@ mod tests {
             db_gojson::from_slice(br#"{"provider_id":"p","meta":"e30=","sealed":{"enc":null,"ciphertext":null}}"#).unwrap();
         assert_eq!(sub.meta, b"{}");
         assert!(sub.sealed.enc.is_empty());
+    }
+
+    #[test]
+    fn telemetry_and_live_shapes() {
+        let t = Telemetry {
+            msg_type: msg::TELEMETRY.to_owned(),
+            gpu_busy_pct: Some(87),
+            mem_used_bytes: Some(5),
+            mem_total_bytes: Some(9),
+            display_connected: Some(true),
+            display_lit: Some(false),
+            kiosk_active: Some(false),
+            kiosk_restarts: Some(2),
+            kiosk_result: Some("exit-code".to_owned()),
+            kiosk_exit_code: Some("exited".to_owned()),
+            kiosk_exit_status: Some(159),
+            kiosk_substate: Some("auto-restart".to_owned()),
+            display_device_active: Some(true),
+            display_node: Some("card0".to_owned()),
+            kiosk_stderr_tail: Some("[backend/drm] no outputs\n".to_owned()),
+            feed_writes: Some(3),
+            feed_write_error: Some("display directory missing".to_owned()),
+        };
+        assert_eq!(
+            String::from_utf8(marshal(&t).unwrap()).unwrap(),
+            concat!(
+                r#"{"type":"telemetry","gpu_busy_pct":87,"mem_used_bytes":5,"mem_total_bytes":9,"display_connected":true,"#,
+                r#""display_lit":false,"kiosk_active":false,"kiosk_restarts":2,"kiosk_result":"exit-code","#,
+                r#""kiosk_exit_code":"exited","kiosk_exit_status":159,"kiosk_substate":"auto-restart","display_device_active":true,"#,
+                r#""display_node":"card0","kiosk_stderr_tail":"[backend/drm] no outputs\n","feed_writes":3,"#,
+                r#""feed_write_error":"display directory missing"}"#
+            )
+        );
+        let back: Telemetry = db_gojson::from_slice(marshal(&t).unwrap().as_slice()).unwrap();
+        assert_eq!(back, t);
+        // Fields a device does not expose are left out, and parse back as absent.
+        let partial = Telemetry { msg_type: msg::TELEMETRY.to_owned(), gpu_busy_pct: Some(3), ..Telemetry::default() };
+        assert_eq!(String::from_utf8(marshal(&partial).unwrap()).unwrap(), r#"{"type":"telemetry","gpu_busy_pct":3}"#);
+        let back: Telemetry = db_gojson::from_slice(br#"{"type":"telemetry","gpu_busy_pct":3,"later_field":1}"#).unwrap();
+        assert_eq!(back, partial);
+        assert!(db_gojson::from_slice::<Telemetry>(br#"{"type":"telemetry","gpu_busy_pct":"high"}"#).is_err());
+
+        let snap = LiveSnapshot {
+            v: LIVE_VERSION,
+            now_ms: 2,
+            started_ms: 1,
+            totals: LiveTotals { requests: 1, ..LiveTotals::default() },
+            providers: vec![LiveProvider { id: "p".to_owned(), ..LiveProvider::default() }],
+            jobs: vec![LiveJob { id: "j".to_owned(), state: "queued".to_owned(), ..LiveJob::default() }],
+            ..LiveSnapshot::default()
+        };
+        let live = Live { msg_type: msg::LIVE.to_owned(), snapshot: snap.clone() };
+        let text = String::from_utf8(marshal(&live).unwrap()).unwrap();
+        assert!(text.starts_with(r#"{"type":"live","snapshot":{"v":1,"now_ms":2,"started_ms":1,"own_provider":null,"totals":{"requests":1,"#), "{text}");
+        assert!(text.contains(r#""gpu":null,"display":null,"last_tok_s":null,"serving":[]"#), "{text}");
+        assert!(text.contains(r#""started_ms":null,"finished_ms":null"#), "{text}");
+        let back: Live = db_gojson::from_slice(text.as_bytes()).unwrap();
+        assert_eq!(back.snapshot, snap);
+        // The kiosk fields are null, not left out, on images without the kiosk.
+        let display = LiveDisplay { connected: true, lit: true, ..LiveDisplay::default() };
+        assert_eq!(
+            String::from_utf8(marshal(&display).unwrap()).unwrap(),
+            concat!(
+                r#"{"connected":true,"lit":true,"kiosk_active":null,"kiosk_restarts":null,"kiosk_result":null,"#,
+                r#""kiosk_exit_code":null,"kiosk_exit_status":null,"kiosk_substate":null,"display_device_active":null,"#,
+                r#""display_node":null,"kiosk_stderr_tail":null,"feed_writes":null,"feed_write_error":null}"#
+            )
+        );
+        let kiosk = LiveDisplay {
+            kiosk_active: Some(false),
+            kiosk_restarts: Some(3),
+            kiosk_result: Some("signal".to_owned()),
+            kiosk_exit_code: Some("killed".to_owned()),
+            kiosk_exit_status: Some(31),
+            kiosk_substate: Some("auto-restart".to_owned()),
+            display_device_active: Some(true),
+            ..display
+        };
+        assert_eq!(
+            String::from_utf8(marshal(&kiosk).unwrap()).unwrap(),
+            concat!(
+                r#"{"connected":true,"lit":true,"kiosk_active":false,"kiosk_restarts":3,"kiosk_result":"signal","#,
+                r#""kiosk_exit_code":"killed","kiosk_exit_status":31,"kiosk_substate":"auto-restart","display_device_active":true,"#,
+                r#""display_node":null,"kiosk_stderr_tail":null,"feed_writes":null,"feed_write_error":null}"#
+            )
+        );
+        assert_eq!(short_text("os error 2:\n\x1b[1m no such file", 18), "os error 2:[1m no ");
+        assert_eq!(short_text(&"e".repeat(400), FEED_ERROR_MAX).len(), FEED_ERROR_MAX);
+        // Kiosk text keeps only its last KIOSK_STDERR_MAX bytes of printable ASCII and newlines.
+        assert_eq!(kiosk_stderr_tail(b"ok \x1b[31mred\x1b[0m\r\n\xff\tend"), "ok [31mred[0m\nend");
+        let long = [b"x".repeat(2000), b"tail\n".to_vec()].concat();
+        let tail = kiosk_stderr_tail(&long);
+        assert_eq!(tail.len(), KIOSK_STDERR_MAX);
+        assert!(tail.ends_with("tail\n"));
+        assert_eq!(kiosk_stderr_tail(b""), "");
+        // A screen capture is one whole PNG within the size cap.
+        let png = [b"\x89PNG\r\n\x1a\n".as_slice(), b"IHDR-and-data", b"\0\0\0\0IEND\xaeB`\x82"].concat();
+        assert!(screen_png_complete(&png));
+        assert!(!screen_png_complete(&png[..png.len() - 1]), "a capture still being written");
+        assert!(!screen_png_complete(b""));
+        assert!(!screen_png_complete(&[b"GIF89a".as_slice(), &png[8..]].concat()));
+        let big = [&png[..8], &vec![0u8; SCREEN_MAX_BYTES], &png[png.len() - 12..]].concat();
+        assert!(!screen_png_complete(&big), "over the size cap");
+        let s = Screen { msg_type: msg::SCREEN.to_owned(), captured_ms: 7, png: b"ab".to_vec() };
+        assert_eq!(String::from_utf8(marshal(&s).unwrap()).unwrap(), r#"{"type":"screen","captured_ms":7,"png":"YWI="}"#);
+        assert_eq!(db_gojson::from_slice::<Screen>(br#"{"type":"screen","captured_ms":7,"png":"YWI="}"#).unwrap(), s);
+        for (name, ok) in [("card0", true), ("card12", true), ("renderD128", true), ("card", false), ("card0000", false), ("cardx", false), ("dri/card0", false)] {
+            assert_eq!(drm_node_name(name), ok, "{name}");
+        }
     }
 
     #[test]

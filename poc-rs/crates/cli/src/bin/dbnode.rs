@@ -156,6 +156,31 @@ fn run(args: &[String]) {
             "engine control directory (run-engine.sh ENGINE_CONTROL_DIR): restart ComfyUI after every job, so each job runs in a fresh process",
         )
         .boolean("engine-warmup", true, "with -engine-recycle: one fixed warm-up generation after each restart (no consumer data)")
+        .string(
+            "display-dir",
+            "",
+            "booth display directory (kiosk images set /run/darkbloom/display): live snapshots are written to live.json there while it exists; empty disables",
+        )
+        .string(
+            "display-manifest",
+            db_node::live::DISPLAY_MANIFEST,
+            "display asset manifest; when it exists its SHA-256 is attested so the release must approve the kiosk",
+        )
+        .string(
+            "display-unit",
+            "",
+            "kiosk images: the kiosk's systemd unit, whose state (active, restarts) is sent as display telemetry; empty disables",
+        )
+        .string(
+            "display-proof",
+            "",
+            "display proof images only: the kiosk's screen capture file, sent to the coordinator as each new capture appears; empty disables",
+        )
+        .string(
+            "display-stderr",
+            "",
+            "kiosk images: the kiosk unit's stderr file, whose last 1024 printable bytes are sent with the kiosk state; empty disables",
+        )
         .string("kem", "", "job KEM (default X-Wing)");
     fs.parse_or_exit(args);
     let mut token = zeroize::Zeroizing::new(fs.str("token"));
@@ -238,6 +263,11 @@ fn run(args: &[String]) {
                 account_token: token.to_string(),
                 job_kem: fs.str("kem"),
                 status: None,
+                display_dir: Some(fs.str("display-dir")).filter(|d| !d.is_empty()).map(PathBuf::from),
+                display_manifest: Some(fs.str("display-manifest")).filter(|d| !d.is_empty()).map(PathBuf::from),
+                display_unit: Some(fs.str("display-unit")).filter(|u| !u.is_empty()),
+                display_stderr: Some(fs.str("display-stderr")).filter(|p| !p.is_empty()).map(PathBuf::from),
+                display_proof: Some(fs.str("display-proof")).filter(|p| !p.is_empty()).map(PathBuf::from),
                 logger: logger.clone(),
             },
             att.clone(),
