@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -34,17 +35,21 @@ UNITS = DISPLAY / "etc/systemd/system"
 SCRIPTS = TEXT / "scripts"
 STAGE = SCRIPTS / "stage-display.py"
 ALLOW = DISPLAY / "grants.allow"
-KIOSK_UNIT = "dbnode-display.service"
+KIOSK_UNIT = "dbnode-display@.service"
+RECONCILE_UNIT = "dbnode-display-reconcile@.service"
 KIOSK_RULE = "72-darkbloom-display.rules"
 KIOSK_TREE = "/usr/lib/darkbloom/kiosk-root"
-KIOSK_FILES = ("etc/systemd/system/dbnode-display.service",
+DBNODE = "/usr/lib/darkbloom/dbnode"
+KIOSK_FILES = ("etc/systemd/system/dbnode-display@.service", "etc/systemd/system/dbnode-display-reconcile@.service",
                "etc/systemd/system/dbnode.service.d/30-display.conf", "etc/tmpfiles.d/darkbloom-display.conf",
                "etc/udev/rules.d/72-darkbloom-display.rules", "usr/share/darkbloom/display",
-               "usr/share/darkbloom/display-assets.sha256")
-SOURCE_KINDS = ("kiosk", "capture", "joins", "activates", "policy", "device", "identity", "path", "udev", "tmpfiles")
-CAPTURE_UNIT = "dbnode-display-proof.service"
-PROOF_FILES = ("etc/systemd/system/dbnode-display-proof.service", "etc/systemd/system/dbnode-display-proof.timer",
-               "etc/systemd/system/dbnode-display.service.d/40-proof.conf", "etc/tmpfiles.d/darkbloom-display-proof.conf")
+               "usr/share/darkbloom/display-assets.sha256", "etc/systemd/system/run-darkbloom-display\\x2ddiag.mount")
+SOURCE_KINDS = ("kiosk", "capture", "reconcile", "joins", "activates", "policy", "device", "identity", "path", "udev", "tmpfiles")
+CAPTURE_UNIT = "dbnode-display-proof@.service"
+PROOF_FILES = ("etc/systemd/system/dbnode-display-proof@.service", "etc/systemd/system/dbnode-display-proof@.timer",
+               "etc/systemd/system/dbnode-display@.service.d/40-proof.conf", "etc/tmpfiles.d/darkbloom-display-proof.conf")
+# The display decision in the agent's source (one definition of these names).
+DECISION_RS = ROOT / "poc-rs/crates/node/src/display.rs"
 
 
 def load(name, path):
@@ -334,9 +339,9 @@ class GrantRulesTests(unittest.TestCase):
 class ImageCheckTests(unittest.TestCase):
     """check-image-grants.py on small image roots."""
     ALLOW = "\n".join([
-        "device dbnode-display.service /dev/darkbloom-display rw",
-        "device dbnode-display.service /dev/null rw",
-        "policy dbnode-display.service strict",
+        "device dbnode-display@.service /dev/dri/%i rw",
+        "device dbnode-display@.service /dev/null rw",
+        "policy dbnode-display@.service strict",
         "package-device systemd-logind.service char-drm rw",
         'udev 72-darkbloom-display.rules OWNER:="dbdisplay" MODE:="0600"',
         'package-udev 50-udev-default.rules GROUP="video"',
@@ -353,8 +358,8 @@ class ImageCheckTests(unittest.TestCase):
         }
         if kiosk:
             kiosk_unit = "\n".join(["[Service]"] + [f"{k}={v}" for k, values in KG.FIXED.items() for v in values]
-                                   + ["DeviceAllow=/dev/darkbloom-display rw", "DeviceAllow=/dev/null rw"]) + "\n"
-            files["etc/systemd/system/dbnode-display.service"] = kiosk_unit
+                                   + ["DeviceAllow=/dev/dri/%i rw", "DeviceAllow=/dev/null rw"]) + "\n"
+            files["etc/systemd/system/dbnode-display@.service"] = kiosk_unit
             files["etc/udev/rules.d/72-darkbloom-display.rules"] = ('SUBSYSTEM=="drm", KERNEL=="card[0-9]*", '
                                                                    'OWNER:="dbdisplay", MODE:="0600"\n')
         return files
@@ -390,7 +395,7 @@ class ImageCheckTests(unittest.TestCase):
         del files["usr/lib/udev/rules.d/50-udev-default.rules"]
         self.assertTrue(any("not granted" in e for e in CHECK.check(DictView(files), self.ALLOW, True)))
         files = self.files(True)
-        files["etc/systemd/system/dbnode-display.service"] += "PrivateNetwork=no\n"
+        files["etc/systemd/system/dbnode-display@.service"] += "PrivateNetwork=no\n"
         self.assertTrue(any("PrivateNetwork" in e for e in CHECK.check(DictView(files), self.ALLOW, True)))
 
     def test_tar_view_reads_the_export(self):
@@ -407,7 +412,7 @@ class ImageCheckTests(unittest.TestCase):
                 tar.addfile(link)
             with CHECK.TarView(path) as view:
                 self.assertEqual(view.entries("etc/systemd/system"),
-                                 {"dbnode-display.service": "file", "masked.service": "link"})
+                                 {"dbnode-display@.service": "file", "masked.service": "link"})
                 self.assertEqual(CHECK.check(view, self.ALLOW, True), [])
 
     def test_build_runs_the_check_on_every_image(self):
@@ -421,7 +426,7 @@ class ImageCheckTests(unittest.TestCase):
 
 ENVIRONMENT = {
     "HOME=/tmp", "XDG_RUNTIME_DIR=/tmp", "TMPDIR=/tmp", "XDG_CACHE_HOME=/tmp/cache", "XDG_DATA_HOME=/tmp/data",
-    "XDG_CONFIG_HOME=/tmp/config", "LIBSEAT_BACKEND=noop", "WLR_BACKENDS=drm", "WLR_DRM_DEVICES=/dev/dri/card0",
+    "XDG_CONFIG_HOME=/tmp/config", "LIBSEAT_BACKEND=noop", "WLR_BACKENDS=drm", "WLR_DRM_DEVICES=/dev/dri/%i",
     "WLR_RENDERER=pixman", "LIBGL_ALWAYS_SOFTWARE=1", "WEBKIT_SKIA_ENABLE_CPU_RENDERING=1", "JSC_useJIT=false",
     "JSC_useWasm=false", "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1", "GST_REGISTRY_FORK=no",
     "GSETTINGS_BACKEND=memory", "COG_PLATFORM_WL_VIEW_FULLSCREEN=1",
@@ -450,12 +455,15 @@ class CaptureUnitTests(unittest.TestCase):
 
     def test_only_proof_images_have_it(self):
         self.assertEqual(KG.effective(VIEW, CAPTURE_UNIT), {})
-        self.assertNotIn("dbnode-display-proof.timer", KG.unit_names(VIEW))
+        self.assertNotIn("dbnode-display-proof@.timer", KG.unit_names(VIEW))
+        self.assertNotIn("Wants", KG.effective(VIEW, KIOSK_UNIT)["Unit"])
         self.assertEqual(KG.effective(VIEW, KIOSK_UNIT)["Service"]["PrivateTmp"], ["disconnected"])
 
     def test_it_reaches_cages_socket_through_the_kiosks_tmp(self):
         # systemd shares /tmp between units only with PrivateTmp=yes on both.
-        self.assertEqual(self.unit["Unit"]["JoinsNamespaceOf"], [KIOSK_UNIT])
+        # The kiosk of the same card (the template's instance).
+        self.assertEqual(self.unit["Unit"]["JoinsNamespaceOf"], ["dbnode-display@%i.service"])
+        self.assertEqual(KG.template("dbnode-display@%i.service"), KIOSK_UNIT)
         self.assertEqual(self.service["PrivateTmp"], ["yes"])
         self.assertEqual(self.kiosk["PrivateTmp"][-1], "yes")
         self.assertEqual(self.service["RootDirectory"], self.kiosk["RootDirectory"])
@@ -482,10 +490,14 @@ class CaptureUnitTests(unittest.TestCase):
                 self.assertFalse(any("display-proof" in v for v in unit.get(key, [])), key)
 
     def test_the_timer_starts_it_every_10_seconds(self):
-        timer = KG.effective(PROOF_VIEW, "dbnode-display-proof.timer")
+        timer = KG.effective(PROOF_VIEW, "dbnode-display-proof@.timer")
         self.assertEqual(timer["Timer"]["OnCalendar"], ["*-*-* *:*:00/10"])
-        self.assertEqual(timer["Timer"]["Unit"], [CAPTURE_UNIT])
-        self.assertEqual(timer["Install"]["WantedBy"], ["timers.target"])
+        self.assertEqual(timer["Timer"]["Unit"], ["dbnode-display-proof@%i.service"])
+        # Not enabled: the kiosk of a card pulls its card's timer.
+        self.assertNotIn("Install", timer)
+        kiosk = KG.effective(PROOF_VIEW, KIOSK_UNIT)
+        self.assertEqual(kiosk["Unit"]["Wants"], ["dbnode-display-proof@%i.timer"])
+        self.assertNotIn("dbnode-display-proof", (TEXT / "Containerfile").read_text().split("systemctl enable", 1)[1].split("\n", 1)[0])
 
 
 class KioskUnitTests(unittest.TestCase):
@@ -493,32 +505,130 @@ class KioskUnitTests(unittest.TestCase):
         self.kiosk = KG.effective(VIEW, KIOSK_UNIT)
         self.service = self.kiosk["Service"]
 
-    def test_kiosk_starts_only_with_assets_the_display_node_and_after_the_census(self):
+    def test_the_cards_device_starts_the_kiosk_after_the_census(self):
+        # D05, D06: the card's device pulls the kiosk (udev SYSTEMD_WANTS), so a
+        # late card or a card that comes back starts it; no fixed device unit,
+        # no device job timeout, and the unit is not enabled.
         u = self.kiosk["Unit"]
-        device = "dev-" + systemd_escape_path("darkbloom-display") + ".device"
-        self.assertEqual(device, r"dev-darkbloom\x2ddisplay.device")
         self.assertIn("/usr/share/darkbloom/display/index.html", u["ConditionPathExists"])
-        self.assertEqual(u["BindsTo"], [device])
-        self.assertTrue({device, "dbnode-boot-health.service", "dbnode-gpu.service"} <= words(u["After"]))
-        self.assertEqual(self.kiosk["Install"]["WantedBy"], ["multi-user.target"])
-        self.assertEqual(set(self.kiosk), {"Unit", "Service", "Install"})
-        self.assertEqual(set(u), {"Description", "ConditionPathExists", "BindsTo", "After"})
+        self.assertEqual(u["BindsTo"], ["dev-dri-%i.device"])
+        self.assertTrue({"dev-dri-%i.device", "dbnode-boot-health.service", "dbnode-gpu.service"} <= words(u["After"]))
+        self.assertEqual(u["StartLimitIntervalSec"], ["0"], "a start limit would give up for the rest of the boot")
+        self.assertEqual(set(self.kiosk), {"Unit", "Service"})
+        self.assertEqual(set(u), {"Description", "ConditionPathExists", "BindsTo", "After", "StartLimitIntervalSec",
+                                  "RequiresMountsFor"})
+        self.assertEqual(u["RequiresMountsFor"], ["/run/darkbloom/display-diag"])
+        # dev-dri-<card>.device is systemd's name for /dev/dri/<card>.
+        self.assertEqual("dev-" + systemd_escape_path("dri/card0") + ".device", "dev-dri-card0.device")
 
-    def test_display_node_names_agree(self):
-        # udev SYMLINK -> DeviceAllow (host path, resolved by PID 1) -> BindPaths source;
-        # BindPaths destination -> WLR_DRM_DEVICES (a real node, opened with O_NOFOLLOW).
-        rule = next(KG.rule_lines((DISPLAY / "etc/udev/rules.d" / KIOSK_RULE).read_text()))
-        (symlink,) = [v for k, a, op, v in rule if k == "SYMLINK"]
-        (bind,) = self.service["BindPaths"]
-        source, destination = bind.split(":")
-        self.assertEqual(source, "/dev/" + symlink)
-        self.assertIn(f"/dev/{symlink} rw", self.service["DeviceAllow"])
-        self.assertIn(f"WLR_DRM_DEVICES={destination}", words(self.service["Environment"]))
-        # libdrm classifies the node by access("/dev/dri/card<minor>"), so the
-        # node must sit at its kernel name (card0 on the Halo), the only name.
-        self.assertEqual(destination, "/dev/dri/card0")
-        unit_text = (UNITS / KIOSK_UNIT).read_text()
-        self.assertNotIn("/dev/dri/display", unit_text)
+    def test_one_card_name_from_the_kernel_everywhere(self):
+        # D08: the card's kernel name (%i, from udev's %k) names the device
+        # unit, the bind, the device grant and the wlroots device; no build-time
+        # card0 and no second selector (the old /dev/darkbloom-display symlink).
+        rule_text = (DISPLAY / "etc/udev/rules.d" / KIOSK_RULE).read_text()
+        add, change = list(KG.rule_lines(rule_text))
+        (wants,) = [v for k, a, op, v in add if k == "ENV" and a == "{SYSTEMD_WANTS}"]
+        self.assertEqual(wants, "dbnode-display@%k.service")
+        self.assertEqual(self.service["BindPaths"], ["/dev/dri/%i"])
+        self.assertIn("/dev/dri/%i rw", self.service["DeviceAllow"])
+        self.assertIn("WLR_DRM_DEVICES=/dev/dri/%i", words(self.service["Environment"]))
+        self.assertFalse(any(k == "SYMLINK" for k, _, _, _ in add + change))
+        for path in [p for p in DISPLAY.rglob("*") if p.is_file() and p.name != "grants.allow"]:
+            text = "\n".join(l for l in path.read_text().splitlines() if not l.lstrip().startswith("#"))
+            self.assertNotIn("darkbloom-display.device", text.replace("\\x2d", "-"), path)
+            self.assertNotIn("/dev/darkbloom-display", text, path)
+            self.assertNotIn("card0", text, path)
+
+    def test_the_display_decision_gates_every_start(self):
+        # Invariant I-D: one root-side decision before every start, systemd's
+        # restarts included; it runs on the host (+, RootDirectoryStartOnly=),
+        # not in the kiosk's tree, sandbox or user.
+        self.assertEqual(self.service["ExecCondition"], [f"+{DBNODE} display-decide check %i"])
+        self.assertEqual(self.service["RootDirectoryStartOnly"], ["yes"])
+        self.assertEqual(self.service["RootDirectory"], [KIOSK_TREE])
+        # The agent's decision code names the same unit template and file.
+        rust = DECISION_RS.read_text()
+        self.assertIn(f'pub const KIOSK_TEMPLATE: &str = "{KIOSK_UNIT}";', rust)
+        self.assertIn('pub const DECISION_FILE: &str = "/run/darkbloom/display-decision/decision.json";', rust)
+        self.assertIn('pub const DECISION_DIR: &str = "/run/darkbloom/display-decision";', rust)
+        # Root-owned state: only root writes the directory, and the kiosk has no bind of it.
+        tmpfiles = [l.split() for l in (DISPLAY / "etc/tmpfiles.d/darkbloom-display.conf").read_text().splitlines()
+                    if l and not l.startswith("#")]
+        self.assertIn(["d", "/run/darkbloom/display-decision", "0755", "root", "root", "-", "-"], tmpfiles)
+        binds = words(self.service["BindReadOnlyPaths"]) | words(self.service["BindPaths"])
+        self.assertFalse(any(b.split(":")[0].startswith("/run/darkbloom/display-decision") for b in binds))
+        self.assertIn('"display-decide" => display_decide(rest),', (ROOT / "poc-rs/crates/cli/src/bin/dbnode.rs").read_text())
+        stage = load("stage_display", STAGE)
+        self.assertEqual(stage.KIOSK_UNIT, KIOSK_UNIT)
+
+    def test_every_exit_restarts_with_backoff_and_never_gives_up(self):
+        # Invariant I-D: with a monitor connected the kiosk runs, so every exit
+        # (cog's clean exit makes cage exit 0) is restarted; the backoff grows to
+        # 60 s and each restart asks the decision again.
+        self.assertEqual(self.service["Restart"], ["always"])
+        self.assertEqual((self.service["RestartSec"], self.service["RestartSteps"], self.service["RestartMaxDelaySec"]),
+                         (["5"], ["5"], ["60"]))
+        for key in ("StartLimitBurst", "StartLimitAction", "RestartPreventExitStatus", "SuccessExitStatus"):
+            self.assertNotIn(key, self.service)
+            self.assertNotIn(key, self.kiosk["Unit"])
+        self.assertNotIn("cage exits 0 when cog exits", (UNITS / KIOSK_UNIT).read_text())
+
+    def test_hotplug_starts_the_reconcile_step_outside_the_kiosk(self):
+        rule = list(KG.rule_lines((DISPLAY / "etc/udev/rules.d" / KIOSK_RULE).read_text()))[1]
+        matches = {(k + a, op, v) for k, a, op, v in rule if op in ("==", "!=")}
+        self.assertEqual(matches, {("ACTION", "==", "change"), ("ENV{HOTPLUG}", "==", "1"), ("SUBSYSTEM", "==", "drm"),
+                                   ("ENV{DEVTYPE}", "==", "drm_minor"), ("KERNEL", "==", "card[0-9]*"),
+                                   ("DRIVERS", "==", "amdgpu")})
+        assigns = [(k + a, op, v) for k, a, op, v in rule if op not in ("==", "!=")]
+        # restart, not start: an event during a running step starts it again
+        # instead of merging into it (and being lost).
+        self.assertEqual(assigns, [("RUN", "+=", "/usr/bin/systemctl --no-block restart dbnode-display-reconcile@%k.service")])
+        unit = KG.effective(VIEW, RECONCILE_UNIT)
+        service = unit["Service"]
+        self.assertEqual(service["Type"], ["oneshot"])
+        self.assertEqual(service["ExecStart"], [f"{DBNODE} display-decide reconcile %i"])
+        self.assertNotIn("Install", unit)
+        # uid 0 with no capability, no device, no network and no writable file
+        # system beyond the decision file's directory (security review,
+        # finding 1). Every key is fixed or a listed grant (kiosk_grants
+        # DISPLAY_UNITS), so the image-build check covers it too.
+        self.assertEqual(KG.DISPLAY_UNITS[RECONCILE_UNIT], "reconcile")
+        self.assertEqual(KG.kiosk_errors(KG.settings(unit), RECONCILE_UNIT), [])
+        self.assertNotIn("User", service)
+        # An empty assignment (no capability at all) reads as an empty list.
+        self.assertEqual((service["CapabilityBoundingSet"], service["AmbientCapabilities"]), ([], []))
+        for key, value in (("ProtectSystem", "strict"),
+                           ("ReadWritePaths", "/run/darkbloom/display-decision"), ("PrivateDevices", "yes"),
+                           ("DevicePolicy", "closed"), ("PrivateNetwork", "yes"), ("RestrictAddressFamilies", "AF_UNIX"),
+                           ("NoNewPrivileges", "yes"), ("ProtectHome", "yes"), ("PrivateTmp", "yes"),
+                           ("ProtectKernelTunables", "yes"), ("ProtectControlGroups", "strict"),
+                           ("ProtectProc", "invisible"), ("ProcSubset", "pid"), ("UMask", "0077")):
+            self.assertEqual(service[key], [value], key)
+        self.assertIn("@privileged", service["SystemCallFilter"][-1].split())
+        self.assertIn("@resources", service["SystemCallFilter"][-1].split())
+        self.assertNotIn("DeviceAllow", service)
+        # A later drop-in that widens the root unit fails the grant check.
+        widened = dict(KG.settings(unit), ReadWritePaths=["/"], ExecStartPost=["/bin/sh"])
+        errors = KG.kiosk_errors(widened, RECONCILE_UNIT)
+        self.assertTrue(any("ExecStartPost" in e for e in errors), errors)
+        rows = KG.kiosk_rows(widened, "reconcile")
+        self.assertIn(("reconcile", "ReadWritePaths", "/"), rows)
+
+    def test_the_diagnostics_file_lives_on_a_1_mib_tmpfs(self):
+        # Security review, finding 8: kiosk.err is capped at 1 MiB, mounted
+        # before tmpfiles creates the file, and enabled in kiosk images.
+        name = "run-" + systemd_escape_path("darkbloom/display-diag") + ".mount"
+        self.assertEqual(name, "run-darkbloom-display\\x2ddiag.mount")
+        mount = KG.effective(VIEW, name)
+        self.assertEqual((mount["Mount"]["What"], mount["Mount"]["Where"], mount["Mount"]["Type"]),
+                         (["tmpfs"], ["/run/darkbloom/display-diag"], ["tmpfs"]))
+        options = mount["Mount"]["Options"][0].split(",")
+        self.assertIn("size=1M", options)
+        self.assertTrue({"nosuid", "nodev", "noexec", "mode=0750"} <= set(options))
+        self.assertIn("systemd-tmpfiles-setup.service", words(mount["Unit"]["Before"]))
+        self.assertEqual(mount["Unit"]["DefaultDependencies"], ["no"])
+        self.assertEqual(mount["Install"]["WantedBy"], ["local-fs.target"])
+        self.assertIn(f"systemctl enable '{name}'", (TEXT / "Containerfile").read_text())
 
     def test_stderr_goes_to_the_file_dbnode_reads_outside_the_kiosk_view(self):
         # systemd opens the file on the host, as root, before RootDirectory=;
@@ -543,7 +653,7 @@ class KioskUnitTests(unittest.TestCase):
         self.assertFalse(path.startswith(KIOSK_TREE + "/"))
 
     def test_system_calls_are_the_service_set_plus_mincore(self):
-        # David, 2026-12-01: Mesa's EGL calls mincore, which @system-service lacks.
+        # Ruling of 2026-12-01: Mesa's EGL calls mincore, which @system-service lacks.
         self.assertEqual(self.service["SystemCallFilter"],
                          ["@system-service", "~@debug @mount @module @raw-io @reboot @swap @clock", "mincore"])
 
@@ -584,6 +694,9 @@ class KioskUnitTests(unittest.TestCase):
             self.assertNotIn("char-drm", text, name)
             self.assertNotIn("char-tty", text, name)
         self.assertNotIn("LIBSEAT_BACKEND=seatd", (UNITS / KIOSK_UNIT).read_text())
+        # The fixed-name kiosk unit and its "connect the monitor before boot" rule.
+        self.assertFalse((UNITS / "dbnode-display.service").exists())
+        self.assertNotIn("monitor before boot", (TEXT / "README.md").read_text())
         containerfile = (TEXT / "Containerfile").read_text()
         self.assertNotIn("SEATD_VERSION", containerfile)
         self.assertNotIn('"seatd=', containerfile)
@@ -597,7 +710,7 @@ class KioskUnitTests(unittest.TestCase):
 
 class CardNodeRuleTests(unittest.TestCase):
     def test_rule_names_only_the_amdgpu_primary_node_and_is_final(self):
-        (tokens,) = list(KG.rule_lines((DISPLAY / "etc/udev/rules.d" / KIOSK_RULE).read_text()))
+        tokens, hotplug = list(KG.rule_lines((DISPLAY / "etc/udev/rules.d" / KIOSK_RULE).read_text()))
         matches = {(k + a, op, v) for k, a, op, v in tokens if op in ("==", "!=")}
         self.assertEqual(matches, {("ACTION", "!=", "remove"), ("SUBSYSTEM", "==", "drm"),
                                    ("ENV{DEVTYPE}", "==", "drm_minor"), ("KERNEL", "==", "card[0-9]*"),
@@ -608,7 +721,9 @@ class CardNodeRuleTests(unittest.TestCase):
         self.assertEqual(int(mode, 8) & 0o077, 0)
         # TAG= (assign), not TAG-=: it clears the sticky tags too.
         self.assertEqual({a for a in assigns if a[0] == "TAG"}, {("TAG", "=", "systemd")})
-        self.assertFalse(any(k == "GROUP" or k == "RUN" for k, _, _ in assigns))
+        self.assertFalse(any(k == "GROUP" or k == "RUN" or k == "SYMLINK" for k, _, _ in assigns))
+        # The hotplug line grants nothing on the node: it only queues the reconcile step.
+        self.assertEqual({k for k, a, op, v in hotplug if op not in ("==", "!=")}, {"RUN"})
         self.assertFalse(KG.udev_match("card[0-9]*", "renderD128"))
 
     def test_rule_runs_after_uaccess_tagging_and_before_the_uaccess_builtin(self):
@@ -715,7 +830,8 @@ class FeedDirectoryTests(unittest.TestCase):
         self.assertEqual(lines, [["d", "/run/darkbloom", "0750", "root", "dbnode", "-", "-"],
                                  ["d", "/run/darkbloom/display", "2750", "dbnode", "dbdisplay", "-", "-"],
                                  ["d", "/run/darkbloom/display-diag", "0750", "root", "dbnode", "-", "-"],
-                                 ["f", "/run/darkbloom/display-diag/kiosk.err", "0640", "root", "dbnode", "-", "-"]])
+                                 ["f", "/run/darkbloom/display-diag/kiosk.err", "0640", "root", "dbnode", "-", "-"],
+                                 ["d", "/run/darkbloom/display-decision", "0755", "root", "root", "-", "-"]])
         health = unit(TEXT / "rootfs/etc/systemd/system/dbnode-boot-health.service")["Service"]
         self.assertEqual((health["User"], health["Group"], health["RuntimeDirectory"], health["RuntimeDirectoryMode"]),
                          (["root"], ["dbnode"], ["darkbloom"], ["0750"]))
@@ -773,9 +889,13 @@ class NoAssetsImageTests(unittest.TestCase):
 
     def test_kiosk_enablement_and_assets_check_are_kept(self):
         source = (TEXT / "Containerfile").read_text()
-        for pin in ('ARG DISPLAY_KIOSK=0', 'systemctl enable dbnode-display.service',
+        for pin in ('ARG DISPLAY_KIOSK=0', 'test -s /etc/systemd/system/dbnode-display@.service',
+                    'test -s /etc/systemd/system/dbnode-display-reconcile@.service',
                     'sha256sum -c --quiet /usr/share/darkbloom/display-assets.sha256'):
             self.assertIn(pin, source)
+        # No kiosk unit is enabled: the card's device pulls the kiosk, the kiosk
+        # its capture timer, and udev the reconcile step.
+        self.assertNotIn("systemctl enable dbnode-display", source)
         self.assertEqual(source.count("ARG DISPLAY_KIOSK=0"), 2)
 
     def test_console_and_login_masks_are_kept(self):
@@ -795,7 +915,7 @@ GOOD_DEVICE = {
 
 
 class KernelCommandLineTests(unittest.TestCase):
-    """David, 2026-12-01: kiosk images keep the kernel's fbdev console, so the
+    """Ruling of 2026-12-01: kiosk images keep the kernel's fbdev console, so the
     monitor stays awake and keeps hotplug detect; both kinds of image get the
     same command line."""
 
@@ -830,6 +950,167 @@ class KernelCommandLineTests(unittest.TestCase):
         self.assertNotIn("drm_kms_helper", outputs[0])
         self.assertTrue(outputs[0].endswith(" quiet loglevel=4\n"))
         self.assertEqual(outputs[1], outputs[0])
+
+
+def user_manager():
+    """Whether this user's systemd manager answers (systemctl --user)."""
+    if shutil.which("systemd-run") is None or shutil.which("systemctl") is None:
+        return False
+    result = subprocess.run(["systemctl", "--user", "is-system-running"], capture_output=True, text=True)
+    return result.stdout.strip() in ("running", "degraded")
+
+
+@unittest.skipUnless(os.environ.get("DISPLAY_DECIDE_DBNODE") and user_manager(),
+                     "needs DISPLAY_DECIDE_DBNODE (a built dbnode) and a user systemd manager")
+class LifecycleUnderSystemdTests(unittest.TestCase):
+    """The kiosk unit's start settings under a real (user) systemd, rootless.
+
+    A transient unit gets the template's ExecCondition=, Restart=,
+    RestartSec=, RestartSteps=, RestartMaxDelaySec= and StartLimitIntervalSec=
+    as written, with the built dbnode's display-decide pointed at a fake
+    connector tree, and a stand-in for cage that dies like cog does (exit 139)
+    when its output goes away. The sandbox settings need the system manager
+    and stay out of this test.
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="display-lifecycle-")
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        self.drm, self.dir = base / "drm", base / "display"
+        (self.drm / "card0/device").mkdir(parents=True)
+        (self.drm / "drivers/amdgpu").mkdir(parents=True)
+        os.symlink(self.drm / "drivers/amdgpu", self.drm / "card0/device/driver")
+        self.dir.mkdir()
+        self.connector("disconnected")
+        tag = f"{os.getpid()}-{len(os.listdir(base))}"
+        self.unit, self.holder = f"dbdisplay-lifecycle-{tag}.service", f"dbdisplay-lifecycle-hold-{tag}.service"
+        # A transient unit is collected once inactive; a unit that wants it keeps it loaded.
+        subprocess.run(["systemd-run", "--user", "--quiet", f"--unit={self.holder}", f"--property=Wants={self.unit}",
+                        "sleep", "600"], check=True)
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", self.unit, self.holder], capture_output=True)
+    def start_argv(self, cage):
+        """systemd-run for the stand-in kiosk running `cage` (a shell command)."""
+        kiosk = KG.effective(VIEW, KIOSK_UNIT)
+        service, unit = kiosk["Service"], kiosk["Unit"]
+        (condition,) = service["ExecCondition"]
+        dbnode = os.environ["DISPLAY_DECIDE_DBNODE"]
+        condition = condition.replace(f"+{DBNODE} display-decide",
+                                      f"+{dbnode} display-decide -drm {self.drm} -dir {self.dir}").replace("%i", "card0")
+        properties = [f"ExecCondition={condition}"] + [f"{k}={service[k][-1]}" for k in
+                                                        ("Restart", "RestartSec", "RestartSteps", "RestartMaxDelaySec")]
+        properties.append(f"StartLimitIntervalSec={unit['StartLimitIntervalSec'][-1]}")
+        argv = ["systemd-run", "--user", "--quiet", "--no-block", f"--unit={self.unit}"]
+        return argv + [f"--property={p}" for p in properties] + ["/bin/sh", "-c", cage]
+
+    # cog dies with SIGSEGV (cage exits 139) once its output is gone.
+    def crashing_cage(self):
+        return (f"while grep -qx connected {self.drm}/card0-HDMI-A-1/status; do sleep 0.2; done; "
+                "echo 'cog: no wl_output' >&2; exit 139")
+
+    def connector(self, status):
+        path = self.drm / "card0-HDMI-A-1"
+        path.mkdir(exist_ok=True)
+        (path / "status").write_text(status + "\n")
+        (path / "edid").write_bytes(b"\x00\xff\xff\xff\xff\xff\xff\x00fixture" if status == "connected" else b"")
+
+    def show(self):
+        out = subprocess.run(["systemctl", "--user", "show", self.unit,
+                              "--property=ActiveState,SubState,Result,NRestarts"], capture_output=True, text=True).stdout
+        return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+    def wait(self, predicate, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            state = self.show()
+            if predicate(state):
+                return state
+            time.sleep(0.2)
+        self.fail(f"timed out: {self.show()}")
+
+    def decision(self):
+        return json.loads((self.dir / "decision.json").read_text())
+
+    def test_no_monitor_is_quiet_a_monitor_starts_it_and_its_loss_ends_quietly(self):
+        # No monitor: the condition skips the start. Not failed, no restart.
+        subprocess.run(self.start_argv(self.crashing_cage()), check=True)
+        state = self.wait(lambda s: s.get("Result") == "exec-condition", 20)
+        self.assertEqual((state["ActiveState"], state["NRestarts"]), ("inactive", "0"))
+        self.assertFalse(self.decision()["show"])
+        # A monitor: the next start runs the stand-in.
+        self.connector("connected")
+        subprocess.run(["systemctl", "--user", "start", self.unit], check=True)
+        state = self.wait(lambda s: s.get("SubState") == "running", 20)
+        self.assertEqual(self.decision()["connected"], ["card0-HDMI-A-1"])
+        # The monitor goes: the stand-in dies with 139, systemd restarts it
+        # after RestartSec=, the condition skips that start, and it stays quiet.
+        self.connector("disconnected")
+        state = self.wait(lambda s: s.get("Result") == "exec-condition", 30)
+        self.assertEqual((state["ActiveState"], state["NRestarts"]), ("inactive", "1"))
+        time.sleep(7)
+        self.assertEqual(self.show()["NRestarts"], "1", "a restart loop without a monitor")
+        self.assertFalse(self.decision()["show"])
+
+    def test_a_clean_exit_with_a_monitor_is_restarted_and_without_one_skipped(self):
+        # cog exits cleanly (cage exits 0) after a second. Invariant I-D: with
+        # a monitor connected the kiosk runs, so systemd restarts it.
+        self.connector("connected")
+        subprocess.run(self.start_argv("sleep 1; exit 0"), check=True)
+        state = self.wait(lambda s: s.get("NRestarts", "0") != "0" and s.get("SubState") == "running", 30)
+        self.assertEqual(state["ActiveState"], "active")
+        # The monitor goes: the next restart is skipped by the condition, quietly.
+        self.connector("disconnected")
+        state = self.wait(lambda s: s.get("Result") == "exec-condition", 30)
+        restarts = state["NRestarts"]
+        time.sleep(7)
+        self.assertEqual((self.show()["ActiveState"], self.show()["NRestarts"]), ("inactive", restarts))
+
+    def test_a_clean_exit_without_a_monitor_never_starts(self):
+        subprocess.run(self.start_argv("exit 0"), check=True)
+        state = self.wait(lambda s: s.get("Result") == "exec-condition", 20)
+        time.sleep(7)
+        self.assertEqual((self.show()["ActiveState"], self.show()["NRestarts"]), ("inactive", "0"))
+        self.assertEqual(state["NRestarts"], "0")
+
+    def test_a_hotplug_during_a_reconcile_run_runs_it_again(self):
+        # The udev rule's command for the reconcile oneshot is restart, not
+        # start: a start request for a running oneshot merges into it, so the
+        # event would be lost; a restart runs the step again.
+        rule = list(KG.rule_lines((DISPLAY / "etc/udev/rules.d" / KIOSK_RULE).read_text()))[1]
+        (run,) = [v.split() for k, a, op, v in rule if k == "RUN"]
+        self.assertEqual(run[:3], ["/usr/bin/systemctl", "--no-block", "restart"])
+        log = Path(self.temp.name) / "runs"
+        step = f"echo run >>{log}; sleep 2; echo done >>{log}"
+        oneshot = self.unit.replace("lifecycle-", "reconcile-")
+        holder = self.holder.replace("lifecycle-", "reconcile-")
+        subprocess.run(["systemd-run", "--user", "--quiet", f"--unit={holder}", f"--property=Wants={oneshot}",
+                        "sleep", "600"], check=True)
+        self.addCleanup(subprocess.run, ["systemctl", "--user", "stop", oneshot, holder], capture_output=True)
+        subprocess.run(["systemd-run", "--user", "--quiet", "--no-block", f"--unit={oneshot}", "--property=Type=oneshot",
+                        "/bin/sh", "-c", step], check=True)
+        def runs(expected, seconds=15):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                got = log.read_text().split() if log.exists() else []
+                if got == expected:
+                    return got
+                time.sleep(0.1)
+            return log.read_text().split() if log.exists() else []
+
+        def ask(verb):
+            subprocess.run(["systemctl", "--user", "--no-block", verb, oneshot], check=True)
+
+        self.assertEqual(runs(["run"]), ["run"])
+        # start during a run: merged, nothing runs again.
+        ask("start")
+        self.assertEqual(runs(["run", "done"]), ["run", "done"])
+        time.sleep(1.5)
+        self.assertEqual(runs(["run", "done"], 0), ["run", "done"], "a merged start ran the step again")
+        # restart during a run: the run is ended and the step runs again to its end.
+        ask("start")
+        self.assertEqual(runs(["run", "done", "run"]), ["run", "done", "run"])
+        ask("restart")
+        self.assertEqual(runs(["run", "done", "run", "run", "done"]), ["run", "done", "run", "run", "done"])
 
 
 class StagingTests(unittest.TestCase):
@@ -898,7 +1179,9 @@ class StagingTests(unittest.TestCase):
         self.assertFalse((generated / "grants.allow").exists())
         staged = sorted(str(p.relative_to(generated)) for p in generated.rglob("*") if p.is_file()
                         and not str(p.relative_to(generated)).startswith("usr/share/darkbloom/display/"))
-        self.assertEqual(staged, sorted(["etc/systemd/system/dbnode-display.service",
+        self.assertEqual(staged, sorted(["etc/systemd/system/dbnode-display@.service",
+                                         "etc/systemd/system/dbnode-display-reconcile@.service",
+                                         "etc/systemd/system/run-darkbloom-display\\x2ddiag.mount",
                                          "etc/systemd/system/dbnode.service.d/30-display.conf",
                                          "etc/tmpfiles.d/darkbloom-display.conf",
                                          "etc/udev/rules.d/72-darkbloom-display.rules",

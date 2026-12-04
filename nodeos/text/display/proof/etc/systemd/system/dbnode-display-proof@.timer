@@ -1,0 +1,13 @@
+[Unit]
+# Display proof images only (DARKBLOOM_DISPLAY_PROOF=1). The kiosk for card
+# %i pulls it (dbnode-display@.service.d/40-proof.conf), so it runs from the
+# first start request of that kiosk in this boot, whatever the decision.
+Description=Darkbloom display proof: capture the kiosk's screen on %i every 10 s (proof images only)
+ConditionPathExists=/usr/share/darkbloom/display/index.html
+
+[Timer]
+# Wall-clock steps, so a failed capture (the kiosk not up, or stopped
+# because the monitor went away) never stops the timer.
+OnCalendar=*-*-* *:*:00/10
+AccuracySec=1s
+Unit=dbnode-display-proof@%i.service

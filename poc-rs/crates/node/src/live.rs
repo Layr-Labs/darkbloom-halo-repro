@@ -5,7 +5,7 @@
 use db_wire as wire;
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Where DRM devices are listed.
 pub const DRM_CLASS: &str = "/sys/class/drm";
@@ -25,21 +25,6 @@ const LIVE_TMP: &str = ".live.json.tmp";
 
 fn read_i64(path: &Path) -> Option<i64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-
-/// The first `cardN` whose driver is amdgpu: its name and PCI device.
-fn amdgpu_card(drm: &Path) -> Option<(String, PathBuf)> {
-    let is_card = |name: &str| name.strip_prefix("card").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    let mut cards: Vec<(String, PathBuf)> = std::fs::read_dir(drm)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|e| e.file_name().to_str().filter(|n| is_card(n)).map(|n| (n.to_owned(), e.path().join("device"))))
-        .collect();
-    cards.sort();
-    let amdgpu = |(_, dev): &(String, PathBuf)| {
-        std::fs::read_link(dev.join("driver")).ok().is_some_and(|d| d.file_name().is_some_and(|n| n == "amdgpu"))
-    };
-    cards.into_iter().find(amdgpu)
 }
 
 fn read_word(path: &Path) -> Option<String> {
@@ -67,12 +52,13 @@ fn read_display(drm: &Path, card: &str) -> Option<(bool, bool)> {
     readable.then_some((connected, lit))
 }
 
-/// Reads GPU load, memory and monitor state of the amdgpu card under `drm`
-/// (normally [`DRM_CLASS`]). Memory is VRAM plus GTT, as the Halo has
+/// Reads GPU load, memory and monitor state of the display card under `drm`
+/// (normally [`DRM_CLASS`]; [`crate::display::display_card`], the card the
+/// kiosk decision uses). Memory is VRAM plus GTT, as the Halo has
 /// unified memory. Absent files are left out; `None` when there is no
 /// amdgpu card or it exposes none of them.
 pub fn read_telemetry(drm: &Path) -> Option<wire::Telemetry> {
-    let (card, dev) = amdgpu_card(drm)?;
+    let (card, dev) = crate::display::display_card(drm)?;
     let sum = |a: &str, b: &str| match (read_i64(&dev.join(a)), read_i64(&dev.join(b))) {
         (None, None) => None,
         (x, y) => Some(x.unwrap_or(0).saturating_add(y.unwrap_or(0))),
@@ -175,8 +161,7 @@ pub fn parse_kiosk_state(text: &str) -> Option<KioskState> {
             "ExecMainCode" => state.exit_code = exit_code_name(v.trim()).map(str::to_owned),
             "ExecMainStatus" => status = v.trim().parse::<i64>().ok(),
             "BindsTo" => {
-                state.device =
-                    v.split_whitespace().filter_map(unquote_show_word).find(|u| valid_unit_name(u, ".device", b"\\"));
+                state.device = v.split_whitespace().filter_map(unquote_show_word).find(|u| valid_unit_name(u, ".device", b"\\"));
             }
             _ => {}
         }
@@ -207,9 +192,8 @@ async fn systemctl_show(unit: &str, properties: &str) -> Option<String> {
 pub struct DisplayDevice {
     /// `ActiveState` is `active`.
     pub active: Option<bool>,
-    /// The node's kernel name (`card0`): the last part of `SysFSPath`. The
-    /// kiosk binds the node at `/dev/dri/card0`, so another name means the
-    /// kiosk cannot use it.
+    /// The node's kernel name (`card0`): the last part of `SysFSPath`, the
+    /// instance name of the kiosk unit.
     pub node: Option<String>,
 }
 
@@ -316,6 +300,30 @@ impl FeedStats {
     }
 }
 
+/// The kiosk's restart count for telemetry, monotonic. systemd resets a
+/// unit's `NRestarts` to 0 when a job starts it (measured on systemd 257:
+/// `systemctl start` and `restart` both do), and the display decision's
+/// reconcile step starts and stops the kiosk when the monitor changes. Each
+/// drop of `NRestarts` adds the count before it, so the reported value never
+/// goes down. Restarts between two reports that also span a reset are not
+/// counted.
+#[derive(Debug, Default)]
+pub struct RestartTotal {
+    /// (last `NRestarts` seen, restarts before its last reset).
+    seen: std::sync::Mutex<(i64, i64)>,
+}
+
+impl RestartTotal {
+    /// The total after a report of `n_restarts`.
+    pub fn total(&self, n_restarts: i64) -> i64 {
+        let mut seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (last, base) = *seen;
+        let base = if n_restarts < last { base.saturating_add(last) } else { base };
+        *seen = (n_restarts, base);
+        base.saturating_add(n_restarts)
+    }
+}
+
 /// The kiosk's `live.json`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -387,6 +395,7 @@ fn write_new(tmp: &Path, body: &[u8], dir_meta: &std::fs::Metadata) -> std::io::
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn scratch(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("darkbloom-live-{name}-{}", std::process::id()));
@@ -432,7 +441,10 @@ mod tests {
         .unwrap();
         assert_eq!((looping.active, looping.restarts), (false, 13));
         assert_eq!((looping.exit_code.as_deref(), looping.exit_status), (Some("exited"), Some(159)));
-        assert_eq!((looping.result.as_deref(), looping.substate.as_deref(), looping.device), (Some("exit-code"), Some("auto-restart"), None));
+        assert_eq!(
+            (looping.result.as_deref(), looping.substate.as_deref(), looping.device),
+            (Some("exit-code"), Some("auto-restart"), None)
+        );
         let killed = parse_kiosk_state("ActiveState=failed\nNRestarts=1\nExecMainCode=2\nExecMainStatus=31\nResult=signal").unwrap();
         assert_eq!((killed.exit_code.as_deref(), killed.exit_status, killed.result.as_deref()), (Some("killed"), Some(31), Some("signal")));
         assert_eq!(parse_kiosk_state("ActiveState=active\n"), None, "missing NRestarts");
@@ -494,6 +506,15 @@ mod tests {
     }
 
     #[test]
+    fn the_restart_count_never_goes_down() {
+        let r = RestartTotal::default();
+        assert_eq!([0, 2, 3].map(|n| r.total(n)), [0, 2, 3]);
+        // The reconcile step started the kiosk: NRestarts is 0 again.
+        assert_eq!([0, 1, 1].map(|n| r.total(n)), [3, 4, 4]);
+        assert_eq!([0, 5].map(|n| r.total(n)), [4, 9]);
+    }
+
+    #[test]
     fn feed_stats_count_writes_and_keep_the_last_failure() {
         let stats = FeedStats::default();
         assert_eq!(stats.report(), (0, None));
@@ -515,9 +536,7 @@ mod tests {
 
     #[test]
     fn display_device_names_its_kernel_node() {
-        let d = parse_display_device(
-            "ActiveState=active\nSysFSPath=/sys/devices/pci0000:00/0000:00:08.1/0000:c2:00.0/drm/card0\n",
-        );
+        let d = parse_display_device("ActiveState=active\nSysFSPath=/sys/devices/pci0000:00/0000:00:08.1/0000:c2:00.0/drm/card0\n");
         assert_eq!(d, DisplayDevice { active: Some(true), node: Some("card0".to_owned()) });
         let d = parse_display_device("SysFSPath=/sys/devices/x/drm/card1\nActiveState=inactive\n");
         assert_eq!((d.active, d.node.as_deref()), (Some(false), Some("card1")));
@@ -560,7 +579,10 @@ mod tests {
         std::fs::write(dev.join("gpu_busy_percent"), "n/a\n").unwrap();
         let t = read_telemetry(&drm).unwrap();
         assert_eq!((t.gpu_busy_pct, t.mem_used_bytes, t.mem_total_bytes), (None, Some(100), Some(1000)));
-        assert_eq!(String::from_utf8(wire::marshal(&t).unwrap()).unwrap(), r#"{"type":"telemetry","mem_used_bytes":100,"mem_total_bytes":1000}"#);
+        assert_eq!(
+            String::from_utf8(wire::marshal(&t).unwrap()).unwrap(),
+            r#"{"type":"telemetry","mem_used_bytes":100,"mem_total_bytes":1000}"#
+        );
         std::fs::remove_dir_all(&drm).unwrap();
     }
 

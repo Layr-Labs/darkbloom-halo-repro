@@ -14,7 +14,7 @@ image gets none of these files.
   the release pins. MANIFEST_OUT receives the same bytes for dbrelease, and
   RECORD_JSON the same rows for build-inputs.json. Hashes are taken from the
   bytes written, never from a second read of the source.
-- The kiosk unit, tmpfiles entry and udev rule under PROFILE_DIR/display/etc/
+- The kiosk and reconcile units, tmpfiles entry and udev rule under PROFILE_DIR/display/etc/
   are copied into GENERATED_ROOT/etc/.
 - PROFILE_DIR/display/grants.allow and scripts/kiosk-root.py are copied to
   KIOSK_DIR, the input of the Containerfile's kiosk-root stage, which builds
@@ -42,10 +42,11 @@ import sys
 
 IMAGE_DIR = "/usr/share/darkbloom/display"
 FEED_DIR = "/run/darkbloom/display"
-KIOSK_UNIT = "dbnode-display.service"
-# The kiosk unit's StandardError= file (display/etc/systemd/system/dbnode-display.service).
+# The kiosk unit template; dbnode reports the display card's instance.
+KIOSK_UNIT = "dbnode-display@.service"
+# The kiosk unit's StandardError= file (display/etc/systemd/system/dbnode-display@.service).
 KIOSK_STDERR = "/run/darkbloom/display-diag/kiosk.err"
-# The capture unit's StandardOutput= file (display/proof/etc/systemd/system/dbnode-display-proof.service).
+# The capture unit's StandardOutput= file (display/proof/etc/systemd/system/dbnode-display-proof@.service).
 PROOF_FRAME = "/run/darkbloom/display-proof/frame.png"
 DROP_IN = "etc/systemd/system/dbnode.service.d/30-display.conf"
 KIOSK_INPUTS = {"grants.allow": "display/grants.allow", "kiosk-root.py": "scripts/kiosk-root.py"}

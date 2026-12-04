@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agent;
+pub mod display;
 pub mod live;
 pub mod status;
 

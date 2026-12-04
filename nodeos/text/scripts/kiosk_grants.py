@@ -15,6 +15,8 @@ Rows are tuples; their first field is the kind of grant, as in grants.allow:
   device UNIT NODE PERMS     DeviceAllow=, plus grants systemd adds implicitly
   path UNIT KEY VALUE        a path setting that names a guarded object
   udev FILE ASSIGNMENTS...   a udev rule that can match the DRM card node
+  joins UNIT TARGET          a unit that shares a display unit's namespaces
+  activates UNIT TARGET      a timer, path or socket unit that starts a display unit
   tmpfiles FILE LINE...      a tmpfiles line that names a guarded object
   member USER GROUP          a supplementary group membership
 Rows whose kind starts with "package-" are grants that Debian packages ship in
@@ -23,11 +25,15 @@ the built image; only the image-build check can see them.
 import fnmatch
 import re
 
-KIOSK_UNIT = "dbnode-display.service"
+# Templates, one instance per DRM card (dbnode-display@card0.service); rows
+# name the template.
+KIOSK_UNIT = "dbnode-display@.service"
 # Display proof images only: the screen capture unit.
-CAPTURE_UNIT = "dbnode-display-proof.service"
+CAPTURE_UNIT = "dbnode-display-proof@.service"
+# The display decision's reconcile step: root, started by udev on a hotplug.
+RECONCILE_UNIT = "dbnode-display-reconcile@.service"
 # The display stack's own units and the row kind of each one's grant settings.
-DISPLAY_UNITS = {KIOSK_UNIT: "kiosk", CAPTURE_UNIT: "capture"}
+DISPLAY_UNITS = {KIOSK_UNIT: "kiosk", CAPTURE_UNIT: "capture", RECONCILE_UNIT: "reconcile"}
 UNIT_DIRS = ("etc/systemd/system", "usr/lib/systemd/system")
 RULE_DIRS = ("etc/udev/rules.d", "usr/lib/udev/rules.d")
 TREE = "usr/lib/darkbloom/kiosk-root"
@@ -36,6 +42,7 @@ UNIT_TYPES = ("service", "socket", "mount", "automount", "swap", "target", "path
 # Objects of the display stack. A setting names one if it is the object, is
 # under it, or is one of the parent directories below the top level.
 GUARDED = ("/dev/dri", "/dev/darkbloom-display", "/dev/char", "/run/darkbloom/display", "/run/darkbloom/display-diag",
+           "/run/darkbloom/display-decision",
            "/run/darkbloom/display-proof",
            "/usr/share/darkbloom/display", "/usr/lib/darkbloom/kiosk-root")
 PARENTS = ("/run/darkbloom", "/usr/share/darkbloom", "/usr/lib/darkbloom")
@@ -43,7 +50,7 @@ PARENTS = ("/run/darkbloom", "/usr/share/darkbloom", "/usr/lib/darkbloom")
 DIRECTORY_BASES = {"RuntimeDirectory": "/run", "StateDirectory": "/var/lib", "CacheDirectory": "/var/cache",
                    "LogsDirectory": "/var/log", "ConfigurationDirectory": "/etc"}
 # Present only in kiosk images: a row that names one is expected only there.
-KIOSK_MARKERS = (KIOSK_UNIT, "dbnode-display-proof", "72-darkbloom-display.rules", "darkbloom-display.conf",
+KIOSK_MARKERS = ("dbnode-display", "darkbloom-display\\x2ddiag", "72-darkbloom-display.rules", "darkbloom-display.conf",
                  "darkbloom-display-proof.conf", "dbdisplay", "/run/darkbloom/display-proof",
                  "/dev/darkbloom-display", "/run/darkbloom/display", "/usr/share/darkbloom/display",
                  "/usr/lib/darkbloom/kiosk-root")
@@ -54,21 +61,25 @@ PATH_KEYS = ("ReadWritePaths", "ReadOnlyPaths", "InaccessiblePaths", "ExecPaths"
              "ListenFIFO", "ListenSpecial", "PathExists", "PathChanged", "PathModified", "DirectoryNotEmpty",
              "StandardInput", "StandardOutput", "StandardError")
 UDEV_GRANT_KEYS = ("OWNER", "GROUP", "MODE", "TAG", "SYMLINK", "RUN", "SECLABEL")
+# Device properties that act like a grant: SYSTEMD_WANTS makes the device's
+# unit start the named units.
+UDEV_GRANT_ENV = ("{SYSTEMD_WANTS}",)
 CARD_NAMES = tuple(f"card{n}" for n in range(256))
 
 # The display units. Identity (User=, Group=, SupplementaryGroups=) and
 # devices are rows of their own; every other key must be a grant key, a fixed
 # confinement setting or a neutral setting, or the check fails.
-GRANT_KEYS = ("SystemCallFilter", "PrivateTmp", "StandardInput", "StandardOutput", "StandardError", "DynamicUser", "CapabilityBoundingSet", "AmbientCapabilities", "RootDirectory", "RootImage",
+GRANT_KEYS = ("SystemCallFilter", "ExecCondition", "RootDirectoryStartOnly", "PrivateTmp", "StandardInput", "StandardOutput", "StandardError", "DynamicUser", "CapabilityBoundingSet", "AmbientCapabilities", "RootDirectory", "RootImage",
               "MountImages", "BindPaths", "BindReadOnlyPaths", "ReadWritePaths", "TemporaryFileSystem", "ExecPaths",
               "RestrictAddressFamilies", "RuntimeDirectory", "StateDirectory", "CacheDirectory", "LogsDirectory",
               "ConfigurationDirectory", "LoadCredential", "ImportCredential", "SetCredential",
               "NetworkNamespacePath", "IPCNamespacePath", "IPAddressAllow")
 # Settings where a later assignment replaces an earlier one (a drop-in's wins).
 SCALAR_KEYS = ("PrivateTmp", "StandardInput", "StandardOutput", "StandardError", "DynamicUser", "RootDirectory",
-               "RootImage", "NetworkNamespacePath", "IPCNamespacePath")
+               "RootDirectoryStartOnly", "RootImage", "NetworkNamespacePath", "IPCNamespacePath")
 # Settings whose values are kept whole (a value's meaning depends on all its words).
-WHOLE_VALUE_KEYS = ("SystemCallFilter",)
+# ExecCondition= is a command line: a `+` one runs as root outside the sandbox.
+WHOLE_VALUE_KEYS = ("SystemCallFilter", "ExecCondition")
 FIXED = {
     "NoNewPrivileges": ["yes"], "ProtectSystem": ["strict"], "ProtectHome": ["yes"],
     "PrivateDevices": ["yes"], "DevicePolicy": ["strict"], "PrivateNetwork": ["yes"], "PrivateIPC": ["yes"],
@@ -80,8 +91,23 @@ FIXED = {
     "KillMode": ["control-group"], "UMask": ["0077"],
     "LimitCORE": ["0"],
 }
+# The reconcile unit runs as root: every key is fixed or a grant, its command
+# included (an `ExecStart reconcile` row).
+RECONCILE_FIXED = {
+    "Type": ["oneshot"], "KillMode": ["control-group"], "UMask": ["0077"], "LimitCORE": ["0"],
+    "NoNewPrivileges": ["yes"], "ProtectSystem": ["strict"], "ProtectHome": ["yes"],
+    "PrivateDevices": ["yes"], "DevicePolicy": ["closed"], "PrivateNetwork": ["yes"], "IPAddressDeny": ["any"],
+    "PrivateIPC": ["yes"], "ProtectKernelTunables": ["yes"], "ProtectKernelModules": ["yes"],
+    "ProtectKernelLogs": ["yes"], "ProtectControlGroups": ["strict"], "ProtectHostname": ["yes"],
+    "ProtectProc": ["invisible"], "ProcSubset": ["pid"], "LockPersonality": ["yes"],
+    "MemoryDenyWriteExecute": ["yes"], "RestrictRealtime": ["yes"], "RestrictSUIDSGID": ["yes"],
+    "RestrictNamespaces": ["yes"], "SystemCallArchitectures": ["native"],
+}
+RECONCILE_NEUTRAL = {"TimeoutStartSec"}
+# Per row kind: the fixed settings, the neutral ones, and grant keys beyond GRANT_KEYS.
+KIND_RULES = {"kiosk": None, "capture": None, "reconcile": (RECONCILE_FIXED, RECONCILE_NEUTRAL, ("ExecStart",))}
 NEUTRAL = {"User", "Group", "SupplementaryGroups", "Environment", "UnsetEnvironment", "ExecStart", "Restart",
-           "RestartSec", "TimeoutStopSec", "TimeoutStartSec", "Type", "Nice", "CPUWeight", "MemoryMax", "DeviceAllow"}
+           "RestartSec", "RestartSteps", "RestartMaxDelaySec", "TimeoutStopSec", "TimeoutStartSec", "Type", "Nice", "CPUWeight", "MemoryMax", "DeviceAllow"}
 
 
 # --- systemd units ------------------------------------------------------
@@ -194,7 +220,8 @@ def covers_card(spec):
         return fnmatch.fnmatchcase("drm", spec[5:])
     if spec.startswith("/dev/char/226:"):
         return spec[len("/dev/char/226:"):].isdigit() and int(spec[len("/dev/char/226:"):]) < 128
-    return spec == "/dev/darkbloom-display" or spec.startswith("/dev/dri/card") or spec == "/dev/dri"
+    # /dev/dri/%i: a unit instanced by the card's kernel name (dbnode-display@card0.service).
+    return spec == "/dev/darkbloom-display" or spec.startswith(("/dev/dri/card", "/dev/dri/%")) or spec == "/dev/dri"
 
 
 def names_guarded(value, base=None):
@@ -213,14 +240,23 @@ def identity_row(name, s):
     return ("identity", name, last(s.get("User", []), "-"), last(s.get("Group", []), "-"), supplementary)
 
 
+def kind_rules(kind):
+    """(fixed, neutral, grant keys) for a display unit's row kind."""
+    rules = KIND_RULES.get(kind)
+    if rules is None:
+        return FIXED, NEUTRAL, GRANT_KEYS
+    fixed, neutral, extra = rules
+    return fixed, neutral, GRANT_KEYS + extra
+
+
 def kiosk_rows(s, kind="kiosk"):
     """The grant settings of a display unit, as rows of `kind`."""
     rows = set()
-    for key in GRANT_KEYS:
+    for key in kind_rules(kind)[2]:
         if key in s:
             if key in SCALAR_KEYS:
                 tokens = s[key][-1:]
-            elif key in WHOLE_VALUE_KEYS:
+            elif key in WHOLE_VALUE_KEYS or key == "ExecStart":
                 tokens = list(s[key])
             else:
                 tokens = [t for v in s[key] for t in v.split()]
@@ -229,20 +265,26 @@ def kiosk_rows(s, kind="kiosk"):
 
 
 def kiosk_errors(s, name=KIOSK_UNIT):
-    errors = [f"{name}: unreviewed directive {k}" for k in sorted(set(s) - set(GRANT_KEYS) - set(FIXED) - NEUTRAL)]
-    errors += [f"{name}: {k} is {s.get(k)}, must be {v}" for k, v in FIXED.items() if s.get(k) != v]
+    fixed, neutral, grants = kind_rules(DISPLAY_UNITS.get(name, "kiosk"))
+    errors = [f"{name}: unreviewed directive {k}" for k in sorted(set(s) - set(grants) - set(fixed) - neutral)]
+    errors += [f"{name}: {k} is {s.get(k)}, must be {v}" for k, v in fixed.items() if s.get(k) != v]
     return errors
+
+
+def template(name):
+    """A unit instance name as its template (dbnode-display@%i.service -> dbnode-display@.service)."""
+    return re.sub(r"@[^.@]*\.", "@.", name, count=1)
 
 
 def link_rows(name, unit, s):
     """A unit that shares a display unit's namespaces, or that starts one."""
     rows = set()
-    for target in (w for v in unit.get("Unit", {}).get("JoinsNamespaceOf", []) for w in v.split()):
+    for target in (template(w) for v in unit.get("Unit", {}).get("JoinsNamespaceOf", []) for w in v.split()):
         if name in DISPLAY_UNITS or target in DISPLAY_UNITS:
             rows.add(("joins", name, target))
     stem, _, kind = name.rpartition(".")
     if kind in ("timer", "path", "socket"):
-        target = last(s.get("Unit", []), f"{stem}.service")
+        target = template(last(s.get("Unit", []), f"{stem}.service"))
         if target in DISPLAY_UNITS:
             rows.add(("activates", name, target))
     return rows
@@ -342,7 +384,8 @@ def card_rules(text):
         verdict = card_verdict(tokens)
         if verdict is False:
             continue
-        assigns = sorted(f'{k}{a}{op}"{v}"' for k, a, op, v in tokens if op not in ("==", "!=") and k in UDEV_GRANT_KEYS)
+        assigns = sorted(f'{k}{a}{op}"{v}"' for k, a, op, v in tokens if op not in ("==", "!=")
+                         and (k in UDEV_GRANT_KEYS or (k == "ENV" and a in UDEV_GRANT_ENV)))
         if assigns:
             found.append(assigns)
         gotos = [v for k, a, op, v in tokens if k == "GOTO"]
