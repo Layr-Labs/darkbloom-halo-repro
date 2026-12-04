@@ -76,10 +76,12 @@ prepare)
     [[ $TEXT_CONTEXT_SIZE =~ ^[0-9]+$ && $TEXT_CONTEXT_SIZE -ge 2048 && $TEXT_CONTEXT_SIZE -le 65536 ]] || die 'Invalid text context size'
     [[ $TEXT_GPU_LAYERS =~ ^[0-9]+$ && $TEXT_GPU_LAYERS -le 999 ]] || die 'Invalid GPU layer count'
     [[ $TEXT_THREADS =~ ^[0-9]+$ && $TEXT_THREADS -ge 1 && $TEXT_THREADS -le 128 ]] || die 'Invalid thread count'
-    [[ $RETURN_AFTER =~ ^([0-9]{1,3})min$ ]] || die 'Return interval must be 5..120min'
-    return_minutes=$((10#${BASH_REMATCH[1]}))
-    (( return_minutes >= 5 && return_minutes <= 120 )) || die 'Return interval must be 5..120min'
-    RETURN_AFTER=${return_minutes}min
+    if [[ $RETURN_AFTER != never ]]; then
+        [[ $RETURN_AFTER =~ ^([0-9]{1,3})min$ ]] || die 'Return interval must be 5..120min or never'
+        return_minutes=$((10#${BASH_REMATCH[1]}))
+        (( return_minutes >= 5 && return_minutes <= 120 )) || die 'Return interval must be 5..120min or never'
+        RETURN_AFTER=${return_minutes}min
+    fi
     actual_model=$(sha256sum "$TEXT_MODEL" | cut -d' ' -f1)
     if [[ -n ${TEXT_MODEL_SHA256:-} ]]; then [[ ${TEXT_MODEL_SHA256,,} == "$actual_model" ]] || die 'Model SHA-256 differs from supplied pin'; fi
     LLAMA_VERSION=$(dpkg-query -W -f='${Version}' llama.cpp-tools)
@@ -201,8 +203,9 @@ EOF
     else
         printf 'null\n' >"$OUT/display-assets.json"
     fi
-    mkdir -p "$B/generated/etc/systemd/system/nodeos-return.timer.d"
-    printf '[Timer]\nOnBootSec=\nOnBootSec=%s\n' "$RETURN_AFTER" >"$B/generated/etc/systemd/system/nodeos-return.timer.d/after.conf"
+    # A time sets the return timer's OnBootSec; never masks the timer (the
+    # calibration boot's OnSuccess=nodeos-return.service still returns).
+    [[ $(python3 -I "$PROFILE/scripts/stage-return-timer.py" "$RETURN_AFTER" "$B/generated") == "$RETURN_AFTER" ]] || die 'Return timer staging failed'
     printf 'NODEOS_PROFILE=text-uki\nNODEOS_KERNEL=%s\nNODEOS_MODEL_ID=%s\n' "$KVER" "$TEXT_MODEL_ID" >"$B/generated/etc/darkbloom-nodeos-release"
     # COPY preserves directory attributes. Public ancestors must remain
     # traversable by the service users; secrets keep their restrictive modes.
@@ -231,7 +234,9 @@ rootfs)
     [[ $DISPLAY_KIOSK == 0 || $DISPLAY_KIOSK == 1 ]] || die 'Invalid prepared display mode'
     DISPLAY_PROOF=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("display_proof",0))' "$OUT/build-inputs.json")
     [[ $DISPLAY_PROOF == 0 || ( $DISPLAY_PROOF == 1 && $DISPLAY_KIOSK == 1 ) ]] || die 'Invalid prepared display proof mode'
-    podman build -t "$ROOTFS" --build-arg LLAMA_VERSION="$LLAMA_VERSION" --build-arg GGML_VERSION="$GGML_VERSION" --build-arg MICROCODE_VERSION="$MICROCODE_VERSION" --build-arg SYSTEMD_CORE_SHA256="$SYSTEMD_CORE_SHA256" --build-arg SYSTEMD_EXECUTOR_SHA256="$SYSTEMD_EXECUTOR_SHA256" --build-arg WIFI_MODE="$WIFI_MODE" --build-arg DISPLAY_KIOSK="$DISPLAY_KIOSK" --build-arg DISPLAY_PROOF="$DISPLAY_PROOF" -f "$PROFILE/Containerfile" "$WORK"
+    RETURN_TIMER=1
+    [[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["return_after"])' "$OUT/build-inputs.json") != never ]] || RETURN_TIMER=0
+    podman build -t "$ROOTFS" --build-arg RETURN_TIMER="$RETURN_TIMER"--build-arg LLAMA_VERSION="$LLAMA_VERSION" --build-arg GGML_VERSION="$GGML_VERSION" --build-arg MICROCODE_VERSION="$MICROCODE_VERSION" --build-arg SYSTEMD_CORE_SHA256="$SYSTEMD_CORE_SHA256" --build-arg SYSTEMD_EXECUTOR_SHA256="$SYSTEMD_EXECUTOR_SHA256" --build-arg WIFI_MODE="$WIFI_MODE" --build-arg DISPLAY_KIOSK="$DISPLAY_KIOSK" --build-arg DISPLAY_PROOF="$DISPLAY_PROOF" -f "$PROFILE/Containerfile" "$WORK"
     podman run --rm --network=none --user=dbnode "$ROOTFS" /bin/sh -eu -c '
         test -x /usr/lib/darkbloom/dbnode
         test -r /usr/share/darkbloom/coordinator-ca.pem
@@ -246,6 +251,19 @@ rootfs)
         test -r /usr/share/darkbloom/agent.env
         test -r /usr/lib/darkbloom/engine/check-network.py
     '
+    if [[ $RETURN_TIMER == 1 ]]; then
+        podman run --rm --network=none "$ROOTFS" /bin/sh -eu -c '
+            test -f /etc/systemd/system/nodeos-return.timer
+            test -L /etc/systemd/system/timers.target.wants/nodeos-return.timer
+        '
+    else
+        podman run --rm --network=none "$ROOTFS" /bin/sh -eu -c '
+            test "$(readlink /etc/systemd/system/nodeos-return.timer)" = /dev/null
+            test ! -e /etc/systemd/system/timers.target.wants/nodeos-return.timer
+            test ! -e /etc/systemd/system/nodeos-return.timer.d
+            test -f /etc/systemd/system/nodeos-return.service
+        '
+    fi
     if [[ $DISPLAY_KIOSK == 1 ]]; then
         podman run --rm --network=none --user=dbdisplay "$ROOTFS" /bin/sh -eu -c '
             test -r /usr/share/darkbloom/display/index.html

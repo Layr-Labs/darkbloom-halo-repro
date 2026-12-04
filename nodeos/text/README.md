@@ -198,8 +198,13 @@ The runbook sets `NODEOS_TEXT_WORK` to a private absolute directory. Read
 outputs in its `out/` subdirectory. The default is ignored
 `nodeos/text/.work/out/`. The builder hashes the entire model.
 If supplied, `TEXT_MODEL_SHA256` must match. `RETURN_AFTER` accepts 5–120 minutes
-and defaults to 25 minutes. The text workflow uses greedy generation without
-prompt caching and accepts a generated-token limit of 1–1024.
+and defaults to 25 minutes. With `RETURN_AFTER=never` the image has no return
+timer: `nodeos-return.timer` is masked and not enabled, and Node OS runs until
+it is rebooted or powered off. `BootNext` is one-shot, so the next boot is the
+factory OS. The offline calibration boot still returns through
+`nodeos-return.service`. `build-inputs.json` records the value.
+The text workflow uses greedy generation without prompt caching and accepts a
+generated-token limit of 1–1024.
 
 Use [runbook step 3](../../RUNBOOK.md#3-sign-install-and-take-a-calibration-capture)
 to sign and install. The signer produces `signed.efi`, `signed.efi.sha256` and
