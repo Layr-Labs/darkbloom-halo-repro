@@ -1,14 +1,14 @@
 [Unit]
 # Display proof images only (DARKBLOOM_DISPLAY_PROOF=1). One capture of what
-# the kiosk shows; dbnode-display-proof.timer starts it every 10 s.
-Description=Darkbloom display proof: capture the kiosk's screen (proof images only)
+# the kiosk on card %i shows; dbnode-display-proof@%i.timer starts it every 10 s.
+Description=Darkbloom display proof: capture the kiosk's screen on %i (proof images only)
 ConditionPathExists=/usr/share/darkbloom/display/index.html
 # Join the kiosk's /tmp (its XDG_RUNTIME_DIR, where cage's wayland-0 socket
 # is) and its empty network and IPC namespaces. systemd shares a private /tmp
 # only between units with PrivateTmp=yes, never "disconnected"
 # (systemd.exec(5)); the proof drop-in 40-proof.conf sets the kiosk's.
-JoinsNamespaceOf=dbnode-display.service
-After=dbnode-display.service
+JoinsNamespaceOf=dbnode-display@%i.service
+After=dbnode-display@%i.service
 
 [Service]
 # Every grant below is listed in display/grants.allow (proof lines).

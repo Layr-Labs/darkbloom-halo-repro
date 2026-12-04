@@ -6,7 +6,7 @@ ARG BASE=docker.io/library/debian:trixie
 # display/grants.allow (cage, cog and their libraries; no seatd, no Xwayland,
 # no shell) into /out/usr/lib/darkbloom/kiosk-root and checks the tree (see
 # scripts/kiosk-root.py). The final stage copies /out into the measured image;
-# dbnode-display.service uses the tree as RootDirectory=. Without the page,
+# dbnode-display@.service uses the tree as RootDirectory=. Without the page,
 # /out stays empty and the stage installs nothing. A display proof image
 # (DARKBLOOM_DISPLAY_PROOF) adds grim, the screen capture tool, to the tree.
 FROM ${BASE} AS kiosk-root
@@ -169,7 +169,10 @@ RUN chmod -R go-w /usr/share/darkbloom /usr/lib/darkbloom /etc/systemd /etc/sysc
  && test -z "$(dpkg-query -W -f='${Package}\n' cage cog seatd libseat1 xwayland 2>/dev/null)" \
  && if test "$DISPLAY_KIOSK" = 1; then \
       test "$(id -nG dbdisplay)" = dbdisplay \
-      && test -s /etc/systemd/system/dbnode-display.service \
+      && test -s /etc/systemd/system/dbnode-display@.service \
+      && test -s /etc/systemd/system/dbnode-display-reconcile@.service \
+      && test -s '/etc/systemd/system/run-darkbloom-display\x2ddiag.mount' \
+      && systemctl enable 'run-darkbloom-display\x2ddiag.mount' \
       && test -s /etc/systemd/system/dbnode.service.d/30-display.conf \
       && test -s /etc/tmpfiles.d/darkbloom-display.conf && test -s /etc/udev/rules.d/72-darkbloom-display.rules \
       && grep -qx "dbdisplay:x:$(id -u dbdisplay):$(id -g dbdisplay)::/nonexistent:/usr/sbin/nologin" /usr/lib/darkbloom/kiosk-root/etc/passwd \
@@ -177,28 +180,27 @@ RUN chmod -R go-w /usr/share/darkbloom /usr/lib/darkbloom /etc/systemd /etc/sysc
       && sha256sum -c --quiet /usr/share/darkbloom/display-assets.sha256 \
       && test "$(find /usr/share/darkbloom/display -type f | wc -l)" = "$(grep -c '  /usr/share/darkbloom/display/' /usr/share/darkbloom/display-assets.sha256)" \
       && test -z "$(find /usr/share/darkbloom/display ! -type f ! -type d -print -quit)" \
-      && systemctl enable dbnode-display.service \
       && if test "$DISPLAY_PROOF" = 1; then \
            test -x /usr/lib/darkbloom/kiosk-root/usr/bin/grim \
-           && for path in /etc/systemd/system/dbnode-display-proof.service /etc/systemd/system/dbnode-display-proof.timer \
-                /etc/systemd/system/dbnode-display.service.d/40-proof.conf /etc/tmpfiles.d/darkbloom-display-proof.conf; do \
-                grep -q "  $path\$" /usr/share/darkbloom/display-assets.sha256 || exit 1; done \
-           && systemctl enable dbnode-display-proof.timer; \
+           && for path in /etc/systemd/system/dbnode-display-proof@.service /etc/systemd/system/dbnode-display-proof@.timer \
+                /etc/systemd/system/dbnode-display@.service.d/40-proof.conf /etc/tmpfiles.d/darkbloom-display-proof.conf; do \
+                grep -q "  $path\$" /usr/share/darkbloom/display-assets.sha256 || exit 1; done; \
          else \
            test "$DISPLAY_PROOF" = 0 && test ! -e /usr/lib/darkbloom/kiosk-root/usr/bin/grim \
            && test -z "$(grep -v '  /usr/share/darkbloom/display/' /usr/share/darkbloom/display-assets.sha256)" \
-           && for path in /etc/systemd/system/dbnode-display-proof.service /etc/systemd/system/dbnode-display-proof.timer \
-                /etc/systemd/system/dbnode-display.service.d/40-proof.conf /etc/tmpfiles.d/darkbloom-display-proof.conf; do \
+           && for path in /etc/systemd/system/dbnode-display-proof@.service /etc/systemd/system/dbnode-display-proof@.timer \
+                /etc/systemd/system/dbnode-display@.service.d/40-proof.conf /etc/tmpfiles.d/darkbloom-display-proof.conf; do \
                 test ! -e "$path" || exit 1; done; \
          fi; \
     else \
       test "$DISPLAY_PROOF" = 0 \
       && ! getent passwd dbdisplay >/dev/null && ! getent group dbdisplay >/dev/null \
       && for path in /usr/share/darkbloom/display /usr/share/darkbloom/display-assets.sha256 \
-           /usr/lib/darkbloom/kiosk-root /etc/systemd/system/dbnode-display.service \
+           /usr/lib/darkbloom/kiosk-root /etc/systemd/system/dbnode-display@.service \
+           /etc/systemd/system/dbnode-display-reconcile@.service '/etc/systemd/system/run-darkbloom-display\x2ddiag.mount' \
            /etc/systemd/system/dbnode.service.d/30-display.conf /etc/tmpfiles.d/darkbloom-display.conf \
            /etc/udev/rules.d/72-darkbloom-display.rules /usr/bin/cage /usr/bin/cog /usr/sbin/seatd \
-           /etc/systemd/system/dbnode-display-proof.service /etc/systemd/system/dbnode-display-proof.timer \
+           /etc/systemd/system/dbnode-display-proof@.service /etc/systemd/system/dbnode-display-proof@.timer \
            /etc/tmpfiles.d/darkbloom-display-proof.conf /usr/bin/grim; do \
            test ! -e "$path" || exit 1; done; \
     fi \

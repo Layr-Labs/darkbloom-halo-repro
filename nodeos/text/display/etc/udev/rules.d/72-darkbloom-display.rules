@@ -1,7 +1,7 @@
-# Kiosk images only. The amdgpu display (primary) node: one stable name, and
-# only the kiosk user may open it. Nothing else in the image is granted it:
-# the engine holds only its render node and /dev/kfd, and no user is in the
-# video group.
+# Kiosk images only. The amdgpu display (primary) node: only the kiosk user
+# may open it, and the card's own device starts and follows the kiosk.
+# Nothing else in the image is granted it: the engine holds only its render
+# node and /dev/kfd, and no user is in the video group.
 # - The file sorts after 70-uaccess.rules and 71-seat.rules and before
 #   73-seat-late.rules. TAG= (assign) clears every tag the node has so far,
 #   sticky ones included, and leaves only "systemd". So the uaccess tag that
@@ -12,5 +12,16 @@
 #   tags of 71-seat.rules go too; Node OS has no login seat.
 # - := makes owner and mode final; MODE 0600 leaves the default group (video,
 #   50-udev-default.rules) with no access.
-# - TAG "systemd" gives dbnode-display.service a device unit to bind to.
-ACTION!="remove", SUBSYSTEM=="drm", ENV{DEVTYPE}=="drm_minor", KERNEL=="card[0-9]*", DRIVERS=="amdgpu", OWNER:="dbdisplay", MODE:="0600", TAG="systemd", SYMLINK+="darkbloom-display"
+# - TAG "systemd" gives the card a device unit, dev-dri-<card>.device, and
+#   SYSTEMD_WANTS makes that device pull the kiosk for the card under its
+#   kernel name (dbnode-display@card0.service) when it appears, at boot or
+#   later. The property is the same on change events, so systemd never sees
+#   it as new and never starts the kiosk from a change event; the kiosk's
+#   ExecCondition= decides whether it starts.
+# - A connector hotplug (a change event with HOTPLUG=1 on the card) restarts
+#   the reconcile oneshot, which starts, stops or restarts the kiosk. restart,
+#   not start: a start would merge into a running step and the event would be
+#   lost; a restart runs the step again from the latest connectors.
+#   --no-block: udev only queues the job; the step runs outside udev's event.
+ACTION!="remove", SUBSYSTEM=="drm", ENV{DEVTYPE}=="drm_minor", KERNEL=="card[0-9]*", DRIVERS=="amdgpu", OWNER:="dbdisplay", MODE:="0600", TAG="systemd", ENV{SYSTEMD_WANTS}+="dbnode-display@%k.service"
+ACTION=="change", ENV{HOTPLUG}=="1", SUBSYSTEM=="drm", ENV{DEVTYPE}=="drm_minor", KERNEL=="card[0-9]*", DRIVERS=="amdgpu", RUN+="/usr/bin/systemctl --no-block restart dbnode-display-reconcile@%k.service"

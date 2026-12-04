@@ -6,6 +6,13 @@
 //! dbnode identity  -tpm /dev/tpmrm0          (needs root or the tss group on a real TPM)
 //! ```
 //!
+//! Kiosk images, root-side (the booth display decision, `db_node::display`):
+//!
+//! ```text
+//! dbnode display-decide check CARD       (the kiosk unit's ExecCondition: exit 0 start, 1 skip)
+//! dbnode display-decide reconcile CARD   (after a connector hotplug: start, stop or restart the kiosk)
+//! ```
+//!
 //! Development-only (swtpm; refuses a hardware TPM):
 //!
 //! ```text
@@ -35,7 +42,7 @@ fn main() {
     db_tls::install_default_provider();
     let args = cli_args();
     let Some((cmd, rest)) = args.split_first() else {
-        fail("usage: dbnode run|identity|devca|provision|simboot [flags]");
+        fail("usage: dbnode run|identity|display-decide|devca|provision|simboot [flags]");
     };
     match cmd.as_str() {
         "run" => run(rest),
@@ -58,7 +65,35 @@ fn main() {
             println!("dev EK certificate and ICA written to NV 0x01C0000A / 0x01C00100");
         }
         "simboot" => simulate(rest),
+        "display-decide" => display_decide(rest),
         other => fail(format!("unknown command {other:?}")),
+    }
+}
+
+/// `display-decide check|reconcile CARD`. Every outcome other than "start
+/// the kiosk" exits 1, usage errors included: as `ExecCondition=` that skips
+/// the kiosk quietly (255 would fail the unit).
+fn display_decide(args: &[String]) {
+    use db_node::display;
+    let mut fs = FlagSet::new("display-decide");
+    fs.string("drm", db_node::live::DRM_CLASS, "DRM class directory (a fake tree in tests)")
+        .string("dir", display::DECISION_DIR, "directory of the decision file")
+        .string("unit", display::KIOSK_TEMPLATE, "kiosk unit template");
+    let usage = "usage: dbnode display-decide [-drm DIR] [-dir DIR] check|reconcile CARD";
+    if fs.parse(args).is_err() {
+        die(TOOL, usage);
+    }
+    let (drm, dir, unit) = (PathBuf::from(fs.str("drm")), PathBuf::from(fs.str("dir")), fs.str("unit"));
+    let [verb, card] = fs.args() else { die(TOOL, usage) };
+    if !display::card_name(card) {
+        die(TOOL, format!("{card:?} is not a DRM card name"));
+    }
+    let mut clock = display::SystemClock;
+    let mut env = display::Env { drm: &drm, dir: &dir, clock: &mut clock, any_owner: false };
+    match verb.as_str() {
+        "check" => std::process::exit(if display::check(&mut env, card) { 0 } else { 1 }),
+        "reconcile" => display::reconcile(&mut env, &mut display::Systemctl, &unit, card),
+        _ => die(TOOL, usage),
     }
 }
 
