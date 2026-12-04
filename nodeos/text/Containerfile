@@ -41,6 +41,9 @@ ARG SYSTEMD_VERSION=257.13-1~deb13u1
 ARG WIFI_MODE=embedded
 ARG DISPLAY_KIOSK=0
 ARG DISPLAY_PROOF=0
+# 1: enable the return timer (build.sh's RETURN_AFTER time); 0: RETURN_AFTER=never, the
+# timer is masked by build/generated and stays disabled.
+ARG RETURN_TIMER=1
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY build/apt/ /etc/apt/sources.list.d/
@@ -204,7 +207,12 @@ RUN chmod -R go-w /usr/share/darkbloom /usr/lib/darkbloom /etc/systemd /etc/sysc
     fi \
  && mkdir -p /usr/share/darkbloom/models \
  && systemctl enable dbnode.service dbnode-engine.service NetworkManager.service NetworkManager-wait-online.service \
-      nftables.service nodeos-return.timer \
+      nftables.service \
+ && case "$RETURN_TIMER" in \
+      1) systemctl enable nodeos-return.timer ;; \
+      0) test "$(readlink /etc/systemd/system/nodeos-return.timer)" = /dev/null ;; \
+      *) exit 1 ;; \
+    esac \
  && systemctl mask getty@.service serial-getty@.service autovt@.service console-getty.service \
       container-getty@.service debug-shell.service systemd-firstboot.service ssh.service sshd.service \
       ssh.socket nodeos-devlog.service tailscaled.service \

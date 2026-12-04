@@ -203,8 +203,28 @@ class GrantsTests(unittest.TestCase):
 
     def test_every_unit_type_and_drop_in_is_read(self):
         names = KG.unit_names(VIEW)
-        self.assertIn("nodeos-return.timer", names)
         self.assertIn("dbnode.service", names)
+        # The return timer is staged by build.sh's RETURN_AFTER: a time keeps it
+        # with its OnBootSec drop-in; never masks it, and its service stays.
+        stage = load("stage_return_timer", SCRIPTS / "stage-return-timer.py")
+        with tempfile.TemporaryDirectory(prefix="return-timer-") as tmp:
+            for value, staged in (("25min", "25min"), ("007min", "7min"), ("120min", "120min"), ("never", "never")):
+                generated = Path(tmp) / value
+                self.assertEqual(stage.stage(value, generated), staged)
+                view = SourceView(VIEW.roots + [generated])
+                names = KG.unit_names(view)
+                self.assertIn("nodeos-return.service", names)
+                if value == "never":
+                    self.assertNotIn("nodeos-return.timer", names)
+                    self.assertEqual(os.readlink(generated / "etc/systemd/system/nodeos-return.timer"), "/dev/null")
+                    self.assertFalse((generated / "etc/systemd/system/nodeos-return.timer.d").exists())
+                else:
+                    self.assertIn("nodeos-return.timer", names)
+                    self.assertIn(f"OnBootSec={staged}\n",
+                                  view.read("etc/systemd/system/nodeos-return.timer.d/after.conf"))
+            for value in ("4min", "121min", "0min", "25", "25m", "forever", "never ", ""):
+                with self.assertRaises(ValueError, msg=value):
+                    stage.stage(value, Path(tmp) / "rejected")
         view = DictView({
             "etc/systemd/system/a.socket": "[Socket]\nDeviceAllow=char-drm rw\n",
             "etc/systemd/system/b.mount": "[Mount]\nWhat=/dev/dri/card0\nWhere=/mnt/x\n",
