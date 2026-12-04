@@ -236,7 +236,7 @@ rootfs)
     [[ $DISPLAY_PROOF == 0 || ( $DISPLAY_PROOF == 1 && $DISPLAY_KIOSK == 1 ) ]] || die 'Invalid prepared display proof mode'
     RETURN_TIMER=1
     [[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["return_after"])' "$OUT/build-inputs.json") != never ]] || RETURN_TIMER=0
-    podman build -t "$ROOTFS" --build-arg RETURN_TIMER="$RETURN_TIMER"--build-arg LLAMA_VERSION="$LLAMA_VERSION" --build-arg GGML_VERSION="$GGML_VERSION" --build-arg MICROCODE_VERSION="$MICROCODE_VERSION" --build-arg SYSTEMD_CORE_SHA256="$SYSTEMD_CORE_SHA256" --build-arg SYSTEMD_EXECUTOR_SHA256="$SYSTEMD_EXECUTOR_SHA256" --build-arg WIFI_MODE="$WIFI_MODE" --build-arg DISPLAY_KIOSK="$DISPLAY_KIOSK" --build-arg DISPLAY_PROOF="$DISPLAY_PROOF" -f "$PROFILE/Containerfile" "$WORK"
+    podman build -t "$ROOTFS" --build-arg RETURN_TIMER="$RETURN_TIMER" --build-arg LLAMA_VERSION="$LLAMA_VERSION" --build-arg GGML_VERSION="$GGML_VERSION" --build-arg MICROCODE_VERSION="$MICROCODE_VERSION" --build-arg SYSTEMD_CORE_SHA256="$SYSTEMD_CORE_SHA256" --build-arg SYSTEMD_EXECUTOR_SHA256="$SYSTEMD_EXECUTOR_SHA256" --build-arg WIFI_MODE="$WIFI_MODE" --build-arg DISPLAY_KIOSK="$DISPLAY_KIOSK" --build-arg DISPLAY_PROOF="$DISPLAY_PROOF" -f "$PROFILE/Containerfile" "$WORK"
     podman run --rm --network=none --user=dbnode "$ROOTFS" /bin/sh -eu -c '
         test -x /usr/lib/darkbloom/dbnode
         test -r /usr/share/darkbloom/coordinator-ca.pem
