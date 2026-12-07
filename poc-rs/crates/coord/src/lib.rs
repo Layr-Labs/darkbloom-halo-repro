@@ -140,7 +140,9 @@ pub(crate) const MAX_SUBMIT_BYTES: usize = MAX_SEALED_REQUEST * 4 / 3 + (64 << 1
 /// All retained ciphertext.
 pub(crate) const MAX_STORED_RESULT_BYTES: i64 = 4 << 30;
 pub(crate) const MAX_LEDGER: usize = 10_000;
-pub(crate) const MAX_JOBS_PER_CONSUMER: usize = 16;
+/// Unfinished (queued or running) jobs one consumer key may hold; more are
+/// refused with 429. Consumers such as `dbchat` size their concurrency by it.
+pub const MAX_JOBS_PER_CONSUMER: usize = 16;
 pub(crate) const MAX_JOBS_TOTAL: usize = 2000;
 pub(crate) const MAX_ACTIVE_JOBS_PER_PROVIDER: usize = 8;
 /// Provider frames (event logs are at most 2 MiB).
