@@ -57,7 +57,7 @@ RUN test -n "$LLAMA_VERSION" && test -n "$GGML_VERSION" \
       iproute2 nftables ca-certificates tpm-udev cryptsetup-bin curl \
       "llama.cpp-tools=$LLAMA_VERSION" "libllama0=$LLAMA_VERSION" \
       "libggml0=$GGML_VERSION" "libggml0-backend-hip=$GGML_VERSION" \
-      firmware-amd-graphics firmware-mediatek \
+      firmware-amd-graphics firmware-mediatek firmware-realtek \
  && apt-get clean && rm -rf /var/lib/apt/lists/* \
  && groupadd --system dbjobs \
  && (getent group render >/dev/null || groupadd --system render) \
