@@ -1,6 +1,6 @@
 [package]
 name = "db-cli"
-description = "dbnode (agent), dbcoord (coordinator), dbclient (consumer), dbrelease (predict/build/sign/verify)"
+description = "dbnode (agent), dbcoord (coordinator), dbclient (consumer), dbchat (booth chat bridge), dbrelease (predict/build/sign/verify)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,6 +23,10 @@ name = "dbclient"
 path = "src/bin/dbclient.rs"
 
 [[bin]]
+name = "dbchat"
+path = "src/bin/dbchat.rs"
+
+[[bin]]
 name = "dbrelease"
 path = "src/bin/dbrelease.rs"
 
@@ -41,6 +45,7 @@ db-engine.workspace = true
 db-node.workspace = true
 db-coord.workspace = true
 db-client.workspace = true
+db-chat.workspace = true
 db-tls.workspace = true
 base64.workspace = true
 serde.workspace = true
@@ -53,6 +58,7 @@ getrandom.workspace = true
 chrono.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+axum.workspace = true
 
 [dev-dependencies]
 db-testenv.workspace = true

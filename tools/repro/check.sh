@@ -10,7 +10,9 @@ while IFS= read -r script; do bash -n "$script"; done < <(find nodeos/text tools
 bash -n nodeos/initrd/mkinitrd.sh
 bash -n poc-rs/scripts/sign-text-uki.sh
 cd poc-rs
-cargo test --locked -p db-wire -p db-release -p db-tpmattest -p db-engine -p db-coord -p db-node --lib
+cargo test --locked -p db-wire -p db-release -p db-tpmattest -p db-engine -p db-coord -p db-node -p db-client --lib
+# The booth chat bridge: ChatML, request rules, SSE and the HTTP(S) routes over a scripted grid.
+cargo test --locked -p db-chat
 cargo test --locked -p db-engine --test llama
 cargo test --locked -p db-coord --test http
 cargo test --locked -p db-cli --test runtime_from

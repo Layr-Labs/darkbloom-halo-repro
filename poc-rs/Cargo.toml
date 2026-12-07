@@ -16,6 +16,7 @@ members = [
     "crates/node",
     "crates/coord",
     "crates/client",
+    "crates/chat",
     "crates/testenv",
     "crates/cli",
     "crates/e2e",
@@ -57,6 +58,7 @@ db-engine = { path = "crates/engine" }
 db-node = { path = "crates/node" }
 db-coord = { path = "crates/coord" }
 db-client = { path = "crates/client" }
+db-chat = { path = "crates/chat" }
 db-testenv = { path = "crates/testenv" }
 
 # Serialization

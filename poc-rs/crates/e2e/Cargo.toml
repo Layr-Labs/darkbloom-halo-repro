@@ -28,6 +28,7 @@ db-engine.workspace = true
 db-node.workspace = true
 db-coord.workspace = true
 db-client.workspace = true
+db-chat.workspace = true
 db-tls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
