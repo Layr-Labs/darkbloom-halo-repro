@@ -392,11 +392,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
+name = "db-chat"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "db-client",
+ "db-coord",
+ "db-log",
+ "db-tls",
+ "db-tpmattest",
+ "db-wire",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "db-cli"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "chrono",
+ "db-chat",
  "db-client",
  "db-coord",
  "db-devca",
@@ -511,6 +536,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "db-chat",
  "db-client",
  "db-coord",
  "db-devca",

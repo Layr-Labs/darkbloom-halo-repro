@@ -23,9 +23,21 @@ use zeroize::Zeroizing;
 /// Client errors.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// HTTP transport or status failure.
+    /// HTTP transport failure (connection, TLS, DNS, timeout) or a response
+    /// that could not be read or decoded.
     #[error("{0}")]
     Http(String),
+    /// The coordinator answered with an error status.
+    #[error("{message}")]
+    Status {
+        /// The HTTP status code.
+        status: u16,
+        /// Method, path, status and the coordinator's error text.
+        message: String,
+    },
+    /// The coordinator reported the job as failed (job state `error`).
+    #[error("client: job failed: {0}")]
+    JobFailed(String),
     /// The provider failed independent verification (the verdict explains why).
     #[error("client: provider failed verification: {message}")]
     Verification {
@@ -324,7 +336,7 @@ impl Client {
         }
         if status.as_u16() >= 300 {
             let text = String::from_utf8_lossy(&out);
-            return Err(Error::Http(format!("{method} {path}: {status}: {}", text.trim())));
+            return Err(Error::Status { status: status.as_u16(), message: format!("{method} {path}: {status}: {}", text.trim()) });
         }
         Ok(out)
     }
@@ -590,7 +602,7 @@ impl Client {
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
         if status.state == "error" {
-            return Err(invalid(format!("job failed: {}", status.error)));
+            return Err(Error::JobFailed(status.error));
         }
         let raw = self.request(reqwest::Method::GET, &format!("/v1/jobs/{job_id}/result"), Body::None).await?;
         let chunks = split_result_stream(&raw)?;
@@ -649,12 +661,17 @@ pub fn split_result_stream(mut raw: &[u8]) -> Result<Vec<Vec<u8>>> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {
     use super::*;
 
     /// A one-route HTTP/1.1 responder: reads each request fully, answers `{}`.
     async fn tiny_server() -> std::net::SocketAddr {
+        tiny_server_with(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: application/json\r\n\r\n{}").await
+    }
+
+    /// [`tiny_server`] with this raw response.
+    async fn tiny_server_with(response: &'static [u8]) -> std::net::SocketAddr {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -680,7 +697,7 @@ mod tests {
                             break;
                         }
                     }
-                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: application/json\r\n\r\n{}").await;
+                    let _ = sock.write_all(response).await;
                 });
             }
         });
@@ -718,6 +735,25 @@ mod tests {
             assert_eq!(out.is_ok(), ok, "{out:?}");
             assert!(dropped.load(std::sync::atomic::Ordering::SeqCst), "request body still held after the exchange (ok={ok})");
         }
+    }
+
+    /// A coordinator error status and a transport failure are different
+    /// errors, so a caller can tell "the coordinator refused" from "the
+    /// coordinator is not reachable" without reading the text.
+    #[tokio::test]
+    async fn error_status_and_transport_failure_are_typed() {
+        let addr = tiny_server_with(b"HTTP/1.1 429 Too Many Requests\r\ncontent-length: 13\r\n\r\ntoo many jobs").await;
+        let busy = Client::new(&format!("http://{addr}"), "k").unwrap();
+        match busy.providers().await.unwrap_err() {
+            Error::Status { status, message } => {
+                assert_eq!(status, 429);
+                assert_eq!(message, "GET /v1/providers: 429 Too Many Requests: too many jobs");
+            }
+            other => panic!("expected Error::Status, got {other:?}"),
+        }
+        let dead = Client::new("http://127.0.0.1:9", "k").unwrap();
+        assert!(matches!(dead.providers().await.unwrap_err(), Error::Http(_)));
+        assert_eq!(Error::JobFailed("provider: engine_unavailable".to_owned()).to_string(), "client: job failed: provider: engine_unavailable");
     }
 
     #[test]
