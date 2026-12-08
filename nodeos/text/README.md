@@ -218,6 +218,29 @@ browser engine without Debian security support to the measured image, and it
 shares the CPU with the engine. Never send real consumer traffic to a kiosk
 image.
 
+`TIME_CA_CERT` is optional. Without it the image has no time service, and
+the clock runs from the RTC. With it, the image synchronizes its clock from
+the coordinator's host by NTS (RFC 8915) and from no other source:
+
+- `COORDINATOR` must name an IPv4 address; that address is the time server.
+- `TIME_CA_CERT` is the public PEM of the CA that issued the time server's
+  NTS certificate. `prepare` refuses a file that holds anything but CA
+  certificates valid now, so a key cannot enter the image. The image trusts
+  only this CA for NTS (`/usr/share/darkbloom/time-ca.pem`, `nosystemcert`).
+- The image gets Debian's `chrony` and runs its restricted client unit,
+  `chronyd-restricted.service` (user `_chrony` from the start, `CAP_SYS_TIME`
+  only, no NTP server port, no command port). `chrony.service` is masked.
+- `chrony.conf` steps the clock only in its first three updates, and no update
+  may correct more than 300 s; a larger offset is ignored every time. After
+  that, the clock can move at most 1000 ppm (3.6 s an hour) from its own rate.
+  The clock is not written back to the RTC.
+- `/etc/nftables.d/darkbloom-time.nft` lets `_chrony` send only NTP (UDP 123)
+  and NTS-KE (TCP 4460) to the time server, and stops every other process
+  from sending NTP or NTS-KE. `nftables.conf` includes the directory.
+
+`build-inputs.json` records the time server and the CA's SHA-256 as
+`time_sync` (`null` without time sync).
+
 The runbook sets `NODEOS_TEXT_WORK` to a private absolute directory. Read
 outputs in its `out/` subdirectory. The default is ignored
 `nodeos/text/.work/out/`. The builder hashes the entire model.
