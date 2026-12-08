@@ -13,7 +13,10 @@ scripts/test-engine-boundary.py on a Halo GPU.
 import copy
 import importlib.util
 import io
+import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -140,6 +143,21 @@ class SourceImageTests(unittest.TestCase):
             # The kiosk has its own root and sees no socket.
             self.assertNotIn("dbnode-display@.service", reach)
 
+    def test_only_the_kiosk_image_gets_a_budget_above_one_job(self):
+        for kind, view in views().items():
+            with self.subTest(kind):
+                self.assertEqual(EC.budget_errors(view, CONTRACT, KG, kind == "kiosk"), [])
+                self.assertTrue(EC.budget_errors(view, CONTRACT, KG, kind != "kiosk"))
+        plain = KG.settings(KG.effective(views()["plain"], "dbnode.service"))["ExecStart"][0]
+        self.assertNotIn("-engine-recycle-jobs", plain)
+        self.assertNotIn("-engine-recycle-age", plain)
+        # The agent's defaults are the contract's default budget (D2).
+        dbnode = (ROOT / "poc-rs/crates/cli/src/bin/dbnode.rs").read_text()
+        jobs = re.search(r'\.int\(\s*"engine-recycle-jobs",\s*(\d+),', dbnode)
+        age = re.search(r'"engine-recycle-age",\s*std::time::Duration::from_secs\((\d+)\),', dbnode)
+        self.assertEqual(int(jobs.group(1)), CONTRACT["budget"]["default"]["jobs"])
+        self.assertEqual(f"{int(age.group(1)) // 60}m", CONTRACT["budget"]["default"]["age"])
+
     def test_engine_env_has_exactly_the_contract_keys(self):
         build = (TEXT / "build.sh").read_text()
         heredoc = build.split('cat >"$B/generated/usr/share/darkbloom/engine.env" <<EOF\n', 1)[1].split("\nEOF\n", 1)[0]
@@ -211,6 +229,34 @@ class RuleTests(unittest.TestCase):
 
     def test_tmpfiles_change_fails(self):
         self.assertTrue(self.errors({"etc/tmpfiles.d/zz.conf": "d /run/dbnode-llama/run 0777 root root - -\n"}))
+
+
+class BoundaryScriptTests(unittest.TestCase):
+    """scripts/test-engine-boundary.py against a stand-in server: it passes a
+    clean job boundary and fails one that keeps state between requests. The
+    real run needs the pinned binary and a Halo GPU (RUNBOOK step 2)."""
+
+    def run_script(self, mode):
+        mock_server = Path(__file__).with_name("mock_llama_server.py")
+        command = f"{sys.executable} -I {mock_server}"
+        return subprocess.run([sys.executable, "-I", str(SCRIPTS / "test-engine-boundary.py"), "--server-cmd", command,
+                               "--memory-jobs", "3"], capture_output=True, text=True, timeout=120,
+                              env={**os.environ, "MOCK_MODE": mode})
+
+    def test_a_clean_boundary_passes(self):
+        result = self.run_script("ok")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertTrue(summary["pass"])
+        self.assertEqual(summary["warm"]["oversize"]["status"], 400)
+        self.assertEqual(summary["memory"]["jobs"], 9)
+
+    def test_a_leaking_boundary_fails(self):
+        result = self.run_script("leak")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        failures = "\n".join(json.loads(result.stdout)["failures"])
+        self.assertIn("reuse", failures)
+        self.assertIn("log-probabilities", failures)
 
 
 class NetworkCheckTests(unittest.TestCase):

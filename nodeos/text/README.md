@@ -131,6 +131,12 @@ Residual risks of a kiosk image, accepted for booth use:
   the coordinator: only what the page shows, which holds no secret. They also
   give the kiosk a host-backed `/tmp` and add grim to its tree. Proof images
   are not for shipping.
+- Side channels: the kiosk shares CPU cores and caches with the engine and can
+  time the engine's load (when jobs run and how long), not their content. With
+  the warm engine there are fewer restarts in that view.
+- The warm text engine (see "The text engine between jobs" below): on kiosk
+  images one llama-server process serves up to 16 jobs, so a memory bug in
+  llama.cpp reached by one prompt reaches the later jobs of that process.
 - Diagnostics leave the box: the kiosk unit's systemd state (its exit status
   is 8 bits the kiosk controls per exit) and the last 1024 printable bytes of
   its stderr, written to a root-owned file outside its view. The kiosk sees no
@@ -229,6 +235,59 @@ factory OS. The offline calibration boot still returns through
 `nodeos-return.service`. `build-inputs.json` records the value.
 The text workflow uses greedy generation without prompt caching and accepts a
 generated-token limit of 1–1024.
+
+## The text engine between jobs
+
+[`engine-contract.json`](engine-contract.json) is the one owner of the
+boundary between text jobs in llama-server. It fixes llama-server's exact
+arguments (one slot, no prompt cache, no slot, metrics or props route, no
+speculative decoding), its environment, its UNIX socket, the two routes and the
+one request the agent sends (`cache_prompt: false`), the job deadline and the
+restart budget per image kind. Its checks: `tests/test_engine_contract.py` on
+this source, `scripts/check-image-grants.py` on the built root file system,
+the agent's `poc-rs/crates/engine/tests/llama.rs` on every request, and
+`scripts/test-engine-boundary.py` on the pinned binary on a Halo GPU
+([runbook step 2](../../RUNBOOK.md#2-start-the-mac-side-mock-coordinator-and-build-the-image)).
+Change the contract, the llama.cpp pin or a flag only with a new passing run
+of that last test.
+
+Only `dbnode` and the root supervisor (both in group `dbjobs`) can reach
+llama-server. It listens on `/run/dbnode-llama/run/llama.sock`: `run/` is the
+engine unit's `RuntimeDirectory=`, new at each start, under the tmpfiles
+directory `/run/dbnode-llama` (root:dbjobs 0750). The engine has no network
+(`PrivateNetwork=yes`, only `AF_UNIX` and `AF_NETLINK`), and its `HOME`, `/tmp`,
+`/dev/shm` and IPC objects are new at each start. NetworkManager and
+wpa_supplicant, the root daemons that parse network input, cannot see the
+socket directory (drop-ins). The image check lists every other service that
+can reach the directory; each one must be on the contract's reviewed lists.
+
+The agent restarts llama-server after every job on images without the kiosk.
+On kiosk images (booth or synthetic traffic only, see above) one process
+serves up to 16 jobs, and only until 10 minutes after the agent asked for it;
+an idle process that served a job is restarted at 10 minutes too
+(`-engine-recycle-jobs`, `-engine-recycle-age`, set by the kiosk's `dbnode`
+drop-in from the contract). Any error, cancel, abandoned request, time-out,
+failed health check, a crash, or a response that reports reused prompt tokens
+restarts the process before the next job. Every restart runs after the job's
+result and receipt are sent; the next job waits for it, at most 180 s, else it
+fails with `engine_unavailable`. `RuntimeMaxSec=15min` ends a process whose
+restart was never confirmed. A job's deadline is 30 s plus 100 ms per allowed
+token. The agent reports the engine's generation, jobs, age, restarts by cause
+and `MemoryCurrent` in its telemetry; the coordinator keeps them out of its
+public live feed, and the receipt does not change.
+
+Residual risk of a warm engine (kiosk images only): between the jobs of one
+process, llama.cpp's own request code separates them, not a process boundary,
+and llama.cpp does not offer that as a security boundary. If a prompt can
+corrupt llama-server's memory (CVE-2025-52566 was such a bug, fixed long
+before our pin), the attacker can read and change the prompts, answers and
+token counts of the later jobs of that process, and read what earlier ones
+left in memory, until the next restart: at most 16 jobs, or 10 minutes plus
+one job's deadline. The agent signs receipts over what llama-server returns.
+One address-space layout and one copy of the weights in writable memory serve
+up to 16 jobs. Without such a bug no job's answer can depend on what an earlier
+job left in the process. On images without the kiosk the bug gives the attacker
+only its own job, as before.
 
 Use [runbook step 3](../../RUNBOOK.md#3-sign-install-and-take-a-calibration-capture)
 to sign and install. The signer produces `signed.efi`, `signed.efi.sha256` and

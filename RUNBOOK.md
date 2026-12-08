@@ -381,6 +381,9 @@ export SYSTEMD_CORE="$PRIVATE_HALO_STAGE/systemd-build/artifacts/libsystemd-core
 bash nodeos/text/build.sh prepare
 bash nodeos/text/build.sh rootfs
 bash nodeos/text/scripts/test-network-policy.sh
+# The text engine's job boundary on the pinned binary (needs the GPU; run it
+# with no other GPU work on the box). It must pass before a release.
+python3 -I nodeos/text/scripts/test-engine-boundary.py --model "$TEXT_MODEL"
 bash nodeos/text/build.sh models
 bash nodeos/text/build.sh initrd
 ID="$NEW_INSTALL_ID" bash nodeos/text/build.sh options

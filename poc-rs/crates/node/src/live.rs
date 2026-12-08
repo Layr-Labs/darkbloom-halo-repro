@@ -187,6 +187,42 @@ async fn systemctl_show(unit: &str, properties: &str) -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
+/// Parses `systemctl show --property=MemoryCurrent` output: bytes, or `None`
+/// for `[not set]` or anything else.
+pub fn parse_memory_current(text: &str) -> Option<i64> {
+    text.trim().strip_prefix("MemoryCurrent=")?.parse::<i64>().ok().filter(|n| *n >= 0)
+}
+
+/// The engine unit's `MemoryCurrent`, read-only through `systemctl show`.
+pub async fn read_memory_current(unit: &str) -> Option<i64> {
+    if !valid_unit(unit) {
+        return None;
+    }
+    parse_memory_current(&systemctl_show(unit, "--property=MemoryCurrent").await?)
+}
+
+/// The engine's facts as telemetry ([`wire::Telemetry::engine`]).
+pub fn engine_telemetry(f: &db_engine::EngineFacts, mem_current_bytes: Option<i64>) -> wire::EngineTelemetry {
+    let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+    let r = f.restarts;
+    wire::EngineTelemetry {
+        generation: f.generation.map(n),
+        jobs_in_generation: i64::from(f.jobs_in_generation),
+        generation_age_s: f.generation_age.map(|d| n(d.as_secs())),
+        restarts: wire::EngineRestarts {
+            start: n(r.start),
+            error: n(r.error),
+            cancel: n(r.cancel),
+            timeout: n(r.timeout),
+            health: n(r.health),
+            jobs: n(r.jobs),
+            age: n(r.age),
+            crash: n(r.crash),
+        },
+        mem_current_bytes,
+    }
+}
+
 /// The display node's device unit as systemd reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DisplayDevice {
@@ -459,6 +495,23 @@ mod tests {
         // Only a plain device unit name is kept (it is queried next).
         let odd = parse_kiosk_state("ActiveState=active\nNRestarts=0\nBindsTo=x.service --all.device a;b.device\n").unwrap();
         assert_eq!(odd.device, None);
+    }
+
+    #[test]
+    fn engine_memory_and_facts_become_telemetry() {
+        assert_eq!(parse_memory_current("MemoryCurrent=12345\n"), Some(12345));
+        assert_eq!(parse_memory_current("MemoryCurrent=[not set]\n"), None);
+        assert_eq!(parse_memory_current("ActiveState=active\n"), None);
+        let facts = db_engine::EngineFacts {
+            unit: "dbnode-llama.service",
+            generation: Some(7),
+            jobs_in_generation: 3,
+            generation_age: Some(std::time::Duration::from_millis(61_500)),
+            restarts: db_engine::RestartCounts { start: 1, jobs: 2, age: 1, ..Default::default() },
+        };
+        let t = engine_telemetry(&facts, Some(5));
+        assert_eq!((t.generation, t.jobs_in_generation, t.generation_age_s, t.mem_current_bytes), (Some(7), 3, Some(61), Some(5)));
+        assert_eq!((t.restarts.start, t.restarts.jobs, t.restarts.age, t.restarts.error), (1, 2, 1, 0));
     }
 
     #[test]

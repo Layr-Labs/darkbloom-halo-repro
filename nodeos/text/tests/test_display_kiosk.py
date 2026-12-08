@@ -1178,7 +1178,9 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(proof_record["manifest_sha256"], hashlib.sha256(proof_manifest).hexdigest())
         self.assertEqual((proof_record["proof"], proof_record["files"]), (True, plain_record["files"]))
         drop_in = KG.parse((generated / "etc/systemd/system/dbnode.service.d/30-display.conf").read_text())["Service"]
-        self.assertEqual(drop_in["ExecStart"][1].split()[-2:], ["-display-proof", "/run/darkbloom/display-proof/frame.png"])
+        argv = drop_in["ExecStart"][1].split()
+        self.assertEqual(argv[argv.index("-display-proof"):argv.index("-display-proof") + 2],
+                         ["-display-proof", "/run/darkbloom/display-proof/frame.png"])
         self.assertEqual(self.stage("2")[0].returncode != 0, True)
 
     def test_copy_manifest_record_units_and_drop_in_agree(self):
@@ -1213,9 +1215,11 @@ class StagingTests(unittest.TestCase):
         base = unit(TEXT / "rootfs/etc/systemd/system/dbnode.service")["Service"]["ExecStart"][0]
         drop_in = KG.parse((generated / "etc/systemd/system/dbnode.service.d/30-display.conf").read_text())["Service"]
         self.assertEqual(drop_in["ExecStart"][0], "")
+        budget = json.loads((TEXT / "engine-contract.json").read_text())["budget"]["kiosk"]
         self.assertEqual(drop_in["ExecStart"][1].split(),
                          base.split() + ["-display-dir", "/run/darkbloom/display", "-display-unit", KIOSK_UNIT,
-                                         "-display-stderr", "/run/darkbloom/display-diag/kiosk.err"])
+                                         "-display-stderr", "/run/darkbloom/display-diag/kiosk.err",
+                                         "-engine-recycle-jobs", str(budget["jobs"]), "-engine-recycle-age", budget["age"]])
         self.assertEqual(len(drop_in["ExecStart"]), 2)
         self.assertEqual(drop_in["ReadWritePaths"], ["/run/darkbloom/display"])
 

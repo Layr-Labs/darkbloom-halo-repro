@@ -3,6 +3,8 @@
 //! ```text
 //! dbnode run       -tpm /dev/tpmrm0 -coordinator wss://… [-ca-cert ca.pem] -token T -engine comfy \
 //!                  [-engine-recycle /run/dbnode-engine/control [-engine-warmup=false]] …
+//! dbnode run       … -engine llama -llama-socket /run/dbnode-llama/run/llama.sock -engine-recycle /run/dbnode-control \
+//!                  [-engine-recycle-jobs 1 -engine-recycle-age 10m] …
 //! dbnode identity  -tpm /dev/tpmrm0          (needs root or the tss group on a real TPM)
 //! ```
 //!
@@ -191,6 +193,16 @@ fn run(args: &[String]) {
             "engine control directory (run-engine.sh ENGINE_CONTROL_DIR): restart ComfyUI after every job, so each job runs in a fresh process",
         )
         .boolean("engine-warmup", true, "with -engine-recycle: one fixed warm-up generation after each restart (no consumer data)")
+        .int(
+            "engine-recycle-jobs",
+            1,
+            "-engine llama: jobs one llama-server process may serve, 1-64 (1: a new process for every job; kiosk images set the budget)",
+        )
+        .duration(
+            "engine-recycle-age",
+            std::time::Duration::from_secs(600),
+            "-engine llama: a process that served a job is restarted at this age, 1m-60m",
+        )
         .string(
             "display-dir",
             "",
@@ -241,6 +253,14 @@ fn run(args: &[String]) {
     if !recycle.is_empty() && !matches!(fs.str("engine").as_str(), "comfy" | "llama") {
         fail("-engine-recycle needs -engine comfy or llama");
     }
+    let recycle_jobs = u32::try_from(fs.int_value("engine-recycle-jobs"))
+        .ok()
+        .filter(|n| (1..=db_engine::MAX_RECYCLE_JOBS).contains(n))
+        .unwrap_or_else(|| fail("-engine-recycle-jobs must be 1-64"));
+    let recycle_age = fs.duration_value("engine-recycle-age");
+    if !(std::time::Duration::from_secs(60)..=db_engine::MAX_RECYCLE_AGE).contains(&recycle_age) {
+        fail("-engine-recycle-age must be 1m-60m");
+    }
     let logger = Logger::stderr("dbnode ");
     let dev = open(&fs.str("tpm"));
     let event_log = fs.str("event-log");
@@ -268,6 +288,8 @@ fn run(args: &[String]) {
                     max_tokens: fs.int_value("text-max-tokens"),
                     recycle: (!recycle.is_empty()).then(|| PathBuf::from(&recycle)),
                     warmup: fs.bool("engine-warmup"),
+                    recycle_jobs,
+                    recycle_age,
                 })
                 .await
                 .unwrap_or_else(|e| fail(e)),

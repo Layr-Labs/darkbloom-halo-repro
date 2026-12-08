@@ -240,6 +240,18 @@ def tmpfiles_errors(view, contract):
     return [] if found == [want] else [f"tmpfiles: {parent['path']} must be exactly {' '.join(want)}, found {found}"]
 
 
+def budget_errors(view, contract, kg, kiosk):
+    """D1, D2: only the kiosk image's agent gets a budget above one job, and
+    it is the contract's; every other image runs the agent's default."""
+    s = kg.settings(kg.effective(view, "dbnode.service"))
+    values = [v for v in s.get("ExecStart", []) if v]
+    argv = values[-1].split() if values else []
+    flags = [a for a in argv if a.startswith("-engine-recycle-") and a != "-engine-recycle"]
+    want = budget_flags(contract, "kiosk" if kiosk else "default")
+    found = [w for i, a in enumerate(argv) if a in flags for w in argv[i:i + 2]]
+    return [] if found == want else [f"dbnode.service: restart budget flags are {found}, the contract needs {want}"]
+
+
 def image_errors(view, contract, kg, members, image=False):
     """Every rule that the image source or the built image can show."""
     errors = contract_errors(contract) + unit_errors(view, contract, kg) + system_conf_errors(view, kg)

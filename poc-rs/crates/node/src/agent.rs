@@ -651,6 +651,14 @@ impl Session {
                     let (writes, error) = self.agent.feed.report();
                     (t.feed_writes, t.feed_write_error) = (Some(writes), error);
                 }
+                // The text engine process (generation, jobs, restarts by
+                // cause, memory). The coordinator keeps it out of its live feed.
+                if let Some(facts) = self.agent.engine.engine_facts() {
+                    let mem = crate::live::read_memory_current(facts.unit).await;
+                    let t = report
+                        .get_or_insert_with(|| wire::Telemetry { msg_type: wire::msg::TELEMETRY.to_owned(), ..wire::Telemetry::default() });
+                    t.engine = Some(crate::live::engine_telemetry(&facts, mem));
+                }
                 if let Some(t) = report {
                     self.try_send(&t);
                 }

@@ -24,8 +24,9 @@ grants.allow lists (rows of kind `package-*` are the package-shipped ones):
 It also checks the built image against the text engine contract
 (engine-contract.json, rules in engine_contract.py): the engine unit's exact
 command, environment and limits, engine.env, no manager-wide environment, the
-socket directory's tmpfiles line, and every service that can reach the socket
-directory. A root service from a package that can reach it must be on the
+socket directory's tmpfiles line, the agent's restart budget (the contract's
+kiosk budget on kiosk images, the default of one job on all others), and every
+service that can reach the socket directory. A root service from a package that can reach it must be on the
 contract's reviewed `trusted_package_root_units` list (D11); the check prints
 the ones that are not.
 
@@ -106,13 +107,14 @@ def check(view, allow_text, kiosk, proof=False):
     return errors + KG.compare(found, expected_rows(KG.allow_rows(allow_text, proof), kiosk), "image")
 
 
-def engine_check(view, contract):
+def engine_check(view, contract, kiosk):
     """The built image against the engine contract."""
     members = {}
     for _, user, group in KG.member_rows(view.read("etc/group")):
         members.setdefault(group, set()).add(user)
     errors = EC.image_errors(view, contract, KG, members, image=True)
     errors += EC.environment_file_errors(view.read(contract["environment_file"].lstrip("/")), contract)
+    errors += EC.budget_errors(view, contract, KG, kiosk)
     return errors, EC.socket_reach(view, contract, KG, members)
 
 
@@ -122,7 +124,7 @@ def main(argv):
     contract = EC.load()
     with TarView(argv[1]) as view:
         errors = check(view, Path(argv[2]).read_text(), argv[3] == "1", argv[4] == "1")
-        engine_errors, reach = engine_check(view, contract)
+        engine_errors, reach = engine_check(view, contract, argv[3] == "1")
     if errors:
         raise SystemExit("display grant check failed; review and list each grant in display/grants.allow:\n  "
                          + "\n  ".join(errors))
