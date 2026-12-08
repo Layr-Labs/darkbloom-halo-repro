@@ -80,7 +80,8 @@ writing. The [image build](nodeos/text/build.sh) and
   release signing private keys on the Mac.
 - Both machines on a reachable LAN. Allow Halo connections to Mac TCP port
   8790 while keeping the firewall enabled.
-- Storage for the 18.6 GB model, its verity image, rootfs builds and installation.
+- Storage for the 32.9 GB model (twice while its three download splits are
+  merged), its verity image, rootfs builds and installation.
 
 This is an attested encrypted inference demo. The serving kernel and GPU stack
 remain trusted; the hardware does not provide SEV-SNP or a demonstrated GPU TEE.

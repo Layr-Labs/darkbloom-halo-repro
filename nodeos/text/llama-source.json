@@ -1,0 +1,8 @@
+{
+  "name": "llama.cpp",
+  "tag": "v1.1.1",
+  "build_number": 12977,
+  "commit": "1579b02545274244eb159d204218d8dfab37baf0",
+  "url": "https://github.com/ggml-org/llama.cpp/archive/refs/tags/v1.1.1.tar.gz",
+  "sha256": "fc070bab744397dba8bff7caf1b14346ff6305418da6a456ac5b74e293e4ed7b"
+}

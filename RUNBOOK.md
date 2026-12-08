@@ -56,7 +56,7 @@ sudo apt-get install --no-install-recommends tpm2-tools python3-cryptography zen
 # Halo
 uname -r
 dpkg --audit
-dpkg-query -W systemd libsystemd-shared llama.cpp-tools libggml0-backend-hip amd64-microcode
+dpkg-query -W systemd libsystemd-shared therock-gfx1151 amdrocm-core-sdk10.0-gfx1151 amd64-microcode
 test -r "/boot/vmlinuz-$(uname -r)"
 test -d "/usr/lib/modules/$(uname -r)"
 sudo mokutil --sb-state
@@ -308,21 +308,47 @@ For the Wi-Fi wizard, leave `WIFI_PROFILE` unset throughout the build. For the
 direct shim path, keep the exported keyfile in the private Halo directory.
 
 For the recorded model, obtain the public
-[Unsloth Qwen3-Coder GGUF revision](https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF/tree/b17cb02dd882d5b6ab62fc777ad2995f19668350)
-on the Halo as an ordinary user; no weights are bundled here. Review the
-model's terms and verify the complete file before `prepare`:
+[ggml-org Qwen4-35B-A3B GGUF revision](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11)
+(Q4_K_M, three split files) on the Halo as an ordinary user; no weights are
+bundled here. Review the model's terms. Check each split against its Hugging
+Face SHA-256, merge the splits into the one `model.gguf` that the image pins,
+and check the merged file before `prepare`. `llama-gguf-split` comes from the
+llama.cpp source below, built on the host (`cmake --build build --target
+llama-gguf-split`); the merge copies tensors and does not depend on the GPU.
 
 ```bash
-mkdir -p "$PRIVATE_HALO_MODEL"
-curl --fail --location \
-  --output "$PRIVATE_HALO_MODEL/model.gguf" \
-  'https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF/resolve/b17cb02dd882d5b6ab62fc777ad2995f19668350/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf'
-printf '%s  %s\n' \
-  'fadc3e5f8d42bf7e894a785b05082e47daee4df26680389817e2093056f088ad' \
-  "$PRIVATE_HALO_MODEL/model.gguf" | sha256sum --check
+mkdir -p "$PRIVATE_HALO_MODEL/splits"
+rev=a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11
+while read -r sha file; do
+  curl --fail --location --continue-at - --output "$PRIVATE_HALO_MODEL/splits/$file" \
+    "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/$rev/$file"
+  printf '%s  %s\n' "$sha" "$PRIVATE_HALO_MODEL/splits/$file" | sha256sum --check
+done <<'SPLITS'
+3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634 Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf
+70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7 Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf
+SPLITS
+llama-gguf-split --merge "$PRIVATE_HALO_MODEL/splits/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf" \
+  "$PRIVATE_HALO_MODEL/model.gguf"
+export TEXT_MODEL_SHA256=ba9bb68792a0fbe7217234c00dd7b81bd7254da29b19d282a0641cffbbf163a0
+printf '%s  %s\n' "$TEXT_MODEL_SHA256" "$PRIVATE_HALO_MODEL/model.gguf" | sha256sum --check
 ```
 
-The pinned file is 18,556,689,568 bytes.
+The merged file is 32,897,838,240 bytes. If a `curl` try stops part way, run it
+again: `--continue-at -` resumes from the bytes on disk. Do not use `--retry`
+with `--continue-at`; a retried transfer starts again from byte 0.
+
+The image's text engine is llama.cpp built from source. Fetch the release
+tarball that `nodeos/text/llama-source.json` names and check it:
+
+```bash
+export LLAMA_SOURCE="$PRIVATE_HALO_STAGE/llama.cpp-v1.1.1.tar.gz"
+curl --fail --location --output "$LLAMA_SOURCE" \
+  "$(python3 -c 'import json; print(json.load(open("nodeos/text/llama-source.json"))["url"])')"
+printf '%s  %s\n' \
+  "$(python3 -c 'import json; print(json.load(open("nodeos/text/llama-source.json"))["sha256"])')" \
+  "$LLAMA_SOURCE" | sha256sum --check
+```
 
 On the Halo, the text builder computes the model hash, pins installed package
 versions, builds the root and model verity trees, and constructs the unsigned
@@ -341,7 +367,7 @@ export COORDINATOR="wss://$MAC_LAN_IPV4:8790/v1/provider/ws"
 export CA_CERT="$PRIVATE_HALO_STAGE/ca.pem"
 export PAIRING_TOKEN_FILE="$PRIVATE_HALO_STAGE/pairing-token"
 export TEXT_MODEL="$PRIVATE_HALO_MODEL/model.gguf"
-export TEXT_MODEL_ID=qwen3-coder-30b-a3b-instruct-q4-k-m
+export TEXT_MODEL_ID=qwen4-35b-a3b-q4-k-m
 if [ "$WIFI_MODE" = tpm-sealed ]; then export RETURN_AFTER=5min; fi
 # Optional booth display: a private directory with index.html. Leave unset for no display.
 # export DARKBLOOM_DISPLAY_ASSETS="$PRIVATE_HALO_STAGE/display"
@@ -360,8 +386,8 @@ bash nodeos/text/build.sh uki
 ```
 
 `ID` and the bundle sequence must be new and monotonic. The builder requires
-an explicit, reviewed device configuration and pins the factory kernel and
-package versions; do not transplant a prior image. Review `$NODEOS_TEXT_WORK/out/options`, the root and
+an explicit, reviewed device configuration and pins the factory kernel, the
+ROCm and microcode package versions and the llama.cpp source; do not transplant a prior image. Review `$NODEOS_TEXT_WORK/out/options`, the root and
 model hashes, image contents, `build-inputs.json`, and the unsigned UKI
 sections before signing. The initrd checker must find the signed SHA-384
 module and narrow early loader. Debug, external journal export, and free-form
@@ -488,7 +514,7 @@ HALO_DBRELEASE="$PRIVATE_HALO_STAGE/rust-build/target/release/dbrelease"
 FACTORY_SHIM="$PRIVATE_HALO_STAGE/factory-shimx64.efi"
 SIGNED_EFI="$PRIVATE_HALO_STAGE/signed.efi"
 TEXT_MODEL="$PRIVATE_HALO_MODEL/model.gguf"
-TEXT_MODEL_ID=qwen3-coder-30b-a3b-instruct-q4-k-m
+TEXT_MODEL_ID=qwen4-35b-a3b-q4-k-m
 REVIEWED_MIN_SCRTM="REPLACE_WITH_REVIEWED_SCRTM_VALUE"
 ZERO64=$(printf '%064d' 0)  # dev template only; never a production PCR 9
 PRIVATE_RUNTIME_TEMPLATE="$PRIVATE_HALO_STAGE/runtime-template.json"

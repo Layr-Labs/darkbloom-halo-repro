@@ -38,22 +38,24 @@ PROMPTS = (
 )
 
 
-def text_command(prompt_file, out_file, max_tokens, provider=None):
+def text_command(prompt_file, out_file, max_tokens, provider=None, model=None):
     """The consumer command for one request. The prompt goes in a file, never on argv."""
     args = [sys.executable, str(RUNNER), "client", "--", "text"]
     if provider:
         args += ["-provider", provider]
+    if model:
+        args += ["-model", model]
     args += ["-prompt-file", str(prompt_file), "-max-tokens", str(max_tokens), "-out", str(out_file)]
     return args
 
 
-def send_one(workdir, number, prompt, max_tokens, provider=None, run=subprocess.run):
+def send_one(workdir, number, prompt, max_tokens, provider=None, run=subprocess.run, model=None):
     """Sends one request; returns (verified, summary line)."""
     prompt_file = workdir / f"prompt-{number}.txt"
     out_file = workdir / f"out-{number}.txt"
     prompt_file.write_text(prompt + "\n")
     try:
-        result = run(text_command(prompt_file, out_file, max_tokens, provider), stdout=subprocess.PIPE,
+        result = run(text_command(prompt_file, out_file, max_tokens, provider, model), stdout=subprocess.PIPE,
                      stderr=subprocess.STDOUT, text=True, check=False)
         lines = [line for line in (result.stdout or "").splitlines() if line.strip()]
         verified = result.returncode == 0 and any("receipt verified" in line for line in lines) and out_file.exists()
@@ -72,6 +74,7 @@ def parse_args(argv=None):
     p.add_argument("--max-tokens", type=int, default=64, help=f"generated-token limit per request (1..{MAX_TOKENS_LIMIT})")
     p.add_argument("--count", type=int, default=0, help="stop after this many requests (default 0: until Ctrl-C)")
     p.add_argument("--provider", help="provider ID (default: a random leased text provider per request)")
+    p.add_argument("--model", help="text model ID (default: dbclient's approved text model)")
     a = p.parse_args(argv)
     if not a.rate > 0:
         p.error("--rate must be above 0")
@@ -96,7 +99,7 @@ def main(argv=None, run=subprocess.run, sleep=time.sleep, clock=time.monotonic):
                     break
                 start = clock()
                 prompt = PROMPTS[(number - 1) % len(PROMPTS)]
-                ok, summary = send_one(workdir, number, prompt, a.max_tokens, a.provider, run)
+                ok, summary = send_one(workdir, number, prompt, a.max_tokens, a.provider, run, a.model)
                 sent += 1
                 verified += ok
                 print(f"request {number}: {'verified' if ok else 'FAILED'}: {summary}", flush=True)

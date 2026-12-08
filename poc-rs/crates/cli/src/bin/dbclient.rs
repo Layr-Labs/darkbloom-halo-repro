@@ -171,7 +171,7 @@ fn main() {
 async fn generate_text(cl: &mut Client, args: &[String], load_pub: &dyn Fn(&str) -> ed25519_dalek::VerifyingKey) {
     let mut fs = FlagSet::new("text");
     fs.string("provider", "", "provider ID (default: a leased text provider)")
-        .string("model", "qwen3-coder-30b-a3b-instruct-q4-k-m", "approved text model")
+        .string("model", "qwen4-35b-a3b-q4-k-m", "approved text model")
         .string("workflow", "llama-text-greedy-v1", "approved text workflow")
         .string("prompt", "", "prompt; prefer -prompt-file for private content")
         .string("prompt-file", "", "read the private prompt from a local UTF-8 file")

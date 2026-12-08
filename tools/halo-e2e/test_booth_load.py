@@ -69,6 +69,15 @@ class BoothLoadTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("stopped: 1 sent, 1 verified, 0 failed", out)
         self.assertNotIn("-provider", fake.commands[0])
+        self.assertNotIn("-model", fake.commands[0])
+
+    def test_model_is_passed_to_the_consumer(self):
+        fake = FakeRun(["ok"])
+        code, _ = run_main(["--count", "1", "--model", "model-a", "--provider", "prov-1"], fake)
+        self.assertEqual(code, 0)
+        args = fake.commands[0]
+        self.assertEqual(args[args.index("-model") + 1], "model-a")
+        self.assertLess(args.index("-model"), args.index("-prompt-file"))
 
     def test_rate_spaces_request_starts(self):
         sleeps = []

@@ -34,9 +34,57 @@ RUN mkdir -m 0755 /out \
       *) exit 1 ;; \
     esac
 
+# The text engine: llama.cpp built from a pinned upstream source release
+# (llama-source.json; build.sh prepare checks the tarball's SHA-256) with HIP
+# for the Halo GPU (gfx1151). The compiler and the ROCm SDK come from AMD's
+# repository: the same pinned ROCm metapackages (therock-gfx1151 and
+# amdrocm-core-sdk10.0-gfx1151, which also own /etc/ld.so.conf.d/rocm.conf and
+# the /dev/kfd udev rule) that the final stage installs. The compile step runs with no network. Only
+# llama-server and the shared libraries it loads leave this stage.
+FROM ${BASE} AS llama-build
+ARG ROCM_VERSION
+ARG THEROCK_VERSION
+ARG LLAMA_SOURCE_SHA256
+ARG LLAMA_BUILD_NUMBER
+ARG LLAMA_COMMIT
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY build/apt/ /etc/apt/sources.list.d/
+COPY build/keyrings/ /usr/share/keyrings/
+RUN test -n "$ROCM_VERSION" && test -n "$THEROCK_VERSION" \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends cmake ninja-build g++ \
+      "therock-gfx1151=$THEROCK_VERSION" "amdrocm-core-sdk10.0-gfx1151=$ROCM_VERSION" \
+ && apt-get clean && rm -rf /var/lib/apt/lists/*
+COPY build/llama/llama.cpp.tar.gz /llama/llama.cpp.tar.gz
+RUN --network=none test -n "$LLAMA_SOURCE_SHA256" && test -n "$LLAMA_BUILD_NUMBER" && test -n "$LLAMA_COMMIT" \
+ && printf '%s  /llama/llama.cpp.tar.gz\n' "$LLAMA_SOURCE_SHA256" | sha256sum -c - \
+ && mkdir /llama/src && tar -xzf /llama/llama.cpp.tar.gz -C /llama/src --strip-components=1 --no-same-owner \
+ && cd /llama/src \
+ && HIPCXX="$(/opt/rocm/bin/hipconfig -l)/clang" HIP_PATH="$(/opt/rocm/bin/hipconfig -R)" \
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+      -DCMAKE_INSTALL_LIBDIR=lib/x86_64-linux-gnu -DBUILD_SHARED_LIBS=ON \
+      -DGGML_HIP=ON -DGPU_TARGETS=gfx1151 -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF \
+      -DLLAMA_BUILD_IS_DEV=OFF -DLLAMA_BUILD_NUMBER="$LLAMA_BUILD_NUMBER" -DLLAMA_BUILD_COMMIT="$LLAMA_COMMIT" \
+      -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_APP=OFF \
+      -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_CONNECT=OFF \
+      -DLLAMA_OPENSSL=OFF -DLLAMA_SUBPROCESS=OFF \
+ && cmake --build build -j"$(nproc)" \
+ && DESTDIR=/out cmake --install build \
+ && mkdir -p /stage/usr/bin /stage/usr/lib/x86_64-linux-gnu \
+ && cp -a /out/usr/bin/llama-server /stage/usr/bin/ \
+ && LD_LIBRARY_PATH=/out/usr/lib/x86_64-linux-gnu ldd /out/usr/bin/llama-server >/llama/ldd.txt \
+ && ! grep -q 'not found' /llama/ldd.txt \
+ && for lib in $(awk '$3 ~ "^/out/" {print $3}' /llama/ldd.txt); do \
+      test "$(dirname "$(readlink -f "$lib")")" = /out/usr/lib/x86_64-linux-gnu || exit 1; \
+      cp -a /out/usr/lib/x86_64-linux-gnu/"$(basename "$lib")"* /stage/usr/lib/x86_64-linux-gnu/; done \
+ && test -n "$(ls /stage/usr/lib/x86_64-linux-gnu/libggml-hip.so*)" \
+ && (cd /stage && find . -type f -print0 | sort -z | xargs -0 sha256sum) >/stage-files.sha256 \
+ && cat /stage-files.sha256
+
 FROM ${BASE}
-ARG LLAMA_VERSION
-ARG GGML_VERSION
+ARG ROCM_VERSION
+ARG THEROCK_VERSION
 ARG SYSTEMD_VERSION=257.13-1~deb13u1
 ARG WIFI_MODE=embedded
 ARG DISPLAY_KIOSK=0
@@ -48,21 +96,32 @@ ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY build/apt/ /etc/apt/sources.list.d/
 COPY build/keyrings/ /usr/share/keyrings/
-RUN test -n "$LLAMA_VERSION" && test -n "$GGML_VERSION" \
+RUN test -n "$ROCM_VERSION" && test -n "$THEROCK_VERSION" \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
       "systemd=$SYSTEMD_VERSION" "systemd-sysv=$SYSTEMD_VERSION" "libsystemd-shared=$SYSTEMD_VERSION" \
       "libsystemd0=$SYSTEMD_VERSION" "udev=$SYSTEMD_VERSION" "libudev1=$SYSTEMD_VERSION" \
       kmod dbus network-manager wpasupplicant wireless-regdb \
       iproute2 nftables ca-certificates tpm-udev cryptsetup-bin curl \
-      "llama.cpp-tools=$LLAMA_VERSION" "libllama0=$LLAMA_VERSION" \
-      "libggml0=$GGML_VERSION" "libggml0-backend-hip=$GGML_VERSION" \
+      "therock-gfx1151=$THEROCK_VERSION" "amdrocm-core-sdk10.0-gfx1151=$ROCM_VERSION" \
       firmware-amd-graphics firmware-mediatek firmware-realtek \
  && apt-get clean && rm -rf /var/lib/apt/lists/* \
  && groupadd --system dbjobs \
  && (getent group render >/dev/null || groupadd --system render) \
  && useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --groups tss,dbjobs dbnode \
  && useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --gid dbjobs --groups render dbengine
+
+# The text engine from the llama-build stage. Every library it loads must
+# resolve inside the image (the ROCm runtime installed above).
+COPY --from=llama-build /stage/ /
+COPY --from=llama-build /stage-files.sha256 /usr/share/darkbloom/llama-files.sha256
+RUN (cd / && sha256sum -c --quiet /usr/share/darkbloom/llama-files.sha256) \
+ && ldd /usr/bin/llama-server >/tmp/llama-dependencies \
+ && ! grep -q 'not found' /tmp/llama-dependencies \
+ && grep -q '/usr/lib/x86_64-linux-gnu/libggml-hip.so' /tmp/llama-dependencies \
+ && rm /tmp/llama-dependencies \
+ && test -z "$(dpkg-query -W -f='${Package}\n' 'llama.cpp*' 'libllama*' 'libggml*' 2>/dev/null)" \
+ && /usr/bin/llama-server --version
 
 # AMD PMF opens signed trusted applications through amdtee. The vendor bundles
 # those TA files in amd64-microcode, separately from the graphics firmware.
