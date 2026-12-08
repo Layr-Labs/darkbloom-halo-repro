@@ -39,8 +39,12 @@ RUN mkdir -m 0755 /out \
 # for the Halo GPU (gfx1151). The compiler and the ROCm SDK come from AMD's
 # repository: the same pinned ROCm metapackages (therock-gfx1151 and
 # amdrocm-core-sdk10.0-gfx1151, which also own /etc/ld.so.conf.d/rocm.conf and
-# the /dev/kfd udev rule) that the final stage installs. The compile step runs with no network. Only
-# llama-server and the shared libraries it loads leave this stage.
+# the /dev/kfd udev rule) that the final stage installs. The compile step
+# runs with no network. Only llama-server and the shared libraries it loads
+# leave this stage. The host
+# code gets Debian's standard hardening (dpkg-buildflags, hardening=+all:
+# fortify, stack protector, PIE, full RELRO and bind-now); the stage checks
+# RELRO, bind-now and an empty RPATH/RUNPATH on every file it ships.
 FROM ${BASE} AS llama-build
 ARG ROCM_VERSION
 ARG THEROCK_VERSION
@@ -53,7 +57,7 @@ COPY build/apt/ /etc/apt/sources.list.d/
 COPY build/keyrings/ /usr/share/keyrings/
 RUN test -n "$ROCM_VERSION" && test -n "$THEROCK_VERSION" \
  && apt-get update \
- && apt-get install -y --no-install-recommends cmake ninja-build g++ \
+ && apt-get install -y --no-install-recommends cmake ninja-build g++ dpkg-dev \
       "therock-gfx1151=$THEROCK_VERSION" "amdrocm-core-sdk10.0-gfx1151=$ROCM_VERSION" \
  && apt-get clean && rm -rf /var/lib/apt/lists/*
 COPY build/llama/llama.cpp.tar.gz /llama/llama.cpp.tar.gz
@@ -61,6 +65,8 @@ RUN --network=none test -n "$LLAMA_SOURCE_SHA256" && test -n "$LLAMA_BUILD_NUMBE
  && printf '%s  /llama/llama.cpp.tar.gz\n' "$LLAMA_SOURCE_SHA256" | sha256sum -c - \
  && mkdir /llama/src && tar -xzf /llama/llama.cpp.tar.gz -C /llama/src --strip-components=1 --no-same-owner \
  && cd /llama/src \
+ && export DEB_BUILD_MAINT_OPTIONS=hardening=+all DEB_CFLAGS_MAINT_STRIP=-g DEB_CXXFLAGS_MAINT_STRIP=-g \
+ && eval "$(dpkg-buildflags --export=sh)" \
  && HIPCXX="$(/opt/rocm/bin/hipconfig -l)/clang" HIP_PATH="$(/opt/rocm/bin/hipconfig -R)" \
     cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
       -DCMAKE_INSTALL_LIBDIR=lib/x86_64-linux-gnu -DBUILD_SHARED_LIBS=ON \
@@ -79,6 +85,9 @@ RUN --network=none test -n "$LLAMA_SOURCE_SHA256" && test -n "$LLAMA_BUILD_NUMBE
       test "$(dirname "$(readlink -f "$lib")")" = /out/usr/lib/x86_64-linux-gnu || exit 1; \
       cp -a /out/usr/lib/x86_64-linux-gnu/"$(basename "$lib")"* /stage/usr/lib/x86_64-linux-gnu/; done \
  && test -n "$(ls /stage/usr/lib/x86_64-linux-gnu/libggml-hip.so*)" \
+ && for f in /stage/usr/bin/llama-server $(find /stage/usr/lib -type f); do \
+      readelf -lW "$f" | grep -q GNU_RELRO && readelf -dW "$f" | grep -qE 'BIND_NOW|FLAGS_1.*NOW' \
+      && ! readelf -dW "$f" | grep -qE 'RPATH|RUNPATH' || { echo "not hardened: $f"; exit 1; }; done \
  && (cd /stage && find . -type f -print0 | sort -z | xargs -0 sha256sum) >/stage-files.sha256 \
  && cat /stage-files.sha256
 
