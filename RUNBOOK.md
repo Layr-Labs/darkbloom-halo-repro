@@ -375,6 +375,8 @@ if [ "$WIFI_MODE" = tpm-sealed ]; then export RETURN_AFTER=5min; fi
 # export DARKBLOOM_DISPLAY_ASSETS="$PRIVATE_HALO_STAGE/display"
 # Optional display proof (with the display only, never for shipping): screen captures.
 # export DARKBLOOM_DISPLAY_PROOF=1
+# Optional time sync from the coordinator's host by NTS: the time CA (public; not the coordinator's TLS CA).
+# export TIME_CA_CERT="$PRIVATE_HALO_STAGE/time-ca.pem"
 bash nodeos/text/scripts/build-patched-systemd-core.sh "$PRIVATE_HALO_STAGE/systemd-build"
 bash nodeos/text/scripts/test-patched-systemd-core.sh "$PRIVATE_HALO_STAGE/systemd-build/artifacts/libsystemd-core-257.so"
 export SYSTEMD_CORE="$PRIVATE_HALO_STAGE/systemd-build/artifacts/libsystemd-core-257.so"
@@ -399,6 +401,7 @@ module and narrow early loader. Debug, external journal export, and free-form
 agent arguments are rejected by the text profile. If you set
 `DARKBLOOM_DISPLAY_ASSETS`, also review `display_assets` in `build-inputs.json`
 and `out/display-assets.sha256`; see the [text image README](nodeos/text/README.md).
+If you set `TIME_CA_CERT`, also review `time_sync` in `build-inputs.json`.
 
 ## 3. Sign, install, and take a calibration capture
 

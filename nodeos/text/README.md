@@ -224,6 +224,38 @@ browser engine without Debian security support to the measured image, and it
 shares the CPU with the engine. Never send real consumer traffic to a kiosk
 image.
 
+`TIME_CA_CERT` is optional. Without it the image has no time service, and
+the clock runs from the RTC. With it, the image synchronizes its clock from
+the coordinator's host by NTS (RFC 8915) and from no other source:
+
+- `COORDINATOR` must name an IPv4 address; that address is the time server.
+- `TIME_CA_CERT` is the public PEM of the time CA: the CA that issued the
+  time server's NTS certificate. `prepare` refuses a file that holds anything
+  but CA certificates valid now, so a key cannot enter the image. It also
+  refuses a certificate that is in `CA_CERT`: the time CA must be separate
+  from the coordinator's TLS CA. The image trusts only the time CA for NTS
+  (`/usr/share/darkbloom/time-ca.pem`, `nosystemcert`).
+- The image gets Debian's `chrony` and runs its restricted client unit,
+  `chronyd-restricted.service` (user `_chrony` from the start, `CAP_SYS_TIME`
+  only, no NTP server port, no command port). `chrony.service` is masked.
+- `chrony.conf` lets chronyd step the clock only in its first three accepted
+  updates after it starts, and no update may correct more than 300 s; a larger
+  offset is ignored every time. After that, the clock can move at most
+  1000 ppm (3.6 s an hour) from its own rate. chronyd does not write the clock
+  back to the RTC.
+- `/etc/nftables.d/darkbloom-time.nft` lets `_chrony` send only NTP (UDP 123)
+  and NTS-KE (TCP 4460) to the time server, and stops every other process
+  from sending NTP or NTS-KE. `nftables.conf` includes the directory.
+
+`scripts/stage-time-sync.py` is the one definition of these files. It also
+writes their SHA-256 list, `/usr/share/darkbloom/time-sync.sha256`; the
+Containerfile checks the image against it, and `chronyd -p` must accept the
+configuration. `build-inputs.json` records the time server, the time CA's
+SHA-256 and the list's SHA-256 as `time_sync` (`null` without time sync);
+`rootfs` checks the image's list against it and writes the image's chrony
+version to `out/chrony.version`. `scripts/test-network-policy.sh` sends real
+NTP and NTS-KE as `_chrony` and as `dbnode` through the image's ruleset.
+
 The runbook sets `NODEOS_TEXT_WORK` to a private absolute directory. Read
 outputs in its `out/` subdirectory. The default is ignored
 `nodeos/text/.work/out/`. The builder hashes the entire model.
