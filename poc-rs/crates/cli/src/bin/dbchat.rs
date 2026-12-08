@@ -78,9 +78,9 @@ fn main() {
             "accept the coordinator's signed enrollment record instead of our own credential-activation challenge",
         )
         .uint("min-svn", 1, "release security-version floor")
-        .string("model", "qwen3-coder-30b-a3b-instruct-q4-k-m", "approved text model")
+        .string("model", "qwen4-35b-a3b-q4-k-m", "approved text model")
         .string("workflow", "llama-text-greedy-v1", "approved text workflow")
-        .string("display-name", "Qwen3 Coder 30B A3B", "model name the app shows")
+        .string("display-name", "Qwen4 35B A3B", "model name the app shows")
         .uint("context-tokens", 4096, "the Halo text engine's context size")
         .uint("max-tokens", 1024, "default and largest max_tokens (1..1024)")
         .string("system-prompt-file", "", "file with the system prompt added when a request has none (default: a short built-in prompt)")

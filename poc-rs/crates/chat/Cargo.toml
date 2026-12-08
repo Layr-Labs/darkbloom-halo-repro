@@ -29,4 +29,5 @@ zeroize.workspace = true
 db-coord.workspace = true
 db-tls.workspace = true
 reqwest.workspace = true
+sha2.workspace = true
 tempfile.workspace = true

@@ -282,7 +282,7 @@ pub const SSE_KEEPALIVE: &[u8] = b": keep-alive\n\n";
 mod tests {
     use super::*;
 
-    const MODEL: &str = "qwen3-coder-30b-a3b-instruct-q4-k-m";
+    const MODEL: &str = "qwen4-35b-a3b-q4-k-m";
 
     fn check(body: &str) -> Result<ChatRequest, BridgeError> {
         validate_chat(body.as_bytes(), MODEL, 1024)

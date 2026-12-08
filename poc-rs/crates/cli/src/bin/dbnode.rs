@@ -140,7 +140,7 @@ fn run(args: &[String]) {
         .string("engine", "comfy", "comfy, llama or fake")
         .string("boot-profile", "type1", "type1 or uki (must match coordinator PCR policy)")
         .string("llama-url", "http://127.0.0.1:8080", "llama-server loopback URL")
-        .string("text-model-id", "qwen3-coder-30b-a3b-instruct-q4-k-m", "approved text model ID")
+        .string("text-model-id", "qwen4-35b-a3b-q4-k-m", "approved text model ID")
         .string("text-model", "", "approved GGUF file")
         .string("text-model-sha256", "", "expected GGUF SHA-256")
         .string("text-workflow", "", "approved fixed text workflow JSON")

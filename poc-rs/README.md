@@ -216,7 +216,7 @@ need this.
 | `-release-pub`, `-log-pub` | required | The pinned release-signing key and release-log key. |
 | `-min-svn` | `1` | The release security-version floor. Use the coordinator's value. |
 | `-trust-enrollment`, `-enrollment-pub` | off | Accept the coordinator's signed enrollment record instead of the bridge's own credential challenge. `-enrollment-pub` is then required. |
-| `-model`, `-workflow`, `-display-name` | `qwen3-coder-30b-a3b-instruct-q4-k-m`, `llama-text-greedy-v1`, `Qwen3 Coder 30B A3B` | The approved text model and workflow, and the name the app shows. |
+| `-model`, `-workflow`, `-display-name` | `qwen4-35b-a3b-q4-k-m`, `llama-text-greedy-v1`, `Qwen4 35B A3B` | The approved text model and workflow, and the name the app shows. |
 | `-context-tokens` | `4096` | The Halo text engine's context size (`TEXT_CONTEXT_SIZE` in the Node OS text build). |
 | `-max-tokens` | `1024` | The default and the largest `max_tokens` of a request. |
 | `-system-prompt-file` | a short built-in prompt | The system prompt that the bridge adds when a request has none. |
@@ -238,9 +238,16 @@ Text jobs accept only the `attested` and `attested+encrypted-memory` tiers.
 A chat request has 1 to 64 messages. Each message has the role `system`, `user` or `assistant` and string content.
 The last message is the user's. `max_tokens` is optional, from 1 to `-max-tokens`.
 
-The prompt is Qwen3-Coder's ChatML with an open assistant turn, because the Halo text engine sends the prompt to
-llama-server's raw completions endpoint. The bridge puts a word joiner (U+2060) between `<` and `|` in message text.
-So a visitor cannot open or close a turn. When a request has no system message, the bridge adds its own. The bridge
+The prompt is Qwen4's ChatML with thinking off and an open assistant turn, because the Halo text engine sends the
+prompt to llama-server's raw completions endpoint. The model's template renders it this way with
+`reasoning_effort = off`. The prompt starts with the fixed turn `<|im_start|>system\nReasoning effort is set to
+off.<|im_end|>\n`. Every assistant turn starts with an empty thinking block, `<|im_start|>assistant\n<think></think>`,
+and the template trims the text of earlier replies. The prompt ends with that open turn. In message text, the bridge
+puts a word joiner (U+2060) after each `<` that starts `<|` or a special token of the model's vocabulary, such as
+`</think>` or `<tool_call>`. So a visitor cannot open or close a turn or a thinking block. The token list is
+`crates/chat/src/qwen4-special-tokens.txt`, the output of `tools/text-model/gguf-special-tokens.py` for the served
+GGUF. When a request has no system message, the bridge adds its own. From the reply, the bridge removes end-of-turn
+tokens at the end, and a thinking block or a stray `</think>` at the start. The bridge
 drops the oldest messages until the prompt fits. The prompt must be at most 8 KiB. Its estimated tokens plus
 `max_tokens` plus 64 must fit `-context-tokens`. The estimate is one token per 3 bytes.
 
