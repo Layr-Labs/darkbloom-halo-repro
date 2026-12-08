@@ -48,6 +48,8 @@ pub struct LlamaConfig {
 
 /// A single-model text engine. Every request that can reach llama-server is
 /// followed by a supervised process restart before the GPU slot is reused.
+/// The restart is asked for after the job and runs after its result is
+/// returned, as for ComfyUI; the next job waits until the new process is ready.
 pub struct Llama {
     cfg: LlamaConfig,
     http: LlamaHttp,
@@ -218,11 +220,9 @@ impl Llama {
         let inference_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
         // The HTTP future has been dropped before this point on cancellation.
         // A restart is required even when the server rejected the request:
-        // it may already have parsed and retained the prompt.
-        let cleanup = active.settle().await;
-        if cleanup.is_err() {
-            return Err(EngineError::unavailable());
-        }
+        // it may already have parsed and retained the prompt. The restart runs
+        // after the result is returned; the next job waits for it.
+        active.restart_after();
         let mut output = outcome?;
         output.units.gpu_millis = inference_ms;
         progress(output.units.completion_tokens, req.max_tokens);

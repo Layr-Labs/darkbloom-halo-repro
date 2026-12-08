@@ -102,9 +102,10 @@ impl LlamaRecycler {
     }
 }
 
-/// Owns the GPU slot while a request can have reached llama-server. Dropping
-/// the generation future (including a caller timeout) still asks the
-/// supervisor to kill that process and keeps the slot held during cleanup.
+/// Owns the GPU slot while a request can have reached llama-server. After the
+/// job, and also when the generation future is dropped (a caller timeout),
+/// it asks the supervisor to kill that process and keeps the slot held until
+/// the new one is ready.
 pub(super) struct Active {
     recycler: LlamaRecycler,
     slot: Option<OwnedMutexGuard<Slot>>,
@@ -129,31 +130,34 @@ impl Active {
         self.reached = true;
     }
 
-    pub(super) async fn settle(&mut self) -> Result<(), EngineError> {
-        let Some(slot) = self.slot.as_mut() else { return Err(EngineError::unavailable()) };
-        if slot.pending.is_none() {
-            self.recycler.request(slot);
-        }
-        let result = self.recycler.settle(slot).await;
-        self.reached = false;
-        result
+    /// After a job: asks for a restart and returns at once, so the job's
+    /// result does not wait for it. A spawned task keeps the GPU slot until
+    /// the new process is ready (and warmed up); the next job waits for that.
+    pub(super) fn restart_after(mut self) {
+        self.reached = true;
+        self.hand_off();
     }
-}
 
-impl Drop for Active {
-    fn drop(&mut self) {
-        if !self.reached {
-            return;
-        }
+    fn hand_off(&mut self) {
         let Some(mut slot) = self.slot.take() else { return };
         if slot.pending.is_none() {
             self.recycler.request(&mut slot);
         }
+        // Without a runtime the slot is released with the restart still
+        // pending: the next job waits for it before it runs.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let recycler = self.recycler.clone();
             runtime.spawn(async move {
                 let _ = recycler.settle(&mut slot).await;
             });
+        }
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        if self.reached {
+            self.hand_off();
         }
     }
 }

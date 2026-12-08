@@ -33,6 +33,8 @@ enum Mode {
 
 struct MockState {
     generation: AtomicU64,
+    /// How long the mock supervisor takes to bring up a new process.
+    restart_ms: AtomicU64,
     data: Mutex<MockData>,
 }
 
@@ -112,8 +114,11 @@ async fn env() -> Env {
     let recycle = tmp.path().join("control");
     std::fs::create_dir(&recycle).unwrap();
     std::fs::write(recycle.join("engine.gen"), "1 101\n").unwrap();
-    let state =
-        Arc::new(MockState { generation: AtomicU64::new(1), data: Mutex::new(MockData { mode: Mode::Complete, requests: Vec::new() }) });
+    let state = Arc::new(MockState {
+        generation: AtomicU64::new(1),
+        restart_ms: AtomicU64::new(0),
+        data: Mutex::new(MockData { mode: Mode::Complete, requests: Vec::new() }),
+    });
     let router = Router::new().route("/health", get(health)).route("/v1/completions", post(complete)).with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -124,6 +129,7 @@ async fn env() -> Env {
         loop {
             if control.join("restart").exists() {
                 std::fs::remove_file(control.join("restart")).unwrap();
+                tokio::time::sleep(Duration::from_millis(state_for_supervisor.restart_ms.load(Ordering::SeqCst))).await;
                 let next = state_for_supervisor.generation.fetch_add(1, Ordering::SeqCst) + 1;
                 std::fs::write(control.join("engine.gen"), format!("{next} {}\n", next + 100)).unwrap();
             }
@@ -234,6 +240,8 @@ async fn fixed_warmup_runs_after_each_restart() {
     cfg.warmup = true;
     let engine = Llama::connect(cfg).await.unwrap();
     generate(&engine, &request("consumer text", 8), CancellationToken::new()).await.unwrap();
+    // The restart and its warm-up run after the result is returned.
+    eventually(|| count(&e.state) == 3).await;
     let data = e.state.data.lock().unwrap();
     assert_eq!(data.requests.len(), 3);
     assert_eq!(data.requests[0].1["prompt"], "warmup");
@@ -286,7 +294,9 @@ async fn cancellation_and_abandonment_restart_before_next_request() {
     e.state.data.lock().unwrap().mode = Mode::Hang;
     let previous = count(&e.state);
     let req = request("PRIVATE-CANARY abandoned", 8);
-    let dropped = tokio::time::timeout(Duration::from_millis(200), generate(&engine, &req, CancellationToken::new())).await;
+    // Long enough for the restart after "second" (it runs after that result)
+    // to finish, so the abandoned request reaches the server.
+    let dropped = tokio::time::timeout(Duration::from_millis(1500), generate(&engine, &req, CancellationToken::new())).await;
     assert!(dropped.is_err());
     assert!(count(&e.state) > previous);
     e.state.data.lock().unwrap().mode = Mode::Complete;
@@ -295,4 +305,24 @@ async fn cancellation_and_abandonment_restart_before_next_request() {
     let abandoned_generation = data.requests[2].0;
     let fourth_generation = data.requests[3].0;
     assert!(fourth_generation > abandoned_generation);
+}
+
+#[tokio::test]
+async fn result_returns_before_the_restart_and_the_next_job_waits() {
+    let e = env().await;
+    let engine = Llama::connect(e.cfg.clone()).await.unwrap();
+    // The new process takes 1.5 s to come up after each restart.
+    e.state.restart_ms.store(1500, Ordering::SeqCst);
+    let before = e.state.generation.load(Ordering::SeqCst);
+    let t = std::time::Instant::now();
+    generate(&engine, &request("first", 8), CancellationToken::new()).await.unwrap();
+    assert!(t.elapsed() < Duration::from_millis(1000), "the result waited for the restart: {:?}", t.elapsed());
+    // The restart was asked for: the supervisor took the request.
+    eventually(|| !e.cfg.recycle.as_ref().unwrap().join("restart").exists()).await;
+    let t = std::time::Instant::now();
+    generate(&engine, &request("second", 8), CancellationToken::new()).await.unwrap();
+    assert!(t.elapsed() >= Duration::from_millis(500), "the second job did not wait for the new process: {:?}", t.elapsed());
+    let data = e.state.data.lock().unwrap();
+    assert_eq!(data.requests[0].0, before);
+    assert!(data.requests[1].0 > data.requests[0].0, "the second job ran in the first job's process");
 }
