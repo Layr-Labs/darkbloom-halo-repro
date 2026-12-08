@@ -146,6 +146,8 @@ RUN test -n "$MICROCODE_VERSION" \
 # Optional booth time sync. Debian's chrony package; build/generated replaces
 # its chrony.conf, and the final step runs its restricted client unit
 # (chronyd-restricted.service: _chrony from the start, CAP_SYS_TIME only).
+# scripts/stage-time-sync.py owns the time sync files; the final step checks
+# them against its SHA-256 list and that chronyd accepts the configuration.
 RUN case "$TIME_SYNC" in \
       0) ;; \
       1) apt-get update \
@@ -291,13 +293,10 @@ RUN chmod -R go-w /usr/share/darkbloom /usr/lib/darkbloom /etc/systemd /etc/sysc
     fi \
  && if test "$TIME_SYNC" = 1; then \
       chmod -R go-w /etc/chrony /etc/nftables.d \
-      && test -s /usr/share/darkbloom/time-ca.pem && test -s /etc/nftables.d/darkbloom-time.nft \
+      && sha256sum -c --quiet /usr/share/darkbloom/time-sync.sha256 \
+      && test "$(wc -l </usr/share/darkbloom/time-sync.sha256)" = 3 \
       && test "$(ls -A /etc/nftables.d)" = darkbloom-time.nft \
-      && chronyd -p -f /etc/chrony/chrony.conf >/tmp/chrony-effective \
-      && test "$(grep -c '^server ' /tmp/chrony-effective)" = 1 \
-      && ! grep -Eq '^(pool|peer|sourcedir|confdir|include|allow|local|refclock|rtcsync|keyfile|ntsserverkey|ntsservercert|bindcmdaddress) ' /tmp/chrony-effective \
-      && grep -qx 'nosystemcert' /tmp/chrony-effective && grep -qx 'cmdport 0' /tmp/chrony-effective \
-      && rm /tmp/chrony-effective \
+      && chronyd -p -f /etc/chrony/chrony.conf >/dev/null \
       && test "$(id -nG _chrony)" = _chrony \
       && test -s /usr/lib/systemd/system/chronyd-restricted.service \
       && systemctl disable chrony.service && systemctl mask chrony.service \
@@ -305,7 +304,8 @@ RUN chmod -R go-w /usr/share/darkbloom /usr/lib/darkbloom /etc/systemd /etc/sysc
     else \
       test "$TIME_SYNC" = 0 \
       && ! dpkg-query -W chrony >/dev/null 2>&1 && ! getent passwd _chrony >/dev/null \
-      && test ! -e /etc/chrony && test ! -e /etc/nftables.d && test ! -e /usr/share/darkbloom/time-ca.pem; \
+      && test ! -e /etc/chrony && test ! -e /etc/nftables.d && test ! -e /usr/share/darkbloom/time-ca.pem \
+      && test ! -e /usr/share/darkbloom/time-sync.sha256; \
     fi \
  && mkdir -p /usr/share/darkbloom/models \
  && systemctl enable dbnode.service dbnode-engine.service NetworkManager.service NetworkManager-wait-online.service \

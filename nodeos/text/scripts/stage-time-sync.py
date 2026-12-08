@@ -1,22 +1,27 @@
 #!/usr/bin/python3
 """Stage authenticated time sync (chrony with NTS) into the image build context.
 
-Usage: stage-time-sync.py COORDINATOR TIME_CA_CERT GENERATED_ROOT
+Usage: stage-time-sync.py COORDINATOR CA_CERT TIME_CA_CERT GENERATED_ROOT
 
 The time server is the coordinator's host, so COORDINATOR (the agent's
 wss:// URL) must name an IPv4 address. TIME_CA_CERT is the public PEM of the
-CA that issued the time server's NTS certificate; it must hold only CA
-certificates (never a key) that are valid now. Writes into GENERATED_ROOT:
+time CA, the CA that issued the time server's NTS certificate. It must hold
+only CA certificates (never a key) that are valid now, and none of them may be
+in CA_CERT, the coordinator's TLS CA. Writes into GENERATED_ROOT:
 
 - usr/share/darkbloom/time-ca.pem: the only certificates chronyd trusts;
-- etc/chrony/chrony.conf: one NTS server, bounded steps and slews, no NTP
-  server port, no command port, no drift or key file (see STEP_LIMIT_S);
+- etc/chrony/chrony.conf: one NTS server, bounded steps and slews (see
+  STEP_LIMIT_S), no NTP server port, no command port, no drift or key file;
 - etc/nftables.d/darkbloom-time.nft: chronyd may send only NTP (UDP 123) and
   NTS-KE (TCP 4460) to the time server, and no other process may send NTP or
-  NTS-KE anywhere.
+  NTS-KE anywhere;
+- usr/share/darkbloom/time-sync.sha256: the SHA-256 of those three files. The
+  Containerfile checks the image against it, so this script is the one
+  definition of the time sync files.
 
 Prints the time server address for build-inputs.json.
 """
+import hashlib
 import ipaddress
 from pathlib import Path
 import re
@@ -28,17 +33,19 @@ from urllib.parse import urlsplit
 CA_PATH = "usr/share/darkbloom/time-ca.pem"
 CHRONY_CONF = "etc/chrony/chrony.conf"
 NFT_RULES = "etc/nftables.d/darkbloom-time.nft"
+MANIFEST = "usr/share/darkbloom/time-sync.sha256"
 NTP_PORT = 123
 NTS_KE_PORT = 4460
 CHRONY_USER = "_chrony"
-# The largest offset one clock update may correct, at boot and later. A larger
+# The largest offset one clock update may correct, steps included. A larger
 # offset is ignored, every time (maxchange ... 0 -1): the clock keeps its own
-# time and the coordinator shows the offset.
+# time, and the coordinator shows the offset.
 STEP_LIMIT_S = 300
-# Steps happen only above this offset and only in the first STEP_UPDATES updates.
+# Steps happen only above this offset and only in the first STEP_UPDATES
+# accepted updates after chronyd starts.
 STEP_THRESHOLD_S = 0.1
 STEP_UPDATES = 3
-# After the boot steps, the clock moves at most SLEW_PPM + DRIFT_PPM
+# After those steps, the clock moves at most SLEW_PPM + DRIFT_PPM
 # (1000 ppm, 3.6 s an hour) away from its own rate.
 SLEW_PPM = 500
 DRIFT_PPM = 500
@@ -55,29 +62,40 @@ def server_address(coordinator):
     except ValueError:
         raise ValueError("Time sync needs the coordinator at an IPv4 address, not a name") from None
     if address.version != 4 or address.is_loopback or address.is_link_local or address.is_unspecified \
-            or address.is_multicast:
+            or address.is_multicast or address.is_reserved:
         raise ValueError("Time sync needs a non-loopback unicast IPv4 coordinator address")
     return str(address)
 
 
-def ca_text(path, now=None):
-    """The CA PEM text after checks: only CA certificates, each valid at `now`."""
-    text = Path(path).read_text(encoding="ascii")
+def certificates(text):
+    """The DER bytes of each PEM certificate in `text`; ValueError on anything else."""
     blocks = PEM_BLOCK.findall(text)
     if not blocks or set(blocks) != {"CERTIFICATE"} or PEM_BLOCK.sub("", text).strip():
-        raise ValueError("TIME_CA_CERT must hold only PEM certificates")
+        raise ValueError("A CA file must hold only PEM certificates")
+    return [ssl.PEM_cert_to_DER_cert(m.group(0)) for m in PEM_BLOCK.finditer(text)]
+
+
+def ca_text(path, coordinator_ca=None, now=None):
+    """The time CA's PEM text after checks: only CA certificates, each valid at
+    `now`, none of them shared with the coordinator's TLS CA file."""
+    text = Path(path).read_text(encoding="ascii")
+    ders = certificates(text)
+    if len(set(ders)) != len(ders):
+        raise ValueError("TIME_CA_CERT holds the same certificate twice")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     try:
         context.load_verify_locations(cafile=str(path))
     except ssl.SSLError:
         raise ValueError("TIME_CA_CERT is not a readable certificate file") from None
     authorities = context.get_ca_certs()
-    if len(authorities) != len(blocks):
+    if len(authorities) != len(ders):
         raise ValueError("TIME_CA_CERT must hold only CA certificates")
     now = time.time() if now is None else now
     for cert in authorities:
         if not ssl.cert_time_to_seconds(cert["notBefore"]) <= now < ssl.cert_time_to_seconds(cert["notAfter"]):
             raise ValueError("A TIME_CA_CERT certificate is not valid now")
+    if coordinator_ca is not None and set(ders) & set(certificates(Path(coordinator_ca).read_text(encoding="ascii"))):
+        raise ValueError("TIME_CA_CERT must be its own CA, not the coordinator's TLS CA")
     return text if text.endswith("\n") else text + "\n"
 
 
@@ -107,6 +125,9 @@ def nft_rules(server):
         f'        meta skuid "{CHRONY_USER}" ip daddr {server} udp dport {NTP_PORT} accept\n'
         f'        meta skuid "{CHRONY_USER}" ip daddr {server} tcp dport {NTS_KE_PORT} accept\n'
         f'        meta skuid "{CHRONY_USER}" reject with icmpx type admin-prohibited\n'
+        "        # The last packets of a closed NTS-KE connection have no socket owner. Only\n"
+        "        # chronyd can open that connection, because the next rule rejects any other SYN.\n"
+        f"        ip daddr {server} tcp dport {NTS_KE_PORT} ct state established accept\n"
         f"        udp dport {NTP_PORT} reject with icmpx type admin-prohibited\n"
         f"        tcp dport {NTS_KE_PORT} reject with icmpx type admin-prohibited\n"
         "    }\n"
@@ -114,23 +135,27 @@ def nft_rules(server):
     )
 
 
-def stage(coordinator, ca_cert, generated, now=None):
+def stage(coordinator, coordinator_ca, ca_cert, generated, now=None):
     server = server_address(coordinator)
-    ca = ca_text(ca_cert, now)
+    ca = ca_text(ca_cert, coordinator_ca, now)
     root = Path(generated)
+    rows = []
     for relative, content in ((CA_PATH, ca), (CHRONY_CONF, chrony_conf(server)), (NFT_RULES, nft_rules(server))):
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "x", encoding="ascii") as f:
             f.write(content)
+        rows.append(f"{hashlib.sha256(content.encode('ascii')).hexdigest()}  /{relative}\n")
+    with open(root / MANIFEST, "x", encoding="ascii") as f:
+        f.write("".join(rows))
     return server
 
 
 def main(argv):
-    if len(argv) != 4:
+    if len(argv) != 5:
         raise SystemExit(__doc__.split("\n\n")[1])
     try:
-        print(stage(argv[1], argv[2], argv[3]))
+        print(stage(argv[1], argv[2], argv[3], argv[4]))
     except (OSError, ValueError) as error:
         raise SystemExit(str(error))
 
