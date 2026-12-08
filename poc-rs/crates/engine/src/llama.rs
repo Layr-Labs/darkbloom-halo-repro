@@ -1,21 +1,24 @@
 //! A bounded llama.cpp text adapter. Consumer text reaches only the local
-//! `llama-server`; the agent encrypts the resulting bytes for the consumer.
+//! `llama-server`, over its UNIX socket; the agent encrypts the resulting
+//! bytes for the consumer. `nodeos/text/engine-contract.json` fixes the
+//! routes and the one request this adapter sends.
 
 mod recycle;
 
 use crate::comfy::recycle::{GEN_FILE, read_generation};
-use crate::{BoxFuture, Engine, EngineError, Output, Progress};
+use crate::{BoxFuture, Engine, EngineError, EngineFacts, Output, Progress};
 use db_release::{Artifact, Model};
 use db_tpmattest::ModelReport;
 use db_wire::{JobRequest, ModelCap, Units};
-use recycle::{Active, LlamaRecycler, Slot};
-use reqwest::{StatusCode, Url};
+use recycle::{Active, Budget, Cause, JobEnd, LlamaRecycler, Slot};
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -23,13 +26,31 @@ const WORKFLOW_ID: &str = "llama-text-greedy-v1";
 const ENDPOINT: &str = "/v1/completions";
 const RESPONSE_LIMIT: usize = 1 << 20;
 const WORKFLOW_LIMIT: u64 = 4096;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+/// A job's deadline: a base plus a time per allowed token
+/// (`nodeos/text/engine-contract.json` "job_deadline"), at most 132.4 s.
+const DEADLINE_BASE: Duration = Duration::from_millis(30_000);
+const DEADLINE_PER_TOKEN: Duration = Duration::from_millis(100);
+/// Most jobs one process may serve (the agent's flag range).
+pub const MAX_RECYCLE_JOBS: u32 = 64;
+/// Most minutes a process that served a job may live (the agent's flag range).
+pub const MAX_RECYCLE_AGE: Duration = Duration::from_secs(60 * 60);
+
+fn job_deadline(max_tokens: i64) -> Duration {
+    let tokens = u32::try_from(max_tokens.clamp(0, db_wire::MAX_TEXT_TOKENS)).unwrap_or(0);
+    DEADLINE_BASE.saturating_add(DEADLINE_PER_TOKEN.saturating_mul(tokens))
+}
+
+/// The HTTP client's bound on any one request, the warm-up included.
+fn request_timeout() -> Duration {
+    job_deadline(db_wire::MAX_TEXT_TOKENS)
+}
 
 /// A llama.cpp instance serving one pinned GGUF text model.
 #[derive(Debug, Clone)]
 pub struct LlamaConfig {
-    /// Plain HTTP loopback URL, e.g. `http://127.0.0.1:8080`.
-    pub url: String,
+    /// llama-server's UNIX socket (absolute path), e.g.
+    /// `/run/dbnode-llama/run/llama.sock`. llama-server has no other listener.
+    pub socket: PathBuf,
     /// Alias advertised by the supervised llama-server.
     pub model_id: String,
     /// GGUF file that the supervisor loads.
@@ -44,10 +65,31 @@ pub struct LlamaConfig {
     pub recycle: Option<PathBuf>,
     /// Run a fixed, non-consumer warm-up after each process restart.
     pub warmup: bool,
+    /// Restart budget: jobs one llama-server process may serve, 1 to
+    /// [`MAX_RECYCLE_JOBS`]. 1 (the default everywhere but kiosk images)
+    /// restarts it after every job.
+    pub recycle_jobs: u32,
+    /// Restart budget: a process that served a job is restarted at this
+    /// age, also when idle (at most [`MAX_RECYCLE_AGE`]).
+    pub recycle_age: Duration,
 }
 
-/// A single-model text engine. Every request that can reach llama-server is
-/// followed by a supervised process restart before the GPU slot is reused.
+/// A single-model text engine. One llama-server process serves at most the
+/// restart budget (`recycle_jobs` jobs, and only until `recycle_age`); any
+/// error, cancel, abandoned request, time-out, reported prompt reuse, failed
+/// check or crash restarts it before the next job. With a budget of 1 every
+/// job that can reach llama-server is followed by a supervised restart.
+/// A restart is asked for after the job and runs after its result is
+/// returned, as for ComfyUI; the next job waits until the new process is ready.
+///
+/// Between the jobs of one process, llama.cpp's request code, not a process
+/// boundary, separates them: every request is the contract's one fixed
+/// request (`cache_prompt: false`, one slot, no speculation), and only the
+/// agent and the supervisor can reach the socket. llama.cpp offers no
+/// isolation between the requests of one process (its SECURITY.md); a memory
+/// bug in it would reach the later jobs of the same process. The budget
+/// bounds that, and kiosk images, which serve booth traffic only, are the
+/// only ones with a budget above 1.
 pub struct Llama {
     cfg: LlamaConfig,
     http: LlamaHttp,
@@ -59,7 +101,7 @@ pub struct Llama {
 
 impl std::fmt::Debug for Llama {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Llama").field("model_id", &self.cfg.model_id).field("url", &self.cfg.url).finish_non_exhaustive()
+        f.debug_struct("Llama").field("model_id", &self.cfg.model_id).field("socket", &self.cfg.socket).finish_non_exhaustive()
     }
 }
 
@@ -139,7 +181,7 @@ impl Llama {
         let Some(dir) = cfg.recycle.clone() else {
             return Err(EngineError("llama process recycling is required for private text".to_owned()));
         };
-        let http = LlamaHttp::new(&cfg.url)?;
+        let http = LlamaHttp::new(&cfg.socket)?;
         let hash_cfg = cfg.clone();
         let (workflow, model_file) = tokio::task::spawn_blocking(move || {
             Ok::<_, EngineError>((workflow_artifact(&hash_cfg.workflow_path)?, model_artifact(&hash_cfg.model_path)?))
@@ -149,18 +191,23 @@ impl Llama {
         if model_file.sha256 != cfg.model_sha256 {
             return Err(EngineError("llama model SHA-256 mismatch".to_owned()));
         }
+        if !(1..=MAX_RECYCLE_JOBS).contains(&cfg.recycle_jobs) || cfg.recycle_age.is_zero() || cfg.recycle_age > MAX_RECYCLE_AGE {
+            return Err(EngineError("llama restart budget is out of range".to_owned()));
+        }
         if read_generation(&dir).is_none() {
             return Err(EngineError(format!("llama process recycling needs a valid {GEN_FILE}")));
         }
         let model = ModelReport { id: cfg.model_id.clone(), files: vec![model_file] };
-        let recycler = LlamaRecycler::new(dir, http.clone(), cfg.model_id.clone(), cfg.warmup);
-        let gpu = Arc::new(tokio::sync::Mutex::new(Slot::default()));
+        let budget = Budget { jobs: cfg.recycle_jobs, age: cfg.recycle_age };
+        let recycler = LlamaRecycler::new(dir, http.clone(), cfg.model_id.clone(), cfg.warmup, budget);
+        let gpu = Arc::new(tokio::sync::Mutex::new(Slot::new()));
         let result = Self { cfg, http, model, workflow, gpu, recycler };
         {
             let mut slot = result.gpu.lock().await;
-            result.recycler.request(&mut slot);
+            result.recycler.request(&mut slot, Cause::Start);
             result.recycler.settle(&mut slot).await?;
         }
+        result.recycler.spawn_age_timer(Arc::downgrade(&result.gpu));
         Ok(result)
     }
 
@@ -194,36 +241,41 @@ impl Llama {
             slot = self.gpu.clone().lock_owned() => slot,
         };
         let mut active = Active::new(self.recycler.clone(), slot);
-        if active.pending() {
-            let deadline = arrived.checked_add(self.recycler.timeout()).unwrap_or(arrived);
-            // A pending restart may include a fixed warm-up. Keep the slot
-            // until that finishes, even if this caller cancels meanwhile.
-            // An outer future drop is covered by Active's restart guard.
-            active.mark_reached();
-            if !active.wait(deadline).await {
-                return Err(EngineError::unavailable());
-            }
-            if cancel.is_cancelled() {
-                return Err(EngineError::cancelled());
-            }
+        let deadline = arrived.checked_add(self.recycler.timeout()).unwrap_or(arrived);
+        if !active.prepare(deadline).await {
+            return Err(EngineError::unavailable());
+        }
+        if cancel.is_cancelled() {
+            return Err(EngineError::cancelled());
         }
         progress(0, req.max_tokens);
         active.mark_reached();
         let start = Instant::now();
         let outcome = tokio::select! {
             biased;
-            () = cancel.cancelled() => Err(EngineError::cancelled()),
-            result = self.http.complete(&self.cfg.model_id, req) => result,
+            () = cancel.cancelled() => Err((EngineError::cancelled(), JobEnd::Cancelled)),
+            result = tokio::time::timeout(job_deadline(req.max_tokens), self.http.complete(&self.cfg.model_id, req)) => match result {
+                Ok(Ok((output, Reuse::None))) => Ok((output, JobEnd::Clean)),
+                Ok(Ok((output, Reuse::Reported | Reuse::Unknown))) => Ok((output, JobEnd::Reused)),
+                Ok(Err(e)) => Err((e, JobEnd::Failed)),
+                Err(_) => Err((EngineError("llama request passed its deadline".to_owned()), JobEnd::TimedOut)),
+            },
         };
         let inference_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
         // The HTTP future has been dropped before this point on cancellation.
         // A restart is required even when the server rejected the request:
-        // it may already have parsed and retained the prompt.
-        let cleanup = active.settle().await;
-        if cleanup.is_err() {
-            return Err(EngineError::unavailable());
-        }
-        let mut output = outcome?;
+        // it may already have parsed and retained the prompt. A restart runs
+        // after the result is returned; the next job waits for it.
+        let mut output = match outcome {
+            Ok((output, end)) => {
+                active.finish(end);
+                output
+            }
+            Err((e, end)) => {
+                active.finish(end);
+                return Err(e);
+            }
+        };
         output.units.gpu_millis = inference_ms;
         progress(output.units.completion_tokens, req.max_tokens);
         Ok(output)
@@ -253,6 +305,10 @@ impl Engine for Llama {
         }]
     }
 
+    fn engine_facts(&self) -> Option<EngineFacts> {
+        Some(self.recycler.engine_facts())
+    }
+
     fn generate<'a>(
         &'a self,
         req: &'a JobRequest,
@@ -263,9 +319,12 @@ impl Engine for Llama {
     }
 }
 
+/// The HTTP origin of every request: the connection goes to the socket, so
+/// the host is never resolved or dialed.
+const ORIGIN: &str = "http://localhost";
+
 #[derive(Clone)]
 struct LlamaHttp {
-    base: String,
     client: reqwest::Client,
 }
 
@@ -286,6 +345,52 @@ struct CompletionResponse {
     model: String,
     choices: Vec<Choice>,
     usage: Usage,
+    /// llama.cpp's reuse reports (`nodeos/text/engine-contract.json`
+    /// "reuse_fields"); the OpenAI route sends the last two.
+    #[serde(default)]
+    tokens_cached: Option<i64>,
+    #[serde(default)]
+    timings: Option<Timings>,
+}
+
+#[derive(Deserialize, Zeroize)]
+struct Timings {
+    #[serde(default)]
+    cache_n: Option<i64>,
+}
+
+#[derive(Deserialize, Zeroize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<i64>,
+}
+
+/// Whether a response reports prompt tokens taken from an earlier request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reuse {
+    /// Every reuse field it has is 0.
+    None,
+    /// A field is above 0.
+    Reported,
+    /// It has no reuse field.
+    Unknown,
+}
+
+impl CompletionResponse {
+    fn reuse(&self) -> Reuse {
+        let fields = [
+            self.tokens_cached,
+            self.usage.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens),
+            self.timings.as_ref().and_then(|t| t.cache_n),
+        ];
+        if fields.iter().flatten().any(|n| *n != 0) {
+            Reuse::Reported
+        } else if fields.iter().all(Option::is_none) {
+            Reuse::Unknown
+        } else {
+            Reuse::None
+        }
+    }
 }
 
 #[derive(Deserialize, Zeroize)]
@@ -297,43 +402,41 @@ struct Choice {
 struct Usage {
     prompt_tokens: i64,
     completion_tokens: i64,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
 }
 
 impl LlamaHttp {
-    fn new(url: &str) -> Result<Self, EngineError> {
-        let parsed = Url::parse(url).map_err(|_| EngineError("llama URL is invalid".to_owned()))?;
-        if parsed.scheme() != "http"
-            || !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-            || parsed.path() != "/"
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-        {
-            return Err(EngineError("llama URL must be a plain HTTP loopback origin".to_owned()));
+    fn new(socket: &Path) -> Result<Self, EngineError> {
+        if !socket.is_absolute() || socket.as_os_str().len() > 107 {
+            return Err(EngineError("llama socket must be an absolute UNIX socket path".to_owned()));
         }
         let no_tls = db_tls::client_config(&db_tls::Trust::Pinned(Vec::new()))
             .map_err(|_| EngineError("llama HTTP client configuration failed".to_owned()))?;
+        // No idle connection is kept between jobs: each request opens its
+        // own connection to the socket.
         let client = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
+            .unix_socket(socket.to_path_buf())
+            .timeout(request_timeout())
+            .pool_max_idle_per_host(0)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .tls_backend_preconfigured(no_tls)
             .build()
             .map_err(|_| EngineError("llama HTTP client configuration failed".to_owned()))?;
-        Ok(Self { base: parsed.as_str().trim_end_matches('/').to_owned(), client })
+        Ok(Self { client })
     }
 
     async fn health(&self) -> bool {
         self.client
-            .get(format!("{}/health", self.base))
+            .get(format!("{ORIGIN}/health"))
             .timeout(Duration::from_secs(5))
             .send()
             .await
             .is_ok_and(|rsp| rsp.status() == StatusCode::OK)
     }
 
-    async fn complete(&self, model: &str, req: &JobRequest) -> Result<Output, EngineError> {
+    async fn complete(&self, model: &str, req: &JobRequest) -> Result<(Output, Reuse), EngineError> {
         let payload = CompletionRequest {
             model,
             prompt: &req.prompt,
@@ -346,7 +449,7 @@ impl LlamaHttp {
         let body = Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| EngineError("llama request encoding failed".to_owned()))?);
         let rsp = self
             .client
-            .post(format!("{}{ENDPOINT}", self.base))
+            .post(format!("{ORIGIN}{ENDPOINT}"))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(bytes::Bytes::from_owner(body))
             .send()
@@ -361,16 +464,22 @@ impl LlamaHttp {
         if !parsed.model.is_empty() && parsed.model != model {
             return Err(EngineError("llama answered for another model".to_owned()));
         }
-        if parsed.choices.len() != 1 || parsed.usage.prompt_tokens < 0 || !(0..=req.max_tokens).contains(&parsed.usage.completion_tokens) {
+        // A token is at least one prompt byte; 16 covers the special tokens.
+        let prompt_bound = i64::try_from(req.prompt.len()).unwrap_or(i64::MAX).saturating_add(16);
+        if parsed.choices.len() != 1
+            || !(0..=prompt_bound).contains(&parsed.usage.prompt_tokens)
+            || !(0..=req.max_tokens).contains(&parsed.usage.completion_tokens)
+        {
             return Err(EngineError("llama response usage or choice count is invalid".to_owned()));
         }
+        let reuse = parsed.reuse();
         let Some(mut choice) = parsed.choices.pop() else {
             return Err(EngineError("llama response has no choice".to_owned()));
         };
         let data = Zeroizing::new(std::mem::take(&mut choice.text).into_bytes());
         let units =
             Units { prompt_tokens: parsed.usage.prompt_tokens, completion_tokens: parsed.usage.completion_tokens, ..Units::default() };
-        Ok(Output { data, mime: "text/plain; charset=utf-8".to_owned(), units })
+        Ok((Output { data, mime: "text/plain; charset=utf-8".to_owned(), units }, reuse))
     }
 }
 

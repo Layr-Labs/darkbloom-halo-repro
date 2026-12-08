@@ -73,6 +73,20 @@ without the kiosk too; `display.kiosk_active` is the signal that the kiosk runs.
 It does not prove what the page shows. This data never changes admission,
 routing or billing.
 
+On images with a text engine the telemetry also carries `engine`: the
+supervisor's generation of the running llama-server, the jobs it served, its
+age, restarts since the agent started by cause (`start`, `error`, `cancel`,
+`timeout`, `health`, `jobs`, `age`, `crash`) and the unit's `MemoryCurrent`.
+The coordinator keeps it in its provider state only; it is not in
+`/v1/live`, because restart causes would show which job failed.
+
+`dbnode run -engine llama` reaches llama-server only over its UNIX socket
+(`-llama-socket`, default `/run/dbnode-llama/run/llama.sock`). Its restart
+budget: `-engine-recycle-jobs` (1-64, default 1: a new process for every job)
+and `-engine-recycle-age` (1m-60m, default 10m). Only the kiosk image's
+`dbnode` drop-in sets a budget above 1, from
+[`nodeos/text/engine-contract.json`](../nodeos/text/engine-contract.json).
+
 ## Local source checks
 
 From the repository root, run `bash tools/repro/check.sh`. For focused Rust

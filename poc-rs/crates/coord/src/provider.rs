@@ -371,6 +371,31 @@ async fn on_provider_frame(s: &Arc<Server>, p: &Arc<Provider>, data: &[u8]) -> R
             if let Some(t) = crate::live::sane_telemetry(data)
                 && let Some((_, ps)) = s.lock().conns.get_mut(&p.conn_id)
             {
+                // The text engine's process facts reach the operator's log
+                // when a process or a restart count changes, never the live feed.
+                let before = ps.telemetry.as_ref().and_then(|(old, _)| old.engine.as_ref()).map(|e| (e.generation, e.restarts));
+                if let Some(e) = t.engine.as_ref()
+                    && before != Some((e.generation, e.restarts))
+                {
+                    let r = e.restarts;
+                    logf!(
+                        s.cfg.logger,
+                        "provider {}: engine generation {:?}, {} jobs, age {:?} s, memory {:?} B; restarts start {} error {} cancel {} timeout {} health {} jobs {} age {} crash {}",
+                        p.id,
+                        e.generation,
+                        e.jobs_in_generation,
+                        e.generation_age_s,
+                        e.mem_current_bytes,
+                        r.start,
+                        r.error,
+                        r.cancel,
+                        r.timeout,
+                        r.health,
+                        r.jobs,
+                        r.age,
+                        r.crash
+                    );
+                }
                 ps.telemetry = Some((t, GoTime::now_utc()));
             }
             Ok(())

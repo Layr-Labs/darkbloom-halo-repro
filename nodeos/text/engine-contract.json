@@ -1,0 +1,68 @@
+{
+  "v": 1,
+  "about": "The text engine contract: the one owner of the boundary between jobs in llama-server (invariant J, warm-engine design rev 2.1). Only the agent can send llama-server a request, and every request is the one fixed request. Read by tests/test_engine_contract.py (the image source), scripts/check-image-grants.py (the built image), poc-rs/crates/engine/tests/llama.rs (every request the agent sends), scripts/stage-display.py (the kiosk budget) and scripts/test-engine-boundary.py (the pinned binary on a Halo GPU). Change it only with a new run of test-engine-boundary.py.",
+  "unit": "dbnode-llama.service",
+  "program": "/usr/bin/llama-server",
+  "args": [
+    "--host", "/run/dbnode-llama/run/llama.sock",
+    "--model", "/usr/share/darkbloom/models/text/model.gguf",
+    "--alias", "${DB_TEXT_MODEL_ID}",
+    "--ctx-size", "${DB_TEXT_CONTEXT_SIZE}",
+    "--parallel", "1",
+    "--n-gpu-layers", "${DB_TEXT_GPU_LAYERS}",
+    "--threads", "${DB_TEXT_THREADS}",
+    "--no-webui",
+    "--no-slots",
+    "--no-cache-prompt",
+    "--no-cache-idle-slots",
+    "--cache-ram", "0",
+    "--log-disable"
+  ],
+  "denied_arg_prefixes_note": "Never in args (D7: no speculative decoding while a budget is above 1; no route, cache or slot flag that reaches or keeps another job's state).",
+  "denied_arg_prefixes": [
+    "--spec-", "--draft", "-md", "--model-draft", "--mtp", "--lookup", "--prompt-cache", "--slots", "--slot-",
+    "--metrics", "--props", "--cache-prompt", "--cache-reuse", "--cache-idle-slots", "--api-", "--port", "--webui",
+    "--embedding", "--rerank", "--lora", "--control-vector", "--mmproj", "--path"
+  ],
+  "environment": {
+    "HOME": "/run/dbnode-llama/run",
+    "TMPDIR": "/tmp"
+  },
+  "environment_file": "/usr/share/darkbloom/engine.env",
+  "environment_file_keys": ["DB_TEXT_MODEL_ID", "DB_TEXT_CONTEXT_SIZE", "DB_TEXT_GPU_LAYERS", "DB_TEXT_THREADS"],
+  "denied_environment_prefixes": ["LLAMA_", "GGML_"],
+  "socket": "/run/dbnode-llama/run/llama.sock",
+  "socket_parent": {"path": "/run/dbnode-llama", "mode": "0750", "user": "root", "group": "dbjobs"},
+  "runtime_directory": {"name": "dbnode-llama/run", "mode": "0750", "user": "dbengine", "group": "dbjobs"},
+  "socket_group": "dbjobs",
+  "socket_clients": ["dbnode.service", "dbnode-engine.service", "dbnode-llama.service"],
+  "socket_hidden_from": ["NetworkManager.service", "wpa_supplicant.service"],
+  "trusted_root_units_note": "Root services that can open the socket directory (CAP_DAC_OVERRIDE and the like) and stay in the measured trusted base (D11). scripts/check-image-grants.py lists every service of the built image that can reach the directory and fails on one that is in neither list.",
+  "trusted_root_units": [
+    "darkbloom-offline-calibration.service",
+    "dbnode-gpu.service",
+    "emergency.service",
+    "rescue.service",
+    "nodeos-return.service"
+  ],
+  "trusted_package_root_units_note": "Root services from Debian packages that can reach the socket directory, as the image check lists them. Reviewed per image revision (D11); empty until the first image built from this contract lists them.",
+  "trusted_package_root_units": [],
+  "routes": [
+    {"method": "GET", "path": "/health"},
+    {"method": "POST", "path": "/v1/completions"}
+  ],
+  "request": {
+    "content_type": "application/json",
+    "fields": ["model", "prompt", "max_tokens", "temperature", "seed", "cache_prompt", "stream"],
+    "fixed": {"temperature": 0, "cache_prompt": false, "stream": false}
+  },
+  "reuse_fields": ["tokens_cached", "usage.prompt_tokens_details.cached_tokens", "timings.cache_n"],
+  "job_deadline": {"base_ms": 30000, "per_token_ms": 100},
+  "budget": {
+    "default": {"jobs": 1, "age": "10m"},
+    "kiosk": {"jobs": 16, "age": "10m"}
+  },
+  "memory_max": "16G",
+  "memory_max_note": "D5: the peak over 200 jobs with these flags plus 25 %. 16G is the optimizer's 12.08 GiB RSS plus 25 %, rounded up; scripts/test-engine-boundary.py --memory-jobs 200 measures the value before the image build and the calibration boot confirms it.",
+  "runtime_max": "15min"
+}

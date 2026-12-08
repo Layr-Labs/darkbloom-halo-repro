@@ -59,6 +59,13 @@ pub(crate) struct Generation {
     pid: u64,
 }
 
+impl Generation {
+    /// The supervisor's counter: one number per engine process.
+    pub(crate) fn number(&self) -> u64 {
+        self.generation
+    }
+}
+
 impl std::fmt::Display for Generation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}, pid {}", self.generation, self.pid)

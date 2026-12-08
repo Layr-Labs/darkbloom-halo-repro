@@ -6,6 +6,8 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 umask 027
 CTL=/run/dbnode-control
 UNIT=dbnode-llama.service
+# nodeos/text/engine-contract.json "socket".
+SOCKET=/run/dbnode-llama/run/llama.sock
 [[ $(id -u) == 0 && -d $CTL && ! -L $CTL ]]
 stop() { systemctl stop "$UNIT" >/dev/null 2>&1 || true; exit 0; }
 trap stop TERM INT
@@ -21,14 +23,14 @@ while true; do
     # Restart is synchronous: PID 1 tears down the complete old cgroup first.
     systemctl restart "$UNIT"
     ready=0
-    for ((attempt=0; attempt<1200; attempt++)); do
+    for ((attempt=0; attempt<6000; attempt++)); do
         pid=$(systemctl show --property=MainPID --value "$UNIT")
-        if [[ $pid =~ ^[1-9][0-9]*$ ]] && curl --noproxy '*' --max-time 1 --fail --silent --output /dev/null http://127.0.0.1:8080/health; then
+        if [[ $pid =~ ^[1-9][0-9]*$ ]] && curl --noproxy '*' --unix-socket "$SOCKET" --max-time 1 --fail --silent --output /dev/null http://localhost/health; then
             ready=1
             break
         fi
         systemctl is-active --quiet "$UNIT" || break
-        sleep 1
+        sleep 0.2
     done
     [[ $ready == 1 ]] || { systemctl stop "$UNIT"; sleep 1; continue; }
     gen=$((gen + 1))

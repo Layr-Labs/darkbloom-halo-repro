@@ -20,7 +20,7 @@ mod sanitize;
 
 pub use comfy::{Comfy, ComfyConfig, comfy_release};
 pub use fake::Fake;
-pub use llama::{Llama, LlamaConfig, llama_release};
+pub use llama::{Llama, LlamaConfig, MAX_RECYCLE_AGE, MAX_RECYCLE_JOBS, llama_release};
 pub use sanitize::{MAX_INPUT_PIXELS, MAX_INPUT_SIDE, sanitize_image};
 
 /// A finished generation. The content is zeroized on drop.
@@ -74,6 +74,44 @@ impl EngineError {
     }
 }
 
+/// Facts about the engine process for the agent's telemetry. Never part of a
+/// receipt; the coordinator keeps them out of its public live feed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EngineFacts {
+    /// The engine's systemd unit (its `MemoryCurrent` is reported too).
+    pub unit: &'static str,
+    /// The supervisor's generation of the running process; `None` while a
+    /// restart is pending.
+    pub generation: Option<u64>,
+    /// Jobs this process has served.
+    pub jobs_in_generation: u32,
+    /// Time since the agent asked for this process (an upper bound on its age).
+    pub generation_age: Option<std::time::Duration>,
+    /// Restarts since the agent started, by cause.
+    pub restarts: RestartCounts,
+}
+
+/// Engine restarts by cause.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestartCounts {
+    /// The agent started.
+    pub start: u64,
+    /// A job failed, a response was invalid or reported prompt reuse, or a warm-up failed.
+    pub error: u64,
+    /// A job was cancelled or abandoned.
+    pub cancel: u64,
+    /// A job passed its deadline.
+    pub timeout: u64,
+    /// `/health` failed before a job.
+    pub health: u64,
+    /// A process served its budget of jobs.
+    pub jobs: u64,
+    /// A process reached its age.
+    pub age: u64,
+    /// The supervisor replaced a process that the agent did not ask it to (it ended).
+    pub crash: u64,
+}
+
 /// Progress callback: (step, total).
 pub type Progress<'a> = &'a (dyn Fn(i64, i64) + Send + Sync);
 
@@ -90,6 +128,10 @@ pub trait Engine: Send + Sync {
     fn models(&self) -> Vec<ModelReport>;
     /// What the engine serves.
     fn caps(&self) -> Vec<ModelCap>;
+    /// Facts about the engine process, for telemetry only.
+    fn engine_facts(&self) -> Option<EngineFacts> {
+        None
+    }
     /// Runs one job. `progress` may be called with (step, total). When
     /// `cancel` fires the engine stops the job, purges it and returns an
     /// error. Implementations must purge prompts and outputs on every path.

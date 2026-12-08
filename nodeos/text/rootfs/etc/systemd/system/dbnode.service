@@ -11,7 +11,7 @@ SupplementaryGroups=tss dbjobs
 EnvironmentFile=/usr/share/darkbloom/agent.env
 ExecStart=/usr/lib/darkbloom/dbnode run -tpm /dev/tpmrm0 \
   -coordinator ${DB_COORDINATOR} -ca-cert /usr/share/darkbloom/coordinator-ca.pem \
-  -token-file /usr/share/darkbloom/pairing-token -engine llama -llama-url http://127.0.0.1:8080 \
+  -token-file /usr/share/darkbloom/pairing-token -engine llama -llama-socket /run/dbnode-llama/run/llama.sock \
   -text-model-id ${DB_TEXT_MODEL_ID} -text-model /usr/share/darkbloom/models/text/model.gguf \
   -text-model-sha256 ${DB_TEXT_MODEL_SHA256} -text-workflow /usr/share/darkbloom/text/workflow.json \
   -text-max-tokens ${DB_TEXT_MAX_TOKENS} -engine-recycle /run/dbnode-control -boot-profile uki
@@ -21,7 +21,7 @@ LimitCORE=0
 MemoryDenyWriteExecute=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/run/dbnode-engine /run/dbnode-control
+ReadWritePaths=/run/dbnode-control
 ProtectHome=yes
 InaccessiblePaths=/run/nodeos/host
 PrivateTmp=yes

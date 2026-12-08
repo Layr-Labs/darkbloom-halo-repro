@@ -71,6 +71,13 @@ pub(crate) fn sane_telemetry(data: &[u8]) -> Option<wire::Telemetry> {
     t.feed_write_error = t.feed_write_error.map(|e| wire::short_text(&e, wire::FEED_ERROR_MAX));
     // Kiosk-written text: the same bound and filter the agent applies.
     t.kiosk_stderr_tail = t.kiosk_stderr_tail.map(|s| wire::kiosk_stderr_tail(s.as_bytes()));
+    // Engine facts: counts only, kept in the provider state and never copied
+    // into the live snapshot (restart causes would show which job failed).
+    t.engine = t.engine.filter(|e| {
+        let r = e.restarts;
+        [e.jobs_in_generation, r.start, r.error, r.cancel, r.timeout, r.health, r.jobs, r.age, r.crash].iter().all(|v| *v >= 0)
+            && [e.generation, e.generation_age_s, e.mem_current_bytes].iter().flatten().all(|v| *v >= 0)
+    });
     Some(t)
 }
 
@@ -624,6 +631,26 @@ mod tests {
         let first = snap.jobs.iter().find(|j| j.state == "error").unwrap();
         assert_eq!(first.id, format!("f{:03}", FINISHED_JOBS + 9), "not newest first");
         assert!(!snap.jobs.iter().any(|j| j.id == "f000"), "oldest finished job kept");
+    }
+
+    #[test]
+    fn engine_telemetry_stays_out_of_the_live_snapshot() {
+        let (mut st, _rx) = state();
+        let t = sane_telemetry(
+            br#"{"type":"telemetry","gpu_busy_pct":5,"engine":{"generation":4,"jobs_in_generation":2,"generation_age_s":30,"restarts":{"start":1,"error":3,"jobs":1},"mem_current_bytes":7}}"#,
+        )
+        .unwrap();
+        let engine = t.engine.clone().unwrap();
+        assert_eq!((engine.generation, engine.restarts.error, engine.mem_current_bytes), (Some(4), 3, Some(7)));
+        st.conns.get_mut(&1).unwrap().1.telemetry = Some((t, GoTime::now_utc()));
+        let snap = build(&st, &GoTime::now_utc(), None, &GoTime::now_utc());
+        let text = serde_json::to_string(&snap).unwrap();
+        for word in ["\"engine\"", "jobs_in_generation", "generation_age_s", "mem_current_bytes", "\"crash\""] {
+            assert!(!text.contains(word), "{word} reached the live snapshot: {text}");
+        }
+        assert!(snap.providers[0].gpu.is_some());
+        let t = sane_telemetry(br#"{"type":"telemetry","engine":{"jobs_in_generation":-1,"restarts":{}}}"#).unwrap();
+        assert_eq!(t.engine, None);
     }
 
     #[test]

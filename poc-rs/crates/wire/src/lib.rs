@@ -1104,6 +1104,54 @@ pub struct Telemetry {
     /// (ruling of 2026-12-04). Kiosk images only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page_started: Option<bool>,
+    /// The text engine process (llama-server), from agents with a
+    /// restartable engine. Kept by the coordinator in its provider state
+    /// only, never in the public live feed: restart causes would show which
+    /// job failed. Never part of a receipt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<EngineTelemetry>,
+}
+
+/// The text engine process as the agent sees it ([`Telemetry::engine`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineTelemetry {
+    /// The supervisor's generation of the running process; absent while a
+    /// restart is pending.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<i64>,
+    /// Jobs the running process has served.
+    pub jobs_in_generation: i64,
+    /// Seconds since the agent asked for the running process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation_age_s: Option<i64>,
+    /// Restarts since the agent started, by cause.
+    pub restarts: EngineRestarts,
+    /// The engine unit's `MemoryCurrent` (systemd), when readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_current_bytes: Option<i64>,
+}
+
+/// Engine restarts by cause ([`EngineTelemetry::restarts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineRestarts {
+    /// The agent started.
+    pub start: i64,
+    /// A job failed, a response was invalid or reported prompt reuse, or a warm-up failed.
+    pub error: i64,
+    /// A job was cancelled or abandoned.
+    pub cancel: i64,
+    /// A job passed its deadline.
+    pub timeout: i64,
+    /// `/health` failed before a job.
+    pub health: i64,
+    /// A process served its budget of jobs.
+    pub jobs: i64,
+    /// A process reached its age.
+    pub age: i64,
+    /// The supervisor replaced a process that the agent did not ask it to (it ended).
+    pub crash: i64,
 }
 
 /// The booth display's states ([`Telemetry::display_state`], [`LiveDisplay::state`]):
@@ -1649,6 +1697,7 @@ mod tests {
             feed_write_error: Some("display directory missing".to_owned()),
             display_state: Some("crashed".to_owned()),
             page_started: Some(false),
+            engine: None,
         };
         assert_eq!(
             String::from_utf8(marshal(&t).unwrap()).unwrap(),
@@ -1668,6 +1717,27 @@ mod tests {
         let back: Telemetry = db_gojson::from_slice(br#"{"type":"telemetry","gpu_busy_pct":3,"later_field":1}"#).unwrap();
         assert_eq!(back, partial);
         assert!(db_gojson::from_slice::<Telemetry>(br#"{"type":"telemetry","gpu_busy_pct":"high"}"#).is_err());
+        // The engine block: counts only.
+        let engine = Telemetry {
+            msg_type: msg::TELEMETRY.to_owned(),
+            engine: Some(EngineTelemetry {
+                generation: Some(4),
+                jobs_in_generation: 2,
+                generation_age_s: None,
+                restarts: EngineRestarts { start: 1, jobs: 3, ..EngineRestarts::default() },
+                mem_current_bytes: Some(7),
+            }),
+            ..Telemetry::default()
+        };
+        assert_eq!(
+            String::from_utf8(marshal(&engine).unwrap()).unwrap(),
+            concat!(
+                r#"{"type":"telemetry","engine":{"generation":4,"jobs_in_generation":2,"restarts":{"start":1,"error":0,"#,
+                r#""cancel":0,"timeout":0,"health":0,"jobs":3,"age":0,"crash":0},"mem_current_bytes":7}}"#
+            )
+        );
+        let back: Telemetry = db_gojson::from_slice(marshal(&engine).unwrap().as_slice()).unwrap();
+        assert_eq!(back, engine);
 
         let snap = LiveSnapshot {
             v: LIVE_VERSION,

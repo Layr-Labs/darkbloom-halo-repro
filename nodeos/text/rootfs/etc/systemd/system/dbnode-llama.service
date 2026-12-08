@@ -1,39 +1,51 @@
 [Unit]
-Description=Darkbloom unprivileged text engine (llama-server, loopback only)
-Requires=dbnode-gpu.service nftables.service
-Wants=network-online.target
-After=dbnode-gpu.service nftables.service network-online.target
+Description=Darkbloom unprivileged text engine (llama-server, UNIX socket only, no network)
+Requires=dbnode-gpu.service
+After=dbnode-gpu.service
 
+# nodeos/text/engine-contract.json owns ExecStart=, the environment, the socket
+# and the limits below; tests/test_engine_contract.py and the image check
+# compare this unit with it.
 [Service]
 User=dbengine
 Group=dbjobs
 SupplementaryGroups=render
 UMask=0007
-Environment=HOME=/run/dbnode-engine/home TMPDIR=/run/dbnode-engine/tmp
+# New at each start, removed at each stop: the socket and HOME live here, so
+# no file and no socket of an earlier process survives a restart.
+RuntimeDirectory=dbnode-llama/run
+RuntimeDirectoryMode=0750
+Environment=HOME=/run/dbnode-llama/run TMPDIR=/tmp
 EnvironmentFile=/usr/share/darkbloom/engine.env
 ExecStartPre=/usr/bin/python3 -I /usr/lib/darkbloom/engine/check-network.py
-ExecStart=/usr/bin/llama-server --host 127.0.0.1 --port 8080 --model /usr/share/darkbloom/models/text/model.gguf --alias ${DB_TEXT_MODEL_ID} --ctx-size ${DB_TEXT_CONTEXT_SIZE} --parallel 1 --n-gpu-layers ${DB_TEXT_GPU_LAYERS} --threads ${DB_TEXT_THREADS} --no-webui --no-slots --no-cache-prompt --no-cache-idle-slots --cache-ram 0 --log-disable
+ExecStart=/usr/bin/llama-server --host /run/dbnode-llama/run/llama.sock --model /usr/share/darkbloom/models/text/model.gguf --alias ${DB_TEXT_MODEL_ID} --ctx-size ${DB_TEXT_CONTEXT_SIZE} --parallel 1 --n-gpu-layers ${DB_TEXT_GPU_LAYERS} --threads ${DB_TEXT_THREADS} --no-webui --no-slots --no-cache-prompt --no-cache-idle-slots --cache-ram 0 --log-disable
 # PID 1 kills every descendant before the supervisor acknowledges a new generation.
 KillMode=control-group
 KillSignal=SIGKILL
 SendSIGKILL=yes
 TimeoutStopSec=10
 Restart=no
+# A backstop for a restart that the agent asked for and never saw confirmed.
+RuntimeMaxSec=15min
+MemoryMax=16G
+MemorySwapMax=0
+PrivateNetwork=yes
 IPAddressDeny=any
-IPAddressAllow=localhost
 LimitCORE=0
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/run/dbnode-engine
 ProtectHome=yes
 InaccessiblePaths=/run/nodeos/host /run/dbnode-control
 PrivateTmp=yes
+PrivateIPC=yes
+RemoveIPC=yes
+TemporaryFileSystem=/dev/shm:mode=1777
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectProc=invisible
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
 # ROCm/HIP (libhsakmt) opens only /dev/kfd and the GPU's render node. The
 # display (card) node is not granted: on kiosk images cage must be its first
 # opener, and no image needs it for compute.
