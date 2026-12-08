@@ -1,4 +1,5 @@
-//! The grid side: which Halos serve the model, and one sealed text job, as
+//! The grid side: which providers serve which text models, and one sealed
+//! text job, as
 //! `dbclient text` runs it. [`Grid`] is implemented for the consumer
 //! library's [`db_client::Client`], which verifies the Halo's attestation
 //! itself, seals the prompt to its TPM-bound key and checks the signed
@@ -53,10 +54,26 @@ impl std::fmt::Debug for Ran {
     }
 }
 
+/// A leased provider and the text models its hello lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Provider {
+    /// The provider ID.
+    pub id: String,
+    /// The IDs of its text models.
+    pub models: Vec<String>,
+}
+
+impl Provider {
+    /// Whether it serves `model` as a text model.
+    pub fn serves(&self, model: &str) -> bool {
+        self.models.iter().any(|m| m == model)
+    }
+}
+
 /// What the bridge needs from the grid.
 pub trait Grid: Send + Sync + 'static {
-    /// The leased providers that serve `model` as a text model.
-    fn providers(&self, model: &str) -> impl Future<Output = Result<Vec<String>, Failure>> + Send;
+    /// The leased providers with their text models.
+    fn providers(&self) -> impl Future<Output = Result<Vec<Provider>, Failure>> + Send;
 
     /// Runs one text job on `provider`: verify, seal, submit, wait, check
     /// the receipt, open. `progress` gets each job state the coordinator
@@ -97,9 +114,12 @@ fn failure(e: &db_client::Error) -> Failure {
 }
 
 impl Grid for Client {
-    async fn providers(&self, model: &str) -> Result<Vec<String>, Failure> {
+    async fn providers(&self) -> Result<Vec<Provider>, Failure> {
         let all = Client::providers(self).await.map_err(|e| failure(&e))?;
-        Ok(all.into_iter().filter(|p| p.models.iter().any(|m| m.id == model && m.kind == "text")).map(|p| p.provider_id).collect())
+        Ok(all
+            .into_iter()
+            .map(|p| Provider { models: p.models.into_iter().filter(|m| m.kind == "text").map(|m| m.id).collect(), id: p.provider_id })
+            .collect())
     }
 
     async fn run(&self, provider: &str, request: &TextRequest, mut progress: impl FnMut(&str) + Send) -> Result<Ran, Failure> {
@@ -150,12 +170,20 @@ mod tests {
         let cases = [
             (db_client::Error::Http("GET /v1/providers: error sending request: connection refused".to_owned()), "grid_unreachable", 503),
             (db_client::Error::Status { status: 503, message: "POST /v1/jobs: 503: provider gone".to_owned() }, "job_failed", 502),
-            (db_client::Error::Status { status: 429, message: "POST /v1/jobs: 429: too many jobs in flight".to_owned() }, "job_failed", 502),
+            (
+                db_client::Error::Status { status: 429, message: "POST /v1/jobs: 429: too many jobs in flight".to_owned() },
+                "job_failed",
+                502,
+            ),
             (db_client::Error::JobFailed("provider: engine_unavailable".to_owned()), "job_failed", 502),
             (db_client::Error::Verification { message: "quote: bad signature".to_owned(), verdict }, "receipt_unverified", 502),
             (db_client::Error::Invalid("receipt does not match this job".to_owned()), "receipt_unverified", 502),
             (db_client::Error::Invalid("receipt is not signed by the attested provider".to_owned()), "receipt_unverified", 502),
-            (db_client::Error::Invalid("private text requires an approved boot and a TPM-bound job key".to_owned()), "receipt_unverified", 502),
+            (
+                db_client::Error::Invalid("private text requires an approved boot and a TPM-bound job key".to_owned()),
+                "receipt_unverified",
+                502,
+            ),
         ];
         for (e, code, status) in cases {
             let got = classify(&e);

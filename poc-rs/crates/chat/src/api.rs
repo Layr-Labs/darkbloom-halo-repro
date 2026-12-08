@@ -1,7 +1,8 @@
 //! The bridge's API shapes: errors, request rules, the receipt summary, the
 //! OpenAI-style chunks and the Server-Sent Events framing.
 
-use crate::chatml::{Message, Role};
+use crate::models::Served;
+use crate::template::{Message, Role};
 use bytes::Bytes;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -67,7 +68,7 @@ pub mod errors {
     pub const LAST_NOT_USER: BridgeError = BridgeError::new(400, "invalid_request", "The last message must be the user's.");
     /// `max_tokens` out of range.
     pub const MAX_TOKENS: BridgeError = BridgeError::new(400, "invalid_request", "max_tokens is out of range.");
-    /// Another model.
+    /// A model this bridge does not serve (no table row, or not served).
     pub const MODEL_NOT_FOUND: BridgeError = BridgeError::new(404, "model_not_found", "Unknown model.");
     /// The system messages and the newest message do not fit one job.
     pub const PROMPT_TOO_LONG: BridgeError = BridgeError::new(400, "prompt_too_long", "The message is too long for one request.");
@@ -88,7 +89,7 @@ pub mod errors {
         BridgeError::new(502, "receipt_unverified", "The reply could not be verified, so it was discarded.");
     /// The coordinator is not reachable.
     pub const GRID_UNREACHABLE: BridgeError = BridgeError::new(503, "grid_unreachable", "The coordinator is not reachable.");
-    /// No leased Halo serves the model.
+    /// No leased provider serves the model.
     pub const NO_PROVIDER: BridgeError = BridgeError::new(503, "no_provider", "No Halo is serving the model right now.");
     /// The job did not end in time.
     pub const TIMEOUT: BridgeError = BridgeError::new(504, "timeout", "The grid did not answer in time.");
@@ -97,6 +98,8 @@ pub mod errors {
 /// A checked chat request.
 #[derive(Debug)]
 pub struct ChatRequest {
+    /// The requested model: an index into the served models.
+    pub model: usize,
     /// The conversation.
     pub messages: Vec<Message>,
     /// Generated-token limit.
@@ -106,8 +109,10 @@ pub struct ChatRequest {
 }
 
 /// Checks a chat request body against the contract's rules, in the order
-/// the reference bridge checks them.
-pub fn validate_chat(body: &[u8], model: &str, max_tokens_limit: usize) -> Result<ChatRequest, BridgeError> {
+/// the reference bridge checks them. `models` are the served models; the
+/// first is the default when the request names none. `max_tokens` is
+/// checked against the requested model's limit.
+pub fn validate_chat(body: &[u8], models: &[Served]) -> Result<ChatRequest, BridgeError> {
     let body: Value = serde_json::from_slice(body).map_err(|_| errors::BAD_JSON)?;
     let Value::Object(body) = body else { return Err(errors::NOT_OBJECT) };
     let Some(Value::Array(raw)) = body.get("messages") else { return Err(errors::MESSAGE_COUNT) };
@@ -123,17 +128,19 @@ pub fn validate_chat(body: &[u8], model: &str, max_tokens_limit: usize) -> Resul
     if messages.last().map(|m| m.role) != Some(Role::User) {
         return Err(errors::LAST_NOT_USER);
     }
-    if body.get("model").is_some_and(|m| m.as_str() != Some(model)) {
-        return Err(errors::MODEL_NOT_FOUND);
-    }
+    let model = match body.get("model") {
+        None => 0,
+        Some(m) => m.as_str().and_then(|id| models.iter().position(|s| s.id() == id)).ok_or(errors::MODEL_NOT_FOUND)?,
+    };
+    let limit = models.get(model).ok_or(errors::MODEL_NOT_FOUND)?.spec.max_tokens;
     let max_tokens = match body.get("max_tokens") {
-        None | Some(Value::Null) => max_tokens_limit,
+        None | Some(Value::Null) => limit,
         Some(v) => integer(v).and_then(|n| usize::try_from(n).ok()).ok_or(errors::MAX_TOKENS)?,
     };
-    if !(1..=max_tokens_limit).contains(&max_tokens) {
+    if !(1..=limit).contains(&max_tokens) {
         return Err(errors::MAX_TOKENS);
     }
-    Ok(ChatRequest { messages, max_tokens, stream: body.get("stream") == Some(&Value::Bool(true)) })
+    Ok(ChatRequest { model, messages, max_tokens, stream: body.get("stream") == Some(&Value::Bool(true)) })
 }
 
 /// A JSON number with no fraction (`5` or `5.0`, as JavaScript's
@@ -284,8 +291,12 @@ mod tests {
 
     const MODEL: &str = "qwen4-35b-a3b-q4-k-m";
 
+    fn served() -> Vec<Served> {
+        vec![Served::new(MODEL, 4).unwrap()]
+    }
+
     fn check(body: &str) -> Result<ChatRequest, BridgeError> {
-        validate_chat(body.as_bytes(), MODEL, 1024)
+        validate_chat(body.as_bytes(), &served())
     }
 
     #[test]
@@ -337,6 +348,24 @@ mod tests {
             assert_eq!(check(&body).unwrap_err(), want, "{body}");
         }
         assert!(check(&format!(r#"{{"messages":[{}]}}"#, vec![user; 64].join(","))).is_ok());
+    }
+
+    #[test]
+    fn picks_the_named_model_or_the_first_and_checks_its_own_limit() {
+        let both = vec![Served::new(MODEL, 4).unwrap(), Served::new("test-plain-7b", 1).unwrap()];
+        let pick = |body: &str| validate_chat(body.as_bytes(), &both);
+        let user = r#"[{"role":"user","content":"Hi"}]"#;
+        let r = pick(&format!(r#"{{"messages":{user}}}"#)).unwrap();
+        assert_eq!((r.model, r.max_tokens), (0, 1024));
+        let r = pick(&format!(r#"{{"model":"test-plain-7b","messages":{user}}}"#)).unwrap();
+        assert_eq!((r.model, r.max_tokens), (1, 256));
+        assert_eq!(pick(&format!(r#"{{"model":"test-plain-7b","max_tokens":257,"messages":{user}}}"#)).unwrap_err(), errors::MAX_TOKENS);
+        assert_eq!(pick(&format!(r#"{{"model":"{MODEL}","max_tokens":257,"messages":{user}}}"#)).unwrap().max_tokens, 257);
+        // A model with a table row that this bridge does not serve, and one
+        // with no row, are both unknown here.
+        assert_eq!(check(&format!(r#"{{"model":"test-plain-7b","messages":{user}}}"#)).unwrap_err(), errors::MODEL_NOT_FOUND);
+        assert_eq!(pick(&format!(r#"{{"model":"deepseek-v4.1","messages":{user}}}"#)).unwrap_err(), errors::MODEL_NOT_FOUND);
+        assert_eq!(pick(&format!(r#"{{"model":7,"messages":{user}}}"#)).unwrap_err(), errors::MODEL_NOT_FOUND);
     }
 
     #[test]

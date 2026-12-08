@@ -1,8 +1,10 @@
 //! The booth chat bridge (`dbchat`): a small subset of the OpenAI chat API
 //! for a kiosk chat app, over consumer-sealed text jobs.
 //!
-//! For each chat request the bridge renders the whole conversation into one
-//! ChatML prompt ([`chatml`]), chooses a leased Halo at random, and runs one
+//! The bridge serves the models of a fixed, reviewed table ([`models`]). For
+//! each chat request it renders the whole conversation into one prompt with
+//! the requested model's template ([`template`]), chooses at random a leased
+//! provider that serves that model, and runs one
 //! sealed text job with the consumer library, as `dbclient text` does: the
 //! library verifies the Halo's attestation itself, seals the prompt to its
 //! TPM-bound key and checks the signed receipt before it opens the reply
@@ -16,13 +18,16 @@
 #![forbid(unsafe_code)]
 
 pub mod api;
-pub mod chatml;
 pub mod grid;
 pub mod http;
+pub mod models;
+pub mod qwen4;
+pub mod template;
 
 pub use api::BridgeError;
-pub use grid::{Failure, Grid, Ran};
-pub use http::{App, Config, Model, OwnNames, own_names};
+pub use grid::{Failure, Grid, Provider, Ran};
+pub use http::{App, Config, OwnNames, own_names};
+pub use models::{ModelSpec, Served};
 
 #[cfg(test)]
 mod tests;

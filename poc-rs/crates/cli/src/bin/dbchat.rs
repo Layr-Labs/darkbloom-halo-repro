@@ -4,6 +4,10 @@
 //! verifies the Halo's attestation itself, seals the prompt to the Halo's
 //! TPM-bound key and checks the signed receipt before it opens the reply.
 //!
+//! It serves the models of its fixed, reviewed model table
+//! (`db_chat::models::TABLE`) and routes each chat to a leased provider of the
+//! requested model, rendered with that model's own chat template.
+//!
 //! ```text
 //! dbchat -listen 127.0.0.1:8794 -tls-cert bridge.pem -tls-key bridge.key -host localhost -host 127.0.0.1 \
 //!   -static app/dist -coordinator https://127.0.0.1:8790 -ca-cert coord-ca.pem -key-file consumer-key \
@@ -23,7 +27,6 @@ use db_tpmattest::{RootKind, TrustBundle, load_certificates, pinned_root, pluton
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 use zeroize::Zeroizing;
 
 const TOOL: &str = "dbchat";
@@ -78,15 +81,12 @@ fn main() {
             "accept the coordinator's signed enrollment record instead of our own credential-activation challenge",
         )
         .uint("min-svn", 1, "release security-version floor")
-        .string("model", "qwen4-35b-a3b-q4-k-m", "approved text model")
-        .string("workflow", "llama-text-greedy-v1", "approved text workflow")
-        .string("display-name", "Qwen4 35B A3B", "model name the app shows")
-        .uint("context-tokens", 4096, "the Halo text engine's context size")
-        .uint("max-tokens", 1024, "default and largest max_tokens (1..1024)")
+        .multi("model", "a model to serve, by its ID in the model table; repeat for more, the first is the default (default: every model in the table, in table order)")
+        .multi("model-max-jobs", "ID=N: at most N jobs of model ID at once (default: -max-jobs)")
+        .multi("model-job-timeout", "ID=DURATION: the time limit of one job of model ID (default: the model table's)")
         .string("system-prompt-file", "", "file with the system prompt added when a request has none (default: a short built-in prompt)")
         .uint("max-jobs", db_coord::MAX_JOBS_PER_CONSUMER as u64, "jobs at once, at most one per Halo (at most the coordinator's per-consumer cap)")
-        .uint("queue", 8, "requests that may wait for a job; more get 429 busy")
-        .duration("job-timeout", Duration::from_secs(300), "time limit of one job");
+        .uint("queue", 8, "requests that may wait for a job; more get 429 busy");
     fs.parse_or_exit(&cli_args());
     if !fs.args().is_empty() {
         fail(format!("unexpected arguments: {:?}", fs.args()));
@@ -100,8 +100,9 @@ fn main() {
         fail("-tls-cert and -tls-key go together");
     }
     let https = !cert.is_empty();
-    db_tls::check_listen(&listen, https, false)
-        .unwrap_or_else(|_| fail(format!("refusing to serve plain HTTP on {listen}, which is not a loopback address: pass -tls-cert and -tls-key")));
+    db_tls::check_listen(&listen, https, false).unwrap_or_else(|_| {
+        fail(format!("refusing to serve plain HTTP on {listen}, which is not a loopback address: pass -tls-cert and -tls-key"))
+    });
     let tls = https.then(|| {
         read_private(&key, "TLS key");
         Arc::new(db_tls::server_config(Path::new(&cert), Path::new(&key)).unwrap_or_else(|e| fail(e)))
@@ -124,17 +125,16 @@ fn main() {
         }
     };
 
-    // The model and the job line.
-    let max_tokens = fs.uint_value("max-tokens");
-    if !(1..=db_wire::MAX_TEXT_TOKENS.unsigned_abs()).contains(&max_tokens) {
-        fail(format!("-max-tokens must be 1 to {}", db_wire::MAX_TEXT_TOKENS));
-    }
+    // The models and the job line.
     let max_jobs = usize::try_from(fs.uint_value("max-jobs")).unwrap_or(usize::MAX);
     if !(1..=db_coord::MAX_JOBS_PER_CONSUMER).contains(&max_jobs) {
         fail(format!("-max-jobs must be 1 to {} (the coordinator's per-consumer cap)", db_coord::MAX_JOBS_PER_CONSUMER));
     }
+    let models =
+        served_models(&fs.multi_values("model"), &fs.multi_values("model-max-jobs"), &fs.multi_values("model-job-timeout"), max_jobs)
+            .unwrap_or_else(|e| fail(e));
     let system_prompt = match fs.str("system-prompt-file") {
-        p if p.is_empty() => db_chat::chatml::DEFAULT_SYSTEM_PROMPT.to_owned(),
+        p if p.is_empty() => db_chat::template::DEFAULT_SYSTEM_PROMPT.to_owned(),
         p => std::fs::read_to_string(&p).unwrap_or_else(|e| fail(format!("-system-prompt-file {p}: {e}"))).trim().to_owned(),
     };
 
@@ -193,24 +193,20 @@ fn main() {
 
     let logger = Logger::stderr("dbchat ");
     let cfg = db_chat::Config {
-        model: db_chat::Model {
-            id: fs.str("model"),
-            display_name: fs.str("display-name"),
-            context_tokens: usize::try_from(fs.uint_value("context-tokens")).unwrap_or(usize::MAX),
-            max_tokens: usize::try_from(max_tokens).unwrap_or(1),
-            workflow: fs.str("workflow"),
-        },
+        models,
         system_prompt,
         names: db_chat::own_names(https, addr.port(), &hosts),
         cors_origins: fs.multi_values("cors-origin"),
         static_dir: static_dir.clone(),
         max_jobs,
         queue_limit: usize::try_from(fs.uint_value("queue")).unwrap_or(usize::MAX),
-        job_timeout: fs.duration_value("job-timeout"),
         keepalive: db_chat::http::KEEPALIVE,
         logger: logger.clone(),
     };
     let names = cfg.names.origins.join(", ");
+    let served: Vec<String> =
+        cfg.models.iter().map(|m| format!("{} (jobs {}, timeout {}s)", m.id(), m.max_jobs, m.job_timeout.as_secs())).collect();
+    let served = served.join(", ");
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap_or_else(|e| fail(e));
     rt.block_on(async move {
@@ -218,7 +214,7 @@ fn main() {
         let listener = tokio::net::TcpListener::bind(addr).await.unwrap_or_else(|e| fail(format!("listen {addr}: {e}")));
         logf!(
             logger,
-            "serving {names}{} with coordinator {coordinator}",
+            "serving {names}{} with coordinator {coordinator}; models {served}",
             static_dir.map(|d| format!(" (app from {})", d.display())).unwrap_or_default()
         );
         let serve = async {
@@ -238,4 +234,88 @@ fn main() {
             () = shutdown_signal() => logf!(logger, "stopping"),
         }
     });
+}
+
+/// The served models from the flags: each `-model` must have a row in the
+/// model table, and each `ID=VALUE` flag must name a served model.
+fn served_models(
+    ids: &[String],
+    max_jobs_flags: &[String],
+    timeout_flags: &[String],
+    max_jobs: usize,
+) -> Result<Vec<db_chat::Served>, String> {
+    let ids: Vec<&str> =
+        if ids.is_empty() { db_chat::models::TABLE.iter().map(|m| m.id).collect() } else { ids.iter().map(String::as_str).collect() };
+    let mut models = Vec::with_capacity(ids.len());
+    for id in ids {
+        let m = db_chat::Served::new(id, max_jobs)
+            .ok_or_else(|| format!("-model {id:?} has no row in the model table, so the bridge has no chat template for it"))?;
+        if models.iter().any(|s: &db_chat::Served| s.id() == id) {
+            return Err(format!("-model {id:?} is given twice"));
+        }
+        models.push(m);
+    }
+    fn pair(models: &[db_chat::Served], flag: &str, v: &str) -> Result<(usize, String), String> {
+        let (id, value) = v.split_once('=').ok_or_else(|| format!("-{flag} {v:?} is not ID=VALUE"))?;
+        let i = models.iter().position(|m| m.id() == id).ok_or_else(|| format!("-{flag} {v:?} names a model that is not served"))?;
+        Ok((i, value.to_owned()))
+    }
+    for v in max_jobs_flags {
+        let (i, n) = pair(&models, "model-max-jobs", v)?;
+        let n: usize = n
+            .parse()
+            .ok()
+            .filter(|n| (1..=max_jobs).contains(n))
+            .ok_or_else(|| format!("-model-max-jobs {v:?}: N must be 1 to -max-jobs ({max_jobs})"))?;
+        if let Some(m) = models.get_mut(i) {
+            m.max_jobs = n;
+        }
+    }
+    for v in timeout_flags {
+        let (i, d) = pair(&models, "model-job-timeout", v)?;
+        let d = db_cli::goflag::parse_duration(&d)
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| format!("-model-job-timeout {v:?}: not a duration such as 300s or 10m"))?;
+        if let Some(m) = models.get_mut(i) {
+            m.job_timeout = d;
+        }
+    }
+    Ok(models)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::served_models;
+    use std::time::Duration;
+
+    const Q: &str = "qwen4-35b-a3b-q4-k-m";
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    #[test]
+    fn serves_the_table_by_default_and_refuses_a_model_without_a_row() {
+        let m = served_models(&[], &[], &[], 4).unwrap();
+        assert_eq!(m.iter().map(db_chat::Served::id).collect::<Vec<_>>(), db_chat::models::TABLE.iter().map(|r| r.id).collect::<Vec<_>>());
+        assert!(m.iter().all(|m| m.max_jobs == 4));
+        assert!(served_models(&s(&["deepseek-v4.1"]), &[], &[], 4).unwrap_err().contains("no row in the model table"));
+        assert!(served_models(&s(&[Q, Q]), &[], &[], 4).unwrap_err().contains("twice"));
+    }
+
+    #[test]
+    fn per_model_limits_need_a_served_model_and_a_valid_value() {
+        let m = served_models(&s(&[Q]), &s(&[&format!("{Q}=2")]), &s(&[&format!("{Q}=15m")]), 4).unwrap();
+        assert_eq!((m[0].max_jobs, m[0].job_timeout), (2, Duration::from_secs(900)));
+        for (jobs, timeout) in [
+            (vec![format!("{Q}=5")], vec![]),
+            (vec![format!("{Q}=0")], vec![]),
+            (vec![format!("{Q}")], vec![]),
+            (vec!["other=1".to_owned()], vec![]),
+            (vec![], vec![format!("{Q}=soon")]),
+            (vec![], vec![format!("{Q}=0s")]),
+        ] {
+            assert!(served_models(&s(&[Q]), &jobs, &timeout, 4).is_err(), "{jobs:?} {timeout:?}");
+        }
+    }
 }

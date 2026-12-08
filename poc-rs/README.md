@@ -216,29 +216,44 @@ need this.
 | `-release-pub`, `-log-pub` | required | The pinned release-signing key and release-log key. |
 | `-min-svn` | `1` | The release security-version floor. Use the coordinator's value. |
 | `-trust-enrollment`, `-enrollment-pub` | off | Accept the coordinator's signed enrollment record instead of the bridge's own credential challenge. `-enrollment-pub` is then required. |
-| `-model`, `-workflow`, `-display-name` | `qwen4-35b-a3b-q4-k-m`, `llama-text-greedy-v1`, `Qwen4 35B A3B` | The approved text model and workflow, and the name the app shows. |
-| `-context-tokens` | `4096` | The Halo text engine's context size (`TEXT_CONTEXT_SIZE` in the Node OS text build). |
-| `-max-tokens` | `1024` | The default and the largest `max_tokens` of a request. |
+| `-model` | every model in the model table, in table order | A model to serve, by its ID in the model table. Repeat for more. The first is the default. A model with no row in the table is refused, and the bridge does not start. |
+| `-model-max-jobs` | `-max-jobs` | `ID=N`: at most N jobs of model ID at once, from 1 to `-max-jobs`. Repeat for each model. |
+| `-model-job-timeout` | the model table's | `ID=DURATION`, for example `qwen4-35b-a3b-q4-k-m=300s`: the time limit of one job of model ID, from verification to the checked receipt. |
 | `-system-prompt-file` | a short built-in prompt | The system prompt that the bridge adds when a request has none. |
-| `-max-jobs` | `16` | Jobs at once. At most the coordinator's per-consumer cap, which is 16. |
+| `-max-jobs` | `16` | Jobs at once, over all models. At most the coordinator's per-consumer cap, which is 16. |
 | `-queue` | `8` | Requests that may wait for a job. More get `busy`. |
-| `-job-timeout` | `300s` | The time limit of one job, from verification to the checked receipt. |
 
 Text jobs accept only the `attested` and `attested+encrypted-memory` tiers.
+
+### Models
+
+The bridge serves the models of a fixed, reviewed table, `crates/chat/src/models.rs`. Each row has the model ID, the
+name the app shows, the approved workflow, the engine's context size, the largest `max_tokens`, the default job time
+limit and the model's chat template. The table has one row today:
+
+| Model ID | Name | Workflow | Context | `max_tokens` | Job time limit | Template |
+| --- | --- | --- | --- | --- | --- | --- |
+| `qwen4-35b-a3b-q4-k-m` | Qwen4 35B A3B | `llama-text-greedy-v1` | 4096 | 1024 | 300 s | Qwen4 ChatML, thinking off |
+
+To add a model, add its template to `crates/chat/src/template.rs` (one `Template` variant, rendered in its own module
+with its own special-token list from `tools/text-model/gguf-special-tokens.py`), then its row to the table. A model
+never uses another model's template.
 
 ### API
 
 | Route | Use |
 | --- | --- |
-| `GET /v1/models` | The model, and the grid state: `"ok"` when the coordinator lists at least one leased Halo that serves the model as text, otherwise `"unreachable"`. |
+| `GET /v1/models` | Every served model, in `-model` order, with its name, context size, `max_tokens`, workflow and `providers_online`: the leased providers that serve it as text. Then the grid state: `"ok"` when the coordinator lists at least one leased provider of a served model, otherwise `"unreachable"`; `providers_online`, the providers that serve at least one served model; and `default_model`. |
 | `POST /v1/chat/completions` | One chat request. With `"stream": true`, the answer is Server-Sent Events: stage events (`verifying`, `queued`, `running`), one event with the whole reply, one event with the usage and the receipt summary, then `[DONE]`. Without it, the answer is one `chat.completion` object. |
 | `POST /v1/kiosk/heartbeat`, `GET /v1/kiosk/status` | The latest heartbeat of each kiosk screen: state and counters only, never conversation text. |
 | `GET` and `HEAD` of other paths | The app's files from `-static`. Files under `assets/` are cached for a year. Other files are checked again on each load. A path with no file extension gets `index.html`. No path under `/v1/` is an app file. |
 
 A chat request has 1 to 64 messages. Each message has the role `system`, `user` or `assistant` and string content.
-The last message is the user's. `max_tokens` is optional, from 1 to `-max-tokens`.
+The last message is the user's. `model` is optional: without it the request goes to the default model. A model that
+the bridge does not serve gets `model_not_found`. `max_tokens` is optional, from 1 to the model's `max_tokens`.
 
-The prompt is Qwen4's ChatML with thinking off and an open assistant turn, because the Halo text engine sends the
+The bridge renders the prompt with the requested model's template, and sends the job to a leased provider that
+lists that model, chosen at random. For Qwen4, the prompt is Qwen4's ChatML with thinking off and an open assistant turn, because the Halo text engine sends the
 prompt to llama-server's raw completions endpoint. The model's template renders it this way with
 `reasoning_effort = off`. The prompt starts with the fixed turn `<|im_start|>system\nReasoning effort is set to
 off.<|im_end|>\n`. Every assistant turn starts with an empty thinking block, `<|im_start|>assistant\n<think></think>`,
@@ -249,7 +264,7 @@ puts a word joiner (U+2060) after each `<` that starts `<|` or a special token o
 GGUF. When a request has no system message, the bridge adds its own. From the reply, the bridge removes end-of-turn
 tokens at the end, and a thinking block or a stray `</think>` at the start. The bridge
 drops the oldest messages until the prompt fits. The prompt must be at most 8 KiB. Its estimated tokens plus
-`max_tokens` plus 64 must fit `-context-tokens`. The estimate is one token per 3 bytes.
+`max_tokens` plus 64 must fit the model's context size. For Qwen4 the estimate is one token per 3 bytes.
 
 The bridge refuses a request before any job starts when:
 
@@ -259,10 +274,13 @@ The bridge refuses a request before any job starts when:
 - the body is over 256 KiB or breaks a request rule;
 - the prompt cannot fit.
 
-The bridge runs at most `-max-jobs` jobs at once, and gives each Halo one job at a time. A streamed request that waits
-in line and loses its client never starts. A job that started runs to its end, because the coordinator's sealed-job
-routes have no cancel route. After `-job-timeout`, the bridge answers `timeout` and may give that Halo a new job while
-the old one still runs.
+The bridge runs at most `-max-jobs` jobs at once, and at most each model's `-model-max-jobs`. It gives each provider
+one job at a time, whatever the model. A request takes its model's slot, then waits for a free provider of its model,
+then takes a bridge slot, so a request that waits for a busy model never holds up another model. A streamed request
+that waits in line and loses its client never starts. A job that started runs to its end, because the coordinator's
+sealed-job routes have no cancel route. After the model's job time limit, the bridge answers `timeout` and may give
+that provider a new job while the old one still runs. While a request waits or runs, the stream carries a comment
+line every 10 s, so a slow model's reply is not cut off by an idle connection.
 
 Errors use the OpenAI error shape with a stable `code`:
 
@@ -280,7 +298,7 @@ Errors use the OpenAI error shape with a stable `code`:
 | `receipt_unverified` | 502 | The attestation, the trust tier or the receipt failed a check. The bridge discards the reply. |
 | `grid_unreachable` | 503 | The bridge cannot connect to the coordinator. |
 | `no_provider` | 503 | No leased Halo serves the model. |
-| `timeout` | 504 | The job did not end within `-job-timeout`. |
+| `timeout` | 504 | The job did not end within its model's job time limit. |
 
 With `"stream": true`, a failure after the `200` arrives as one event with the error object, then `[DONE]`.
 

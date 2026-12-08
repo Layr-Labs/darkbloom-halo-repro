@@ -5,8 +5,9 @@
 //! The request log is method, path, status and duration only.
 
 use crate::api::{BridgeError, Envelope, MAX_BODY_BYTES, Receipt, SSE_DONE, SSE_KEEPALIVE, errors, sse_event, validate_chat};
-use crate::chatml::{Built, build_prompt, clean_reply};
-use crate::grid::{Grid, uniform_index};
+use crate::grid::{Failure, Grid, uniform_index};
+use crate::models::Served;
+use crate::template::{Built, build_prompt};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -32,26 +33,12 @@ pub const GRID_CACHE: Duration = Duration::from_secs(4);
 /// The most kiosk screens whose heartbeat the bridge keeps.
 pub const MAX_KIOSKS: usize = 64;
 
-/// The model the bridge serves (`GET /v1/models`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Model {
-    /// The model ID the Halos attest.
-    pub id: String,
-    /// The name the app shows.
-    pub display_name: String,
-    /// The Halo text engine's context size.
-    pub context_tokens: usize,
-    /// The default and largest `max_tokens`.
-    pub max_tokens: usize,
-    /// The approved workflow.
-    pub workflow: String,
-}
-
 /// How the bridge runs.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// The model.
-    pub model: Model,
+    /// The models served, each with a table row, in the order
+    /// `GET /v1/models` lists them. The first is the default. Never empty.
+    pub models: Vec<Served>,
     /// The system prompt added when a request has none.
     pub system_prompt: String,
     /// The bridge's own names: `Host` values it answers to and the
@@ -61,13 +48,12 @@ pub struct Config {
     pub cors_origins: Vec<String>,
     /// The built app, served for every other GET.
     pub static_dir: Option<PathBuf>,
-    /// Jobs at once (one per Halo at most). At most the coordinator's
-    /// per-consumer cap.
+    /// Jobs at once over all models (one per provider at most). At most the
+    /// coordinator's per-consumer cap. Each model also has its own limit
+    /// ([`Served::max_jobs`]).
     pub max_jobs: usize,
     /// Requests that may wait for a job; more get 429 `busy`.
     pub queue_limit: usize,
-    /// The time limit of one job, from verification to the checked receipt.
-    pub job_timeout: Duration,
     /// The comment line interval of an event stream ([`KEEPALIVE`]).
     pub keepalive: Duration,
     /// Request and job log (never content).
@@ -120,10 +106,12 @@ struct Reply {
     receipt: Receipt,
 }
 
-/// The job line: at most `max_jobs` jobs, at most one per Halo, and at most
-/// `queue_limit` requests waiting.
+/// The job line: at most `max_jobs` jobs, at most each model's own limit of
+/// that model's jobs, at most one job per provider (whatever its model), and
+/// at most `queue_limit` requests waiting.
 struct Jobs {
     slots: Arc<Semaphore>,
+    model_slots: Vec<Arc<Semaphore>>,
     busy: Mutex<HashSet<String>>,
     freed: Notify,
     waiting: Arc<AtomicUsize>,
@@ -140,7 +128,7 @@ impl Drop for Ticket {
     }
 }
 
-/// A Halo this bridge has a job on; released on drop.
+/// A provider this bridge has a job on; released on drop.
 struct Claim<'a> {
     jobs: &'a Jobs,
     provider: String,
@@ -157,10 +145,21 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The grid as `GET /v1/models` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct GridState {
-    ok: bool,
+    /// The coordinator answered.
+    reachable: bool,
+    /// For each served model, in order, the providers that serve it.
+    per_model: Vec<usize>,
+    /// The providers that serve at least one served model.
     providers_online: usize,
+}
+
+/// The job permits of one request: its model's, then the bridge's.
+struct Permits {
+    _model: OwnedSemaphorePermit,
+    _all: OwnedSemaphorePermit,
 }
 
 /// The bridge.
@@ -174,15 +173,22 @@ pub struct App<G> {
 
 impl<G> std::fmt::Debug for App<G> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("App").field("model", &self.cfg.model).finish_non_exhaustive()
+        f.debug_struct("App").field("models", &self.cfg.models).finish_non_exhaustive()
     }
 }
 
 impl<G: Grid> App<G> {
     /// A bridge over `grid`.
+    ///
+    /// # Panics
+    ///
+    /// When `cfg.models` is empty: a bridge serves at least one model.
     pub fn new(cfg: Config, grid: G) -> Arc<Self> {
+        assert!(!cfg.models.is_empty(), "a bridge serves at least one model");
+        let all = cfg.max_jobs.max(1);
         let jobs = Jobs {
-            slots: Arc::new(Semaphore::new(cfg.max_jobs.max(1))),
+            slots: Arc::new(Semaphore::new(all)),
+            model_slots: cfg.models.iter().map(|m| Arc::new(Semaphore::new(m.max_jobs.clamp(1, all)))).collect(),
             busy: Mutex::default(),
             freed: Notify::new(),
             waiting: Arc::new(AtomicUsize::new(0)),
@@ -199,69 +205,84 @@ impl<G: Grid> App<G> {
     /// The grid's state, at most [`GRID_CACHE`] old.
     async fn grid_state(&self) -> GridState {
         let mut cache = self.grid_cache.lock().await;
-        if let Some((at, state)) = *cache
+        if let Some((at, state)) = &*cache
             && at.elapsed() < GRID_CACHE
         {
-            return state;
+            return state.clone();
         }
-        let state = match self.grid.providers(&self.cfg.model.id).await {
-            Ok(ps) => GridState { ok: !ps.is_empty(), providers_online: ps.len() },
-            Err(_) => GridState { ok: false, providers_online: 0 },
+        let models = &self.cfg.models;
+        let state = match self.grid.providers().await {
+            Ok(ps) => GridState {
+                reachable: true,
+                per_model: models.iter().map(|m| ps.iter().filter(|p| p.serves(m.id())).count()).collect(),
+                providers_online: ps.iter().filter(|p| models.iter().any(|m| p.serves(m.id()))).count(),
+            },
+            Err(_) => GridState { reachable: false, per_model: vec![0; models.len()], providers_online: 0 },
         };
-        *cache = Some((Instant::now(), state));
+        *cache = Some((Instant::now(), state.clone()));
         state
     }
 
     /// Takes a place in the line, or `busy`.
     fn admit(&self) -> Result<Ticket, BridgeError> {
         let w = &self.jobs.waiting;
-        w.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < self.jobs.queue_limit).then_some(n + 1))
-            .map_err(|_| errors::BUSY)?;
+        w.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < self.jobs.queue_limit).then_some(n + 1)).map_err(|_| errors::BUSY)?;
         Ok(Ticket(w.clone()))
     }
 
-    /// Waits for a job slot and a Halo that serves the model and has no job
-    /// from this bridge, then chooses one of those at random.
-    async fn claim(&self) -> Result<(OwnedSemaphorePermit, Claim<'_>), crate::grid::Failure> {
-        let permit =
-            self.jobs.slots.clone().acquire_owned().await.map_err(|_| crate::grid::Failure::new(errors::BRIDGE_ERROR, "job slots closed"))?;
-        loop {
+    /// Waits for a job slot of the model, then for a provider that serves
+    /// the model and has no job from this bridge, chosen at random among
+    /// those, then for a slot of the bridge. A request that waits for its
+    /// model's providers holds no slot of the bridge, so it never holds up a
+    /// request for another model.
+    async fn claim(&self, model: &Served, slots: &Arc<Semaphore>) -> Result<(Permits, Claim<'_>), Failure> {
+        let closed = || Failure::new(errors::BRIDGE_ERROR, "job slots closed");
+        let model_permit = slots.clone().acquire_owned().await.map_err(|_| closed())?;
+        let claim = loop {
             let freed = self.jobs.freed.notified();
-            let candidates = self.grid.providers(&self.cfg.model.id).await?;
+            let providers = self.grid.providers().await?;
+            let candidates: Vec<&str> = providers.iter().filter(|p| p.serves(model.id())).map(|p| p.id.as_str()).collect();
             if candidates.is_empty() {
-                return Err(crate::grid::Failure::new(errors::NO_PROVIDER, "no leased Halo serves the model"));
+                return Err(Failure::new(errors::NO_PROVIDER, format!("no leased provider serves {}", model.id())));
             }
             {
                 let mut busy = lock(&self.jobs.busy);
-                let idle: Vec<&String> = candidates.iter().filter(|p| !busy.contains(*p)).collect();
+                let idle: Vec<&str> = candidates.into_iter().filter(|p| !busy.contains(*p)).collect();
                 if let Some(p) = idle.get(uniform_index(idle.len())) {
-                    let provider = (*p).clone();
+                    let provider = (*p).to_owned();
                     busy.insert(provider.clone());
-                    return Ok((permit, Claim { jobs: &self.jobs, provider }));
+                    break Claim { jobs: &self.jobs, provider };
                 }
             }
-            // Every Halo has a job from this bridge: wait for one to end, and
-            // look at the grid again now and then.
+            // Every provider of the model has a job from this bridge: wait
+            // for one to end, and look at the grid again now and then.
             tokio::select! {
                 () = freed => {}
                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
-        }
+        };
+        let all = self.jobs.slots.clone().acquire_owned().await.map_err(|_| closed())?;
+        Ok((Permits { _model: model_permit, _all: all }, claim))
     }
 
     /// One request's job. While it waits in line, it gives up when the
     /// client leaves. Once it runs, it runs to the end: the coordinator's
     /// sealed-job routes have no cancel, and the Halo stays busy until then.
-    async fn work(self: Arc<Self>, built: Built, max_tokens: usize, ticket: Ticket, tx: mpsc::UnboundedSender<Event>) {
+    async fn work(self: Arc<Self>, model: usize, built: Built, max_tokens: usize, ticket: Ticket, tx: mpsc::UnboundedSender<Event>) {
+        let (Some(served), Some(slots)) = (self.cfg.models.get(model), self.jobs.model_slots.get(model)) else {
+            let _ = tx.send(Event::Failed(errors::BRIDGE_ERROR));
+            return;
+        };
+        let spec = served.spec;
         let claimed = tokio::select! {
-            r = self.claim() => r,
+            r = self.claim(served, slots) => r,
             () = tx.closed() => return,
         };
         drop(ticket);
-        let (permit, claim) = match claimed {
+        let (permits, claim) = match claimed {
             Ok(c) => c,
             Err(f) => {
-                logf!(self.cfg.logger, "job not started: {}: {}", f.error.code, f.detail);
+                logf!(self.cfg.logger, "job for {} not started: {}: {}", spec.id, f.error.code, f.detail);
                 let _ = tx.send(Event::Failed(f.error));
                 return;
             }
@@ -269,8 +290,8 @@ impl<G: Grid> App<G> {
         let provider = claim.provider.clone();
         let _ = tx.send(Event::Stage("verifying", provider.clone()));
         let request = TextRequest {
-            model: self.cfg.model.id.clone(),
-            workflow: self.cfg.model.workflow.clone(),
+            model: spec.id.to_owned(),
+            workflow: spec.workflow.to_owned(),
             prompt: built.prompt,
             max_tokens: i64::try_from(max_tokens).unwrap_or(i64::MAX),
             seed: 0,
@@ -288,31 +309,37 @@ impl<G: Grid> App<G> {
             }
         };
         let started = Instant::now();
-        let out = tokio::time::timeout(self.cfg.job_timeout, self.grid.run(&provider, &request, progress)).await;
+        let out = tokio::time::timeout(served.job_timeout, self.grid.run(&provider, &request, progress)).await;
         let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         drop(request);
         drop(claim);
-        drop(permit);
+        drop(permits);
         let event = match out {
             Err(_) => {
-                logf!(self.cfg.logger, "job on {provider}: timeout after {wall_ms} ms");
+                logf!(self.cfg.logger, "job on {provider} ({}): timeout after {wall_ms} ms", spec.id);
                 Event::Failed(errors::TIMEOUT)
             }
             Ok(Err(f)) => {
-                logf!(self.cfg.logger, "job on {provider}: {}: {}", f.error.code, f.detail);
+                logf!(self.cfg.logger, "job on {provider} ({}): {}: {}", spec.id, f.error.code, f.detail);
                 Event::Failed(f.error)
             }
             Ok(Ok(ran)) => {
-                logf!(self.cfg.logger, "job on {provider}: verified, {}/{} tokens, {wall_ms} ms", ran.prompt_tokens, ran.completion_tokens);
+                logf!(
+                    self.cfg.logger,
+                    "job on {provider} ({}): verified, {}/{} tokens, {wall_ms} ms",
+                    spec.id,
+                    ran.prompt_tokens,
+                    ran.completion_tokens
+                );
                 Event::Done(Box::new(Reply {
-                    content: Zeroizing::new(clean_reply(&ran.content).to_owned()),
+                    content: Zeroizing::new(spec.template.clean_reply(&ran.content).to_owned()),
                     receipt: Receipt {
                         verified: true,
                         tier: ran.tier.to_string(),
                         release: ran.release,
                         provider_id: provider,
-                        model: self.cfg.model.id.clone(),
-                        workflow: self.cfg.model.workflow.clone(),
+                        model: spec.id.to_owned(),
+                        workflow: spec.workflow.to_owned(),
                         prompt_tokens: ran.prompt_tokens,
                         completion_tokens: ran.completion_tokens,
                         wall_ms,
@@ -372,41 +399,55 @@ impl<G: Grid> App<G> {
 
     async fn models(&self) -> Response {
         let grid = self.grid_state().await;
-        let m = &self.cfg.model;
+        let data: Vec<Value> = self
+            .cfg
+            .models
+            .iter()
+            .zip(&grid.per_model)
+            .map(|(m, online)| {
+                json!({
+                    "id": m.id(),
+                    "object": "model",
+                    "owned_by": "darkbloom-amd-halo",
+                    "darkbloom": {
+                        "display_name": m.spec.display_name,
+                        "context_tokens": m.spec.context_tokens,
+                        "max_tokens": m.spec.max_tokens,
+                        "workflow": m.spec.workflow,
+                        "providers_online": online,
+                    },
+                })
+            })
+            .collect();
+        let ok = grid.reachable && grid.providers_online > 0;
         json_response(
             StatusCode::OK,
             &json!({
                 "object": "list",
-                "data": [{
-                    "id": m.id,
-                    "object": "model",
-                    "owned_by": "darkbloom-amd-halo",
-                    "darkbloom": {
-                        "display_name": m.display_name,
-                        "context_tokens": m.context_tokens,
-                        "max_tokens": m.max_tokens,
-                        "workflow": m.workflow,
-                    },
-                }],
-                "darkbloom": { "grid": if grid.ok { "ok" } else { "unreachable" }, "providers_online": grid.providers_online },
+                "data": data,
+                "darkbloom": {
+                    "grid": if ok { "ok" } else { "unreachable" },
+                    "providers_online": grid.providers_online,
+                    "default_model": self.cfg.models.first().map(Served::id),
+                },
             }),
         )
     }
 
     async fn chat(self: &Arc<Self>, req: Request) -> Result<Response, BridgeError> {
         let body = read_body(req).await?;
-        let m = &self.cfg.model;
-        let chat = validate_chat(&body, &m.id, m.max_tokens)?;
+        let chat = validate_chat(&body, &self.cfg.models)?;
         drop(body);
+        let spec = self.cfg.models.get(chat.model).ok_or(errors::BRIDGE_ERROR)?.spec;
         // Everything that can refuse the request is checked before the 200.
-        let built = build_prompt(&chat.messages, chat.max_tokens, m.context_tokens, &self.cfg.system_prompt)
+        let built = build_prompt(spec.template, &chat.messages, chat.max_tokens, spec.context_tokens, &self.cfg.system_prompt)
             .map_err(|_| errors::PROMPT_TOO_LONG)?;
-        let (max_tokens, stream) = (chat.max_tokens, chat.stream);
+        let (model, max_tokens, stream) = (chat.model, chat.max_tokens, chat.stream);
         drop(chat);
         let ticket = self.admit()?;
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(self.clone().work(built, max_tokens, ticket, tx));
-        let env = Envelope { id: format!("chatcmpl-{}", random_hex::<12>()), created: unix_secs(), model: m.id.clone() };
+        tokio::spawn(self.clone().work(model, built, max_tokens, ticket, tx));
+        let env = Envelope { id: format!("chatcmpl-{}", random_hex::<12>()), created: unix_secs(), model: spec.id.to_owned() };
         if stream { Ok(event_stream(env, rx, max_tokens, self.cfg.keepalive)) } else { one_response(env, rx, max_tokens).await }
     }
 
@@ -432,7 +473,8 @@ impl<G: Grid> App<G> {
         }
         let mut kiosks = lock(&self.kiosks);
         if !kiosks.contains_key(&kiosk) && kiosks.len() >= MAX_KIOSKS {
-            let oldest = kiosks.iter().min_by_key(|(_, r)| r.get("received_ms").and_then(Value::as_u64).unwrap_or(0)).map(|(k, _)| k.clone());
+            let oldest =
+                kiosks.iter().min_by_key(|(_, r)| r.get("received_ms").and_then(Value::as_u64).unwrap_or(0)).map(|(k, _)| k.clone());
             if let Some(k) = oldest {
                 kiosks.remove(&k);
             }
@@ -513,9 +555,11 @@ fn event_stream(env: Envelope, mut rx: mpsc::UnboundedReceiver<Event>, max_token
             }
         }
     });
-    let body = Body::from_stream(futures_util::stream::unfold(brx, |mut rx| async move {
-        rx.recv().await.map(|b| (Ok::<Bytes, Infallible>(b), rx))
-    }));
+    let body =
+        Body::from_stream(futures_util::stream::unfold(
+            brx,
+            |mut rx| async move { rx.recv().await.map(|b| (Ok::<Bytes, Infallible>(b), rx)) },
+        ));
     let mut r = Response::new(body);
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8"));
@@ -667,9 +711,6 @@ async fn serve_static(root: &Path, url_path: &str, head: bool) -> Result<Respons
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(&file)));
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(if immutable { "public, max-age=31536000, immutable" } else { "no-cache" }),
-    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(if immutable { "public, max-age=31536000, immutable" } else { "no-cache" }));
     Ok(r)
 }
