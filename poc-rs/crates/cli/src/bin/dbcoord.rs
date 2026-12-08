@@ -3,7 +3,7 @@
 //! ```text
 //! dbcoord -listen 127.0.0.1:8787 -state state/ -pluton-certs ../certs/amd-pluton \
 //!   -releases releases/ -release-pub keys/release.pub -min-svn 1 \
-//!   -provider-token TOKEN=account -consumer-key KEY [-dev-root devca/dev-root.pem -allow-dev-releases] \
+//!   -provider-token-file FILE=account -consumer-key-file FILE [-dev-root devca/dev-root.pem -allow-dev-releases] \
 //!   [-tls-cert tls/server.pem -tls-key tls/server.key] [-capture-attestation private-dir/] \
 //!   [-live-assets page/ -live-own-provider ID -live-to-providers -live-screens]
 //! dbcoord devcert -out tls/ -hosts 127.0.0.1,localhost      (development TLS certificate)
@@ -22,7 +22,6 @@ use db_release::{Envelope, Policy, TrustedKeys};
 use db_tls::Listen;
 use db_tpmattest::{RootKind, Tier, TrustBundle, TrustedRelease, UKI_PCRS, Verifier, load_certificates, pinned_root, pluton_root};
 use ed25519_dalek::SigningKey;
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -90,8 +89,10 @@ fn main() {
         .multi("ftpm-root", "AMD fTPM endorsement anchor (PEM), pinned by fingerprint (2026+ silicon)")
         .multi("dev-root", "development (swtpm) endorsement root; enables the dev-simulated tier")
         .multi("release-pub", "trusted release-signing public key file")
-        .multi("provider-token", "TOKEN=account pairing")
-        .multi("consumer-key", "consumer API key")
+        .multi("provider-token", "TOKEN=account pairing (visible to local users in the process list; prefer -provider-token-file)")
+        .multi("provider-token-file", "FILE=account pairing: FILE holds the token (owner-only, e.g. 0600)")
+        .multi("consumer-key", "consumer API key (visible to local users in the process list; prefer -consumer-key-file)")
+        .multi("consumer-key-file", "file holding one consumer API key (owner-only, e.g. 0600)")
         .string("releases", "releases", "directory of signed release envelopes (*.dsse.json)")
         .string("boot-profile", "type1", "boot measurement profile: type1 or uki")
         .string("capture-attestation", "", "private 0700 directory for pre-release TPM evidence; never changes admission")
@@ -193,12 +194,17 @@ fn main() {
         );
         trusted.push(TrustedRelease { manifest: Arc::new(m), envelope: raw, logged: true });
     }
-    let mut provider_tokens = BTreeMap::new();
-    for t in fs.multi_values("provider-token") {
-        let Some((k, v)) = t.split_once('=') else { fail("-provider-token wants TOKEN=account") };
-        provider_tokens.insert(k.to_owned(), v.to_owned());
+    let (argv_tokens, argv_keys) = (fs.multi_values("provider-token"), fs.multi_values("consumer-key"));
+    if !argv_tokens.is_empty() || !argv_keys.is_empty() {
+        logf!(logger, "WARNING: -provider-token/-consumer-key put secrets in the process list; use -provider-token-file/-consumer-key-file");
     }
-    let consumer_keys: BTreeSet<String> = fs.multi_values("consumer-key").into_iter().collect();
+    let (provider_tokens, consumer_keys) = db_cli::coordinator_credentials(
+        &argv_tokens,
+        &fs.multi_values("provider-token-file"),
+        &argv_keys,
+        &fs.multi_values("consumer-key-file"),
+    )
+    .unwrap_or_else(|e| fail(e));
     let min_svn = u32::try_from(fs.uint_value("min-svn")).unwrap_or_else(|_| fail("-min-svn out of range"));
     let allow_dev_releases = fs.bool("allow-dev-releases");
     let roots: Vec<String> = bundle.roots.iter().map(|r| format!("{} ({})", r.name, r.kind)).collect();

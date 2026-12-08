@@ -64,7 +64,8 @@ fn main() {
     let mut fs = FlagSet::new("dbclient");
     fs.string("coordinator", "http://127.0.0.1:8787", "coordinator URL (https:// for TLS)")
         .string("ca-cert", "", "PEM bundle: the only trust anchors for an https:// coordinator (default: Mozilla's roots)")
-        .string("key", "", "consumer API key")
+        .string("key", "", "consumer API key (visible to local users in the process list; prefer -key-file)")
+        .string("key-file", "", "file holding the consumer API key (owner-only, e.g. 0600)")
         .string("pluton-certs", "", "AMD Pluton anchors directory")
         .multi("dev-root", "accept a development endorsement root (dev-simulated tier)")
         .multi("ftpm-root", "AMD fTPM anchor")
@@ -99,16 +100,21 @@ fn main() {
         let certs = load_certificates(&dev_roots).unwrap_or_else(|e| fail(e));
         bundle.roots.push(pinned_root("DEV simulated TPM root", RootKind::DevSimulated, certs, Vec::new(), false));
     }
+    let key = match (fs.str("key"), fs.str("key-file")) {
+        (k, f) if !k.is_empty() && !f.is_empty() => fail("use -key or -key-file, not both"),
+        (_, f) if !f.is_empty() => db_cli::read_secret_file(Path::new(&f)).unwrap_or_else(|e| fail(e)),
+        (k, _) => k,
+    };
     let coordinator = fs.str("coordinator");
     let ca = fs.str("ca-cert");
     let mut cl = if ca.is_empty() {
-        Client::new(&coordinator, &fs.str("key")).unwrap_or_else(|e| fail(e))
+        Client::new(&coordinator, &key).unwrap_or_else(|e| fail(e))
     } else {
         if !coordinator.starts_with("https://") {
             fail("-ca-cert needs an https:// coordinator URL");
         }
         let tls = db_tls::client_config_for(Some(Path::new(&ca))).unwrap_or_else(|e| fail(e));
-        Client::with_tls(&coordinator, &fs.str("key"), tls).unwrap_or_else(|e| fail(e))
+        Client::with_tls(&coordinator, &key, tls).unwrap_or_else(|e| fail(e))
     };
     cl.bundle = bundle;
     for p in fs.multi_values("release-pub") {

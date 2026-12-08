@@ -418,6 +418,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "p256",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

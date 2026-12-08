@@ -73,8 +73,9 @@ def coordinator(capture, live_assets=None, live_own_provider=None, live_to_provi
             "-state", str(STATE / "coord"), "-pluton-certs", str(REPO / "certs/amd-pluton"),
             "-releases", str(STATE / "releases"), "-release-pub", str(STATE / "keys/release.pub"),
             "-min-svn", str(cfg["svn"]), "-boot-profile", "uki",
-            "-provider-token", (STATE / "provider-token").read_text().strip() + "=acct-halo-text-poc",
-            "-consumer-key", (STATE / "consumer-key").read_text().strip(),
+            # Secrets stay in their 0600 files; argv is visible in the process list.
+            "-provider-token-file", f"{STATE / 'provider-token'}=acct-halo-text-poc",
+            "-consumer-key-file", str(STATE / "consumer-key"),
             "-tls-cert", str(STATE / "tls/server.pem"), "-tls-key", str(STATE / "tls/server.key"),
             "-challenge", "20s", "-lease", "60s"]
     if capture:
@@ -99,7 +100,7 @@ def client(args):
     if not args or args[0] not in ("providers", "verify", "text"):
         raise ValueError("client expects providers, verify PROVIDER, or text -prompt-file FILE -out FILE")
     run("dbclient", "-coordinator", f"https://127.0.0.1:{cfg['port']}",
-        "-ca-cert", STATE / "tls/ca.pem", "-key", (STATE / "consumer-key").read_text().strip(),
+        "-ca-cert", STATE / "tls/ca.pem", "-key-file", STATE / "consumer-key",
         "-pluton-certs", REPO / "certs/amd-pluton", "-release-pub", STATE / "keys/release.pub",
         "-log-pub", STATE / "coord/release-log.pub", "-min-svn", cfg["svn"], *args)
 

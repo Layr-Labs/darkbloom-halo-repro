@@ -115,6 +115,8 @@ bytes = "1.9"
 # Misc
 png = "0.18"
 tempfile = "3"
+# geteuid for the owner check on secret files (already in the tree through tempfile).
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
 
 [profile.release]
 lto = "thin"
