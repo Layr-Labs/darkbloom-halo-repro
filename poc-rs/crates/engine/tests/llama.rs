@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use db_engine::{Engine, Llama, LlamaConfig, llama_release};
@@ -41,13 +41,33 @@ struct MockState {
 struct MockData {
     mode: Mode,
     requests: Vec<(u64, Value)>,
+    /// Every request the adapter sent, as (method, path, content type).
+    routes: Vec<(String, String, Option<String>)>,
 }
 
-async fn health() -> Json<Value> {
+fn record(state: &MockState, method: &Method, uri: &Uri, headers: &HeaderMap) {
+    let content_type = headers.get("content-type").map(|v| v.to_str().unwrap().to_owned());
+    state.data.lock().unwrap().routes.push((method.to_string(), uri.to_string(), content_type));
+}
+
+async fn health(State(state): State<Arc<MockState>>, method: Method, uri: Uri, headers: HeaderMap) -> Json<Value> {
+    record(&state, &method, &uri, &headers);
     Json(json!({"status":"ok"}))
 }
 
-async fn complete(State(state): State<Arc<MockState>>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+async fn other(State(state): State<Arc<MockState>>, method: Method, uri: Uri, headers: HeaderMap) -> StatusCode {
+    record(&state, &method, &uri, &headers);
+    StatusCode::NOT_FOUND
+}
+
+async fn complete(
+    State(state): State<Arc<MockState>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    record(&state, &method, &uri, &headers);
     let mode = {
         let mut data = state.data.lock().unwrap();
         data.requests.push((state.generation.load(Ordering::SeqCst), body.clone()));
@@ -117,11 +137,12 @@ async fn env() -> Env {
     let state = Arc::new(MockState {
         generation: AtomicU64::new(1),
         restart_ms: AtomicU64::new(0),
-        data: Mutex::new(MockData { mode: Mode::Complete, requests: Vec::new() }),
+        data: Mutex::new(MockData { mode: Mode::Complete, requests: Vec::new(), routes: Vec::new() }),
     });
-    let router = Router::new().route("/health", get(health)).route("/v1/completions", post(complete)).with_state(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router =
+        Router::new().route("/health", get(health)).route("/v1/completions", post(complete)).fallback(other).with_state(state.clone());
+    let socket = tmp.path().join("llama.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let state_for_supervisor = state.clone();
     let control = recycle.clone();
@@ -137,7 +158,7 @@ async fn env() -> Env {
         }
     });
     let cfg = LlamaConfig {
-        url: url.clone(),
+        socket,
         model_id: MODEL.to_owned(),
         model_path,
         model_sha256,
@@ -218,8 +239,8 @@ async fn release_and_successful_completion_are_pinned_and_bounded() {
 async fn invalid_configuration_and_workflow_fail_before_serving() {
     let e = env().await;
     let mut cfg = e.cfg.clone();
-    cfg.url = "http://example.com:8080".to_owned();
-    assert!(Llama::connect(cfg).await.unwrap_err().to_string().contains("loopback"));
+    cfg.socket = "relative/llama.sock".into();
+    assert!(Llama::connect(cfg).await.unwrap_err().to_string().contains("absolute UNIX socket"));
     let mut cfg = e.cfg.clone();
     cfg.model_sha256 = "0".repeat(64);
     assert!(Llama::connect(cfg).await.unwrap_err().to_string().contains("SHA-256 mismatch"));
@@ -325,4 +346,68 @@ async fn result_returns_before_the_restart_and_the_next_job_waits() {
     let data = e.state.data.lock().unwrap();
     assert_eq!(data.requests[0].0, before);
     assert!(data.requests[1].0 > data.requests[0].0, "the second job ran in the first job's process");
+}
+
+/// `nodeos/text/engine-contract.json`: the one owner of what the agent may
+/// send llama-server.
+const CONTRACT: &str = include_str!("../../../../nodeos/text/engine-contract.json");
+
+#[tokio::test]
+async fn every_request_is_the_contracts_fixed_request() {
+    let contract: Value = serde_json::from_str(CONTRACT).unwrap();
+    let e = env().await;
+    let mut cfg = e.cfg.clone();
+    cfg.warmup = true;
+    let engine = Llama::connect(cfg).await.unwrap();
+    for (i, prompt) in ["first", "second"].iter().enumerate() {
+        let mut req = request(prompt, 8);
+        req.seed = i as i64 + 7;
+        generate(&engine, &req, CancellationToken::new()).await.unwrap();
+    }
+    // The warm-up after "second" runs after its result; let it finish first.
+    eventually(|| count(&e.state) == 5).await;
+    e.state.data.lock().unwrap().mode = Mode::Hang;
+    let cancel = CancellationToken::new();
+    let previous = count(&e.state);
+    let canceller = async {
+        eventually(|| count(&e.state) > previous).await;
+        cancel.cancel();
+    };
+    let third = request("third", 8);
+    let (result, ()) = tokio::join!(generate(&engine, &third, cancel.clone()), canceller);
+    assert!(result.unwrap_err().is_cancelled());
+    e.state.data.lock().unwrap().mode = Mode::Complete;
+    generate(&engine, &request("fourth", 8), CancellationToken::new()).await.unwrap();
+    eventually(|| count(&e.state) >= 9).await;
+
+    let routes: Vec<(String, String)> = contract["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["method"].as_str().unwrap().to_owned(), r["path"].as_str().unwrap().to_owned()))
+        .collect();
+    let content_type = contract["request"]["content_type"].as_str().unwrap();
+    let fields: Vec<&str> = contract["request"]["fields"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+    let fixed = contract["request"]["fixed"].as_object().unwrap();
+    let data = e.state.data.lock().unwrap();
+    assert!(!data.routes.is_empty());
+    for (method, path, ct) in &data.routes {
+        assert!(routes.contains(&(method.clone(), path.clone())), "{method} {path} is not a contract route");
+        if method == "POST" {
+            assert_eq!(ct.as_deref(), Some(content_type));
+        }
+    }
+    assert!(data.requests.len() >= 9, "{}", data.requests.len());
+    for (_, body) in &data.requests {
+        let body = body.as_object().unwrap();
+        let mut keys: Vec<&str> = body.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut want = fields.clone();
+        want.sort_unstable();
+        assert_eq!(keys, want, "{body:?}");
+        for (key, value) in fixed {
+            assert_eq!(&body[key], value, "{key}");
+        }
+        assert_eq!(body["model"], MODEL);
+    }
 }

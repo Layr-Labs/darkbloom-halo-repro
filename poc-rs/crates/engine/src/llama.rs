@@ -1,5 +1,7 @@
 //! A bounded llama.cpp text adapter. Consumer text reaches only the local
-//! `llama-server`; the agent encrypts the resulting bytes for the consumer.
+//! `llama-server`, over its UNIX socket; the agent encrypts the resulting
+//! bytes for the consumer. `nodeos/text/engine-contract.json` fixes the
+//! routes and the one request this adapter sends.
 
 mod recycle;
 
@@ -9,7 +11,7 @@ use db_release::{Artifact, Model};
 use db_tpmattest::ModelReport;
 use db_wire::{JobRequest, ModelCap, Units};
 use recycle::{Active, LlamaRecycler, Slot};
-use reqwest::{StatusCode, Url};
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::io::Read as _;
@@ -28,8 +30,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// A llama.cpp instance serving one pinned GGUF text model.
 #[derive(Debug, Clone)]
 pub struct LlamaConfig {
-    /// Plain HTTP loopback URL, e.g. `http://127.0.0.1:8080`.
-    pub url: String,
+    /// llama-server's UNIX socket (absolute path), e.g.
+    /// `/run/dbnode-llama/run/llama.sock`. llama-server has no other listener.
+    pub socket: PathBuf,
     /// Alias advertised by the supervised llama-server.
     pub model_id: String,
     /// GGUF file that the supervisor loads.
@@ -61,7 +64,7 @@ pub struct Llama {
 
 impl std::fmt::Debug for Llama {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Llama").field("model_id", &self.cfg.model_id).field("url", &self.cfg.url).finish_non_exhaustive()
+        f.debug_struct("Llama").field("model_id", &self.cfg.model_id).field("socket", &self.cfg.socket).finish_non_exhaustive()
     }
 }
 
@@ -141,7 +144,7 @@ impl Llama {
         let Some(dir) = cfg.recycle.clone() else {
             return Err(EngineError("llama process recycling is required for private text".to_owned()));
         };
-        let http = LlamaHttp::new(&cfg.url)?;
+        let http = LlamaHttp::new(&cfg.socket)?;
         let hash_cfg = cfg.clone();
         let (workflow, model_file) = tokio::task::spawn_blocking(move || {
             Ok::<_, EngineError>((workflow_artifact(&hash_cfg.workflow_path)?, model_artifact(&hash_cfg.model_path)?))
@@ -263,9 +266,12 @@ impl Engine for Llama {
     }
 }
 
+/// The HTTP origin of every request: the connection goes to the socket, so
+/// the host is never resolved or dialed.
+const ORIGIN: &str = "http://localhost";
+
 #[derive(Clone)]
 struct LlamaHttp {
-    base: String,
     client: reqwest::Client,
 }
 
@@ -300,33 +306,29 @@ struct Usage {
 }
 
 impl LlamaHttp {
-    fn new(url: &str) -> Result<Self, EngineError> {
-        let parsed = Url::parse(url).map_err(|_| EngineError("llama URL is invalid".to_owned()))?;
-        if parsed.scheme() != "http"
-            || !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-            || parsed.path() != "/"
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-        {
-            return Err(EngineError("llama URL must be a plain HTTP loopback origin".to_owned()));
+    fn new(socket: &Path) -> Result<Self, EngineError> {
+        if !socket.is_absolute() || socket.as_os_str().len() > 107 {
+            return Err(EngineError("llama socket must be an absolute UNIX socket path".to_owned()));
         }
         let no_tls = db_tls::client_config(&db_tls::Trust::Pinned(Vec::new()))
             .map_err(|_| EngineError("llama HTTP client configuration failed".to_owned()))?;
+        // No idle connection is kept between jobs: each request opens its
+        // own connection to the socket.
         let client = reqwest::Client::builder()
+            .unix_socket(socket.to_path_buf())
             .timeout(REQUEST_TIMEOUT)
+            .pool_max_idle_per_host(0)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .tls_backend_preconfigured(no_tls)
             .build()
             .map_err(|_| EngineError("llama HTTP client configuration failed".to_owned()))?;
-        Ok(Self { base: parsed.as_str().trim_end_matches('/').to_owned(), client })
+        Ok(Self { client })
     }
 
     async fn health(&self) -> bool {
         self.client
-            .get(format!("{}/health", self.base))
+            .get(format!("{ORIGIN}/health"))
             .timeout(Duration::from_secs(5))
             .send()
             .await
@@ -346,7 +348,7 @@ impl LlamaHttp {
         let body = Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| EngineError("llama request encoding failed".to_owned()))?);
         let rsp = self
             .client
-            .post(format!("{}{ENDPOINT}", self.base))
+            .post(format!("{ORIGIN}{ENDPOINT}"))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(bytes::Bytes::from_owner(body))
             .send()

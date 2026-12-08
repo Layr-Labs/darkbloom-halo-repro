@@ -9,6 +9,9 @@ NotifyAccess=all
 TimeoutStartSec=120
 User=root
 Group=dbnode
+# The engine socket directory is root:dbjobs 0750 and this unit has no
+# capability, so root reaches the socket through the group.
+SupplementaryGroups=dbjobs
 UMask=0027
 ExecStart=/usr/lib/darkbloom/engine/run-engine.sh
 Restart=always

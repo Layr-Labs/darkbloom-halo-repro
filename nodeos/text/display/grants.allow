@@ -129,6 +129,8 @@ device darkbloom-offline-calibration.service ESP_DEVICE rw  # build.sh drop-in, 
 policy dbnode-boot-health.service closed
 policy dbnode-engine.service closed
 policy dbnode-gpu.service auto  # root, waits for /dev/kfd and the render node; opens no device
+policy NetworkManager.service auto  # drop-in only (engine socket mask); the package unit's own policy
+policy wpa_supplicant.service auto  # drop-in only (engine socket mask); the package unit's own policy
 policy emergency.service auto  # reboots
 policy rescue.service auto  # reboots
 policy nodeos-return.service auto  # reboots
@@ -209,11 +211,15 @@ identity dbnode-display-reconcile@.service - - -
 proof identity dbnode-display-proof@.service dbdisplay dbdisplay -
 identity dbnode.service dbnode dbnode tss,dbjobs
 identity dbnode-llama.service dbengine dbjobs render
-identity dbnode-engine.service root dbnode -
+identity dbnode-engine.service root dbnode dbjobs  # dbjobs: it reaches the engine socket (engine-contract.json)
 identity dbnode-boot-health.service root dbnode -
 identity darkbloom-sealed-wifi.service - - tss
 identity darkbloom-offline-calibration.service - - tss
 identity dbnode-gpu.service - - -
+# Drop-ins only (InaccessiblePaths=/run/dbnode-llama, engine-contract.json D11);
+# the units themselves are the packages'.
+identity NetworkManager.service - - -
+identity wpa_supplicant.service - - -
 identity emergency.service - - -
 identity rescue.service - - -
 identity nodeos-return.service - - -

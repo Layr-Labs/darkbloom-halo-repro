@@ -21,6 +21,14 @@ grants.allow lists (rows of kind `package-*` are the package-shipped ones):
 - in kiosk images, that no udev rule path gives the card node the uaccess
   (seat ACL) builtin, with the node's tags simulated as udev keeps them.
 
+It also checks the built image against the text engine contract
+(engine-contract.json, rules in engine_contract.py): the engine unit's exact
+command, environment and limits, engine.env, no manager-wide environment, the
+socket directory's tmpfiles line, and every service that can reach the socket
+directory. A root service from a package that can reach it must be on the
+contract's reviewed `trusted_package_root_units` list (D11); the check prints
+the ones that are not.
+
 Rows that name a kiosk-only object are expected only when DISPLAY_KIOSK is 1,
 and grants.allow's `proof` lines only when DISPLAY_PROOF is 1 (its `noproof`
 lines only when it is 0).
@@ -33,7 +41,10 @@ import tarfile
 SPEC = importlib.util.spec_from_file_location("kiosk_grants", Path(__file__).resolve().with_name("kiosk_grants.py"))
 KG = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(KG)
-WATCHED = KG.UNIT_DIRS + KG.RULE_DIRS + KG.TMPFILES_DIRS
+SPEC_EC = importlib.util.spec_from_file_location("engine_contract", Path(__file__).resolve().with_name("engine_contract.py"))
+EC = importlib.util.module_from_spec(SPEC_EC)
+SPEC_EC.loader.exec_module(EC)
+WATCHED = KG.UNIT_DIRS + KG.RULE_DIRS + KG.TMPFILES_DIRS + EC.SYSTEM_CONF_DIRS + ("etc/systemd", "usr/lib/systemd")
 
 
 class TarView:
@@ -95,15 +106,31 @@ def check(view, allow_text, kiosk, proof=False):
     return errors + KG.compare(found, expected_rows(KG.allow_rows(allow_text, proof), kiosk), "image")
 
 
+def engine_check(view, contract):
+    """The built image against the engine contract."""
+    members = {}
+    for _, user, group in KG.member_rows(view.read("etc/group")):
+        members.setdefault(group, set()).add(user)
+    errors = EC.image_errors(view, contract, KG, members, image=True)
+    errors += EC.environment_file_errors(view.read(contract["environment_file"].lstrip("/")), contract)
+    return errors, EC.socket_reach(view, contract, KG, members)
+
+
 def main(argv):
     if len(argv) != 5 or argv[3] not in ("0", "1") or argv[4] not in ("0", "1") or argv[3:] == ["0", "1"]:
         raise SystemExit(__doc__)
+    contract = EC.load()
     with TarView(argv[1]) as view:
         errors = check(view, Path(argv[2]).read_text(), argv[3] == "1", argv[4] == "1")
+        engine_errors, reach = engine_check(view, contract)
     if errors:
         raise SystemExit("display grant check failed; review and list each grant in display/grants.allow:\n  "
                          + "\n  ".join(errors))
     print("display grants match display/grants.allow")
+    if engine_errors:
+        raise SystemExit("engine contract check failed; review engine-contract.json and the units:\n  "
+                         + "\n  ".join(engine_errors))
+    print("engine contract holds; services that can reach the engine socket directory:", " ".join(sorted(reach)))
 
 
 if __name__ == "__main__":

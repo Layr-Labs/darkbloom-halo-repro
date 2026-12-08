@@ -174,7 +174,7 @@ fn run(args: &[String]) {
         .string("token-file", "", "file holding the pairing token (Node OS: written once at pairing)")
         .string("engine", "comfy", "comfy, llama or fake")
         .string("boot-profile", "type1", "type1 or uki (must match coordinator PCR policy)")
-        .string("llama-url", "http://127.0.0.1:8080", "llama-server loopback URL")
+        .string("llama-socket", "/run/dbnode-llama/run/llama.sock", "llama-server's UNIX socket (its only listener)")
         .string("text-model-id", "qwen4-35b-a3b-q4-k-m", "approved text model ID")
         .string("text-model", "", "approved GGUF file")
         .string("text-model-sha256", "", "expected GGUF SHA-256")
@@ -260,7 +260,7 @@ fn run(args: &[String]) {
             "fake" => Arc::new(db_engine::Fake { delay: std::time::Duration::ZERO }),
             "llama" => Arc::new(
                 db_engine::Llama::connect(db_engine::LlamaConfig {
-                    url: fs.str("llama-url"),
+                    socket: PathBuf::from(fs.str("llama-socket")),
                     model_id: fs.str("text-model-id"),
                     model_path: PathBuf::from(fs.str("text-model")),
                     model_sha256: fs.str("text-model-sha256"),
