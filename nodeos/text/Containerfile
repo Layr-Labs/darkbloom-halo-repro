@@ -118,7 +118,7 @@ COPY --from=llama-build /stage-files.sha256 /usr/share/darkbloom/llama-files.sha
 RUN (cd / && sha256sum -c --quiet /usr/share/darkbloom/llama-files.sha256) \
  && ldd /usr/bin/llama-server >/tmp/llama-dependencies \
  && ! grep -q 'not found' /tmp/llama-dependencies \
- && grep -q '/usr/lib/x86_64-linux-gnu/libggml-hip.so' /tmp/llama-dependencies \
+ && grep -q 'libggml-hip.so.1 => .*/x86_64-linux-gnu/libggml-hip.so.1 ' /tmp/llama-dependencies \
  && rm /tmp/llama-dependencies \
  && test -z "$(dpkg-query -W -f='${Package}\n' 'llama.cpp*' 'libllama*' 'libggml*' 2>/dev/null)" \
  && /usr/bin/llama-server --version
