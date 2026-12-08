@@ -44,6 +44,12 @@ pub static TABLE: &[ModelSpec] = &[
         job_timeout: Duration::from_secs(300),
         template: Template::Qwen4ThinkingOff,
     },
+    // TODO(second model): DeepSeek V4.1 Flash on a two-box pair, chat mode
+    // with thinking off. Its model ID, workflow, context size, max_tokens,
+    // job time limit and chat template are not final. Add its Template
+    // variant (rendered from its own template, with its special-token list
+    // generated from the served GGUF) and then its row here. Until then the
+    // bridge refuses it as a model with no row.
 ];
 
 /// Rows for the tests only: a second model with another template, for the
