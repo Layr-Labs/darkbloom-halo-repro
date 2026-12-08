@@ -49,10 +49,10 @@ These larger files stay on the main partition under
 
 | Main-partition file | Measured size |
 | --- | ---: |
-| `root.erofs` — OS, ROCm and inference runtime | 9.404 GB |
-| `models.erofs` — model image | 18.557 GB |
-| `root.verity` — OS verification tree | 74.064 MB |
-| `models.verity` — model verification tree | 146.133 MB |
+| `root.erofs` — OS, ROCm and inference runtime | 9.950 GB |
+| `models.erofs` — model image | 32.898 GB |
+| `root.verity` — OS verification tree | 78.361 MB |
+| `models.verity` — model verification tree | 259.052 MB |
 
 The UKI embeds the partition identifiers, image paths and dm-verity root hashes
 in its signed command line. Its initramfs mounts the selected Btrfs filesystem

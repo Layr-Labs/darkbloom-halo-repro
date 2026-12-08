@@ -312,9 +312,11 @@ For the recorded model, obtain the public
 (Q4_K_M, three split files) on the Halo as an ordinary user; no weights are
 bundled here. Review the model's terms. Check each split against its Hugging
 Face SHA-256, merge the splits into the one `model.gguf` that the image pins,
-and check the merged file before `prepare`. `llama-gguf-split` comes from the
-llama.cpp source below, built on the host (`cmake --build build --target
-llama-gguf-split`); the merge copies tensors and does not depend on the GPU.
+and check the merged file before `prepare`. Fetch and check the llama.cpp
+source tarball first (the next block) and build `llama-gguf-split` from it on
+the host: unpack it, then `cmake -S . -B build -DGGML_NATIVE=OFF` and
+`cmake --build build --target llama-gguf-split`. The merge copies tensors and
+does not use the GPU.
 
 ```bash
 mkdir -p "$PRIVATE_HALO_MODEL/splits"
