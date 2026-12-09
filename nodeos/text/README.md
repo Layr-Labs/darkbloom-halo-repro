@@ -10,13 +10,17 @@ Required inputs:
 
 - The vendor x86-64 kernel and its signed modules, AMD's ROCm SDK packages
   (`therock-gfx1151`, `amdrocm-core-sdk10.0-gfx1151`) and AMD microcode
-  package. The systemd patch requires `257.13-1~deb13u1`.
+  package. The systemd patch requires `257.13-1~deb13u1`. The package locks
+  (below) must pin the host's ROCm SDK, TheRock and microcode versions.
 - The llama.cpp source tarball that [`llama-source.json`](llama-source.json)
-  names, as `LLAMA_SOURCE`. `prepare` checks its SHA-256. The Containerfile's
-  `llama-build` stage compiles it with HIP for gfx1151 against AMD's ROCm
-  development packages at the host's ROCm version, with no network during the
-  compile. The image gets only `llama-server` and the libraries it loads, and
-  no llama or ggml package.
+  names, as `LLAMA_SOURCE`. `prepare` checks its SHA-256 and then the commit
+  that its pax header records
+  ([`scripts/check-llama-source.py`](scripts/check-llama-source.py)), so the
+  commit that the build stamps into `llama-server` names the compiled source.
+  The Containerfile's `llama-build` stage compiles it with HIP for gfx1151
+  against AMD's ROCm development packages at the host's ROCm version, with no
+  network during the compile. The image gets only `llama-server` and the
+  libraries it loads, and no llama or ggml package.
 - Rootless Podman, Python 3, OpenSSL, curl and space for the selected model,
   root images and staging copies.
 - A generated per-device `device.json`, a private pairing-token file, the
@@ -25,6 +29,25 @@ Required inputs:
 - Image storage on the configured Btrfs filesystem's top-level subvolume
   (`subvolid=5`), visible at `/var/lib/darkbloom-text-nodeos` in both OSes.
   The kernel must expose the configured partition's PARTUUID in sysfs uevents.
+
+Every stage starts from one base image, named by digest in the
+Containerfile's `BASE` (Debian trixie); `Containerfile.builder` and the
+systemd patch scripts use the same reference. Each stage that installs
+Debian packages holds them to its lock in [`packages/`](packages/): `rootfs`
+(the image), `llama-build`, `kiosk-root` and `tools` (`Containerfile.builder`).
+A lock lists every package of the stage's resolved install with its exact
+version, the ROCm tree included. [`scripts/apt-lock.sh`](scripts/apt-lock.sh)
+turns the lock into apt pins before the stage's first install and fails the
+stage after its last install unless every installed package is in the lock
+at that version. A lock covers all build variants, so a stage installs a
+subset of it. The build stops when the archive no longer has a locked
+version or a stage needs a new package. Then rerun
+[`scripts/lock-packages.py`](scripts/lock-packages.py) on the Halo (it reads
+package indices and installs nothing) and review the lock changes. `prepare`
+records the base image as `base_image` and each lock, with its SHA-256, as
+`apt_packages` in `build-inputs.json`; `rootfs` stops if a staged lock
+changed after `prepare`. The image carries AMD's full ROCm SDK, as the two
+metapackages install it, development files included.
 
 Build with the commands in [runbook step 2](../../RUNBOOK.md#2-start-the-mac-side-mock-coordinator-and-build-the-image).
 The systemd patch requires the matched core library and adjacent executor,

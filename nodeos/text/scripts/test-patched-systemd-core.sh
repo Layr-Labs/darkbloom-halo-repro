@@ -18,7 +18,7 @@ trap cleanup EXIT
 cp "$CORE" "$T/libsystemd-core-257.so"
 cp "$EXECUTOR" "$T/systemd-executor"
 cat >"$T/Containerfile" <<'EOF'
-FROM docker.io/library/debian:trixie
+FROM docker.io/library/debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
 ENV DEBIAN_FRONTEND=noninteractive
 ARG SYSTEMD_VERSION=257.13-1~deb13u1
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \

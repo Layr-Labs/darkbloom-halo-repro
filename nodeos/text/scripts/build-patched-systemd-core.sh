@@ -41,7 +41,7 @@ sha256sum "$PATCH" >"$OUT/artifacts/patch.sha256"
 # this script does not claim byte-identical output across changing toolchains.
 podman run --rm \
     -v "$OUT:/work" -v "$PATCH:/darkbloom.patch:ro" \
-    -w /work docker.io/library/debian:trixie /bin/bash -euo pipefail -c '
+    -w /work docker.io/library/debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 /bin/bash -euo pipefail -c '
         export DEBIAN_FRONTEND=noninteractive LC_ALL=C
         cat >/etc/apt/sources.list.d/darkbloom-build.sources <<EOF
 Types: deb-src
