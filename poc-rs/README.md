@@ -84,7 +84,7 @@ The coordinator keeps it in its provider state only; it is not in
 (`-llama-socket`, default `/run/dbnode-llama/run/llama.sock`). Its restart
 budget: `-engine-recycle-jobs` (1-64, default 1: a new process for every job)
 and `-engine-recycle-age` (1m-60m, default 10m). Only the kiosk image's
-`dbnode` drop-in sets a budget above 1, from
+`dbnode` drop-in sets a budget (1 today, see `budget_note`), from
 [`nodeos/text/engine-contract.json`](../nodeos/text/engine-contract.json).
 
 ## Local source checks

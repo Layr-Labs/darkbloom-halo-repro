@@ -384,7 +384,8 @@ bash nodeos/text/build.sh prepare
 bash nodeos/text/build.sh rootfs
 bash nodeos/text/scripts/test-network-policy.sh
 # The text engine's job boundary on the pinned binary (needs the GPU; run it
-# with no other GPU work on the box). It must pass before a release.
+# with no other GPU work on the box). It must pass before a release with a
+# kiosk budget above 1 job; at budget 1 record its result.
 python3 -I nodeos/text/scripts/test-engine-boundary.py --model "$TEXT_MODEL"
 bash nodeos/text/build.sh models
 bash nodeos/text/build.sh initrd

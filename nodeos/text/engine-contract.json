@@ -90,11 +90,12 @@
   },
   "reuse_fields": ["tokens_cached", "usage.prompt_tokens_details.cached_tokens", "timings.cache_n"],
   "job_deadline": {"base_ms": 30000, "per_token_ms": 100},
+  "budget_note": "D1 asked for 16 jobs or 10 minutes on kiosk images. The real-binary test failed on the Halo GPU on 2026-12-09 at llama.cpp 1579b025 with these arguments and the merged Qwen4 35B-A3B Q4_K_M: no response reported reused prompt tokens and every probe processed its whole prompt, but probe P's log-probabilities in a process that had served other jobs differed from fresh processes by up to 0.92 nats while three fresh processes agreed exactly (noise 0). A diagnostic run showed that P's log-probabilities depend on the job before it: P after P, after a short job and after a long job give three different results, and P after a failed job equals P after P. So a job's output depends on state that llama-server keeps from the job before, and invariant J does not hold in one process. The kiosk budget is therefore 1, as the design says for a failed check. Raise it only with a new llama.cpp pin or flag set and a passing run of scripts/test-engine-boundary.py.",
   "budget": {
     "default": {"jobs": 1, "age": "10m"},
-    "kiosk": {"jobs": 16, "age": "10m"}
+    "kiosk": {"jobs": 1, "age": "10m"}
   },
   "memory_max": "16G",
-  "memory_max_note": "D5: the peak over 200 jobs with these flags plus 25 %. 16G is the optimizer's 12.08 GiB RSS plus 25 %, rounded up; scripts/test-engine-boundary.py --memory-jobs 200 measures the value before the image build and the calibration boot confirms it.",
+  "memory_max_note": "D5: the peak over 200 jobs with these flags plus 25 %, rounded up to whole GiB. Measured 2026-12-09 on a Halo GPU (scripts/test-engine-boundary.py --memory-jobs 200, 206 jobs in one process, the image's llama-server and the merged Qwen4 35B-A3B Q4_K_M): peak VmHWM 12,914,118,656 bytes (12.03 GiB), plus 25 % 15.03 GiB, so 16G. GPU (GTT) memory in use was 21,703,118,848 bytes; it is not counted in VmHWM and may not count toward MemoryMax=. The calibration boot confirms the value with MemoryCurrent.",
   "runtime_max": "15min"
 }

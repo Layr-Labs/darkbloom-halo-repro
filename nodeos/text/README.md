@@ -134,9 +134,10 @@ Residual risks of a kiosk image, accepted for booth use:
 - Side channels: the kiosk shares CPU cores and caches with the engine and can
   time the engine's load (when jobs run and how long), not their content. With
   the warm engine there are fewer restarts in that view.
-- The warm text engine (see "The text engine between jobs" below): on kiosk
-  images one llama-server process serves up to 16 jobs, so a memory bug in
-  llama.cpp reached by one prompt reaches the later jobs of that process.
+- The warm text engine (see "The text engine between jobs" below): with a
+  kiosk budget above 1, one llama-server process serves several jobs, so a
+  memory bug in llama.cpp reached by one prompt reaches the later jobs of that
+  process. The budget is 1 today.
 - Diagnostics leave the box: the kiosk unit's systemd state (its exit status
   is 8 bits the kiosk controls per exit) and the last 1024 printable bytes of
   its stderr, written to a root-owned file outside its view. The kiosk sees no
@@ -295,8 +296,11 @@ network input, cannot see the socket directory (drop-ins). The image check lists
 can reach the directory; each one must be on the contract's reviewed lists.
 
 The agent restarts llama-server after every job on images without the kiosk.
-On kiosk images (booth or synthetic traffic only, see above) one process
-serves up to 16 jobs, and only until 10 minutes after the agent asked for it;
+The kiosk budget is 1 job today too: the real-binary test failed at the
+llama.cpp pin 1579b025 (a probe's log-probabilities depend on the job before
+it in the same process; `budget_note` in the contract). With a kiosk budget
+above 1 (booth or synthetic traffic only, see above), one process serves up to
+that many jobs, and only until 10 minutes after the agent asked for it;
 an idle process that served a job is restarted at 10 minutes too
 (`-engine-recycle-jobs`, `-engine-recycle-age`, set by the kiosk's `dbnode`
 drop-in from the contract). Any error, cancel, abandoned request, time-out,

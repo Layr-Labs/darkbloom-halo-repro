@@ -110,7 +110,9 @@ class ContractTests(unittest.TestCase):
     def test_the_contract_keeps_its_own_rules(self):
         self.assertEqual(EC.contract_errors(CONTRACT), [])
         self.assertEqual(CONTRACT["budget"]["default"]["jobs"], 1)
-        self.assertGreater(CONTRACT["budget"]["kiosk"]["jobs"], 1)
+        # The kiosk budget is 1 while the real-binary test fails at this pin
+        # (engine-contract.json "budget_note").
+        self.assertEqual(CONTRACT["budget"]["kiosk"]["jobs"], 1)
 
     def test_denied_arguments_and_environment_fail(self):
         for arg in ("--spec-default", "--slots", "--metrics", "--port", "--cache-reuse", "--model-draft", "--mtp"):

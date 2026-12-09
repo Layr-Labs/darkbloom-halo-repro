@@ -35,10 +35,12 @@ def load(path=CONTRACT_PATH):
 
 
 def budget_flags(contract, kind):
-    """The dbnode flags that set a budget, or [] for the agent's default (budget 1)."""
-    budget = contract["budget"][kind]
-    if budget == contract["budget"]["default"]:
+    """The dbnode flags that set a budget: [] for images without the kiosk,
+    which run the agent's default (budget 1). The kiosk drop-in always passes
+    the contract's kiosk budget, also when it equals the default."""
+    if kind == "default":
         return []
+    budget = contract["budget"][kind]
     return ["-engine-recycle-jobs", str(budget["jobs"]), "-engine-recycle-age", budget["age"]]
 
 
