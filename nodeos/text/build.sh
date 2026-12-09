@@ -288,6 +288,7 @@ rootfs)
         podman run --rm --network=none "$ROOTFS" /bin/sh -eu -c '
             test -L /etc/systemd/system/multi-user.target.wants/chronyd-restricted.service
             test "$(readlink /etc/systemd/system/chrony.service)" = /dev/null
+            test "$(readlink /etc/systemd/system/chrony-dnssrv@.service)" = /dev/null
         '
     fi
     if [[ $RETURN_TIMER == 1 ]]; then

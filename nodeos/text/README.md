@@ -237,7 +237,8 @@ the coordinator's host by NTS (RFC 8915) and from no other source:
   (`/usr/share/darkbloom/time-ca.pem`, `nosystemcert`).
 - The image gets Debian's `chrony` and runs its restricted client unit,
   `chronyd-restricted.service` (user `_chrony` from the start, `CAP_SYS_TIME`
-  only, no NTP server port, no command port). `chrony.service` is masked.
+  only, no NTP server port, no command port). `chrony.service` and
+  `chrony-dnssrv@.service` are masked.
 - `chrony.conf` lets chronyd step the clock only in its first three accepted
   updates after it starts, and no update may correct more than 300 s; a larger
   offset is ignored every time. After that, the clock can move at most
@@ -288,9 +289,9 @@ llama-server. It listens on `/run/dbnode-llama/run/llama.sock`: `run/` is the
 engine unit's `RuntimeDirectory=`, new at each start, under the tmpfiles
 directory `/run/dbnode-llama` (root:dbjobs 0750). The engine has no network
 (`PrivateNetwork=yes`, only `AF_UNIX` and `AF_NETLINK`), and its `HOME`, `/tmp`,
-`/dev/shm` and IPC objects are new at each start. NetworkManager and
-wpa_supplicant, the root daemons that parse network input, cannot see the
-socket directory (drop-ins). The image check lists every other service that
+`/dev/shm` and IPC objects are new at each start. NetworkManager, its
+dispatcher and wpa_supplicant (all its units), the root daemons that act on
+network input, cannot see the socket directory (drop-ins). The image check lists every other service that
 can reach the directory; each one must be on the contract's reviewed lists.
 
 The agent restarts llama-server after every job on images without the kiosk.

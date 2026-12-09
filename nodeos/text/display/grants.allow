@@ -131,6 +131,10 @@ policy dbnode-engine.service closed
 policy dbnode-gpu.service auto  # root, waits for /dev/kfd and the render node; opens no device
 policy NetworkManager.service auto  # drop-in only (engine socket mask); the package unit's own policy
 policy wpa_supplicant.service auto  # drop-in only (engine socket mask); the package unit's own policy
+policy NetworkManager-dispatcher.service auto  # drop-in only (engine socket mask); the package unit's own policy
+policy wpa_supplicant@.service auto  # drop-in only (engine socket mask); the package unit's own policy
+policy wpa_supplicant-nl80211@.service auto  # drop-in only (engine socket mask); the package unit's own policy
+policy wpa_supplicant-wired@.service auto  # drop-in only (engine socket mask); the package unit's own policy
 policy emergency.service auto  # reboots
 policy rescue.service auto  # reboots
 policy nodeos-return.service auto  # reboots
@@ -220,6 +224,10 @@ identity dbnode-gpu.service - - -
 # the units themselves are the packages'.
 identity NetworkManager.service - - -
 identity wpa_supplicant.service - - -
+identity NetworkManager-dispatcher.service - - -
+identity wpa_supplicant@.service - - -
+identity wpa_supplicant-nl80211@.service - - -
+identity wpa_supplicant-wired@.service - - -
 identity emergency.service - - -
 identity rescue.service - - -
 identity nodeos-return.service - - -

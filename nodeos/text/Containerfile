@@ -300,6 +300,7 @@ RUN chmod -R go-w /usr/share/darkbloom /usr/lib/darkbloom /etc/systemd /etc/sysc
       && test "$(id -nG _chrony)" = _chrony \
       && test -s /usr/lib/systemd/system/chronyd-restricted.service \
       && systemctl disable chrony.service && systemctl mask chrony.service \
+      && systemctl mask chrony-dnssrv@.service \
       && systemctl enable chronyd-restricted.service; \
     else \
       test "$TIME_SYNC" = 0 \
