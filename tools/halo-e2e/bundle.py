@@ -165,7 +165,11 @@ def copy_payload(staging_fd, manifest, destination):
                     except OSError as error:
                         if error.errno not in NO_REFLINK:
                             raise
+                        # Start the copy from offset 0 of both files, over
+                        # an empty target, whatever the failed clone left.
                         os.ftruncate(dst, 0)
+                        os.lseek(dst, 0, os.SEEK_SET)
+                        os.lseek(src, 0, os.SEEK_SET)
                         digest, length = copy_stream(src, dst, row["size"])
                     else:
                         digest, length = hash_fd(dst, row["size"])

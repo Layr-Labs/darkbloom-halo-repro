@@ -271,8 +271,11 @@ the same image as before: the same kernel, units, files, command line and
     (see "The kernel").
   - `PAIR_ENGINE_START_TIMEOUT`, in seconds (60 to 7200). The supervisor
     waits this long for the engine to become ready, and systemd waits this
-    long for the supervisor. It has no default: the load time of the 389 GB
-    set from a verity device on a Halo is not measured yet.
+    long for the supervisor. It has no default. Phase 1 measured shel on the
+    factory Linux of two Halos, with TCP over 10 GbE between them: a cold
+    start of 351.5 s and a warm restart of 46.8 s. Node OS reads the weights
+    through dm-verity and uses the USB4 streams, so these times are a guide,
+    not the value.
 - The lead takes the inputs of today's text image: `COORDINATOR`, `CA_CERT`,
   `PAIRING_TOKEN_FILE` and a Wi-Fi mode (`embedded` or `tpm-sealed`).
 - The secondary refuses `COORDINATOR`, `CA_CERT`, `PAIRING_TOKEN_FILE` and
