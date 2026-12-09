@@ -45,12 +45,11 @@ RUN mkdir -m 0755 /out \
 # code gets Debian's standard hardening (dpkg-buildflags, hardening=+all:
 # fortify, stack protector, PIE, full RELRO and bind-now); the stage checks
 # RELRO, bind-now and an empty RPATH/RUNPATH on every file it ships.
-FROM ${BASE} AS llama-build
+# The rocm-dev stage is the compiler and SDK layer; the llama-build and
+# shel-build stages both start from it.
+FROM ${BASE} AS rocm-dev
 ARG ROCM_VERSION
 ARG THEROCK_VERSION
-ARG LLAMA_SOURCE_SHA256
-ARG LLAMA_BUILD_NUMBER
-ARG LLAMA_COMMIT
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY build/apt/ /etc/apt/sources.list.d/
@@ -60,6 +59,11 @@ RUN test -n "$ROCM_VERSION" && test -n "$THEROCK_VERSION" \
  && apt-get install -y --no-install-recommends cmake ninja-build g++ dpkg-dev \
       "therock-gfx1151=$THEROCK_VERSION" "amdrocm-core-sdk10.0-gfx1151=$ROCM_VERSION" \
  && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+FROM rocm-dev AS llama-build
+ARG LLAMA_SOURCE_SHA256
+ARG LLAMA_BUILD_NUMBER
+ARG LLAMA_COMMIT
 COPY build/llama/llama.cpp.tar.gz /llama/llama.cpp.tar.gz
 RUN --network=none test -n "$LLAMA_SOURCE_SHA256" && test -n "$LLAMA_BUILD_NUMBER" && test -n "$LLAMA_COMMIT" \
  && printf '%s  /llama/llama.cpp.tar.gz\n' "$LLAMA_SOURCE_SHA256" | sha256sum -c - \
@@ -91,6 +95,70 @@ RUN --network=none test -n "$LLAMA_SOURCE_SHA256" && test -n "$LLAMA_BUILD_NUMBE
  && (cd /stage && find . -type f -print0 | sort -z | xargs -0 sha256sum) >/stage-files.sha256 \
  && cat /stage-files.sha256
 
+# Pair images only (build.sh PAIR_ROLE=lead or secondary, PAIR_IMAGE=1): the
+# DeepSeek V4.1 pair engine, strix-halo-engine-lab ("shel"), and its
+# strix-trellis library. Both come from the GitHub tarballs that
+# shel-source.json pins (build.sh prepare checks size and SHA-256; this stage
+# checks the SHA-256 again) and are compiled with no network, for gfx1151,
+# against the same ROCm packages as llama.cpp. The CMake options are shel's
+# own pair build (scripts/pair/ds41-pair, cmd_build) with OpenSSL off (shel's
+# portable SHA-256, as when no OpenSSL headers are installed), plus three of
+# ours: the commit for shel's build identity (a tarball has no Git metadata),
+# no build RPATH, and no -Werror (Debian's hardening flags can add warnings
+# that shel's -Werror would turn into errors; warnings do not change the
+# code). The host code gets the llama stage's Debian hardening and the same
+# RELRO, bind-now and RPATH checks. Only strix-deepseek41-serve and
+# strix-tokenize leave the stage; neither may load a library from the build
+# tree. With PAIR_IMAGE=0 the stage builds nothing and /stage stays empty.
+FROM rocm-dev AS shel-build
+ARG PAIR_IMAGE=0
+ARG SHEL_SOURCE_SHA256
+ARG SHEL_COMMIT
+ARG TRELLIS_SOURCE_SHA256
+ARG TRELLIS_COMMIT
+COPY build/shel/ /shel/
+RUN --network=none mkdir -m 0755 /stage \
+ && case "$PAIR_IMAGE" in \
+      0) test -z "$(ls -A /shel)" ;; \
+      1) test -n "$SHEL_SOURCE_SHA256" && test -n "$SHEL_COMMIT" \
+         && test -n "$TRELLIS_SOURCE_SHA256" && test -n "$TRELLIS_COMMIT" \
+         && printf '%s  /shel/shel.tar.gz\n%s  /shel/trellis.tar.gz\n' "$SHEL_SOURCE_SHA256" "$TRELLIS_SOURCE_SHA256" | sha256sum -c - \
+         && mkdir /shel/src /shel/trellis \
+         && tar -xzf /shel/shel.tar.gz -C /shel/src --strip-components=1 --no-same-owner \
+         && tar -xzf /shel/trellis.tar.gz -C /shel/trellis --strip-components=1 --no-same-owner \
+         && export DEB_BUILD_MAINT_OPTIONS=hardening=+all DEB_CFLAGS_MAINT_STRIP=-g DEB_CXXFLAGS_MAINT_STRIP=-g \
+         && eval "$(dpkg-buildflags --export=sh)" \
+         && rocm="$(/opt/rocm/bin/hipconfig -R)" && hipcxx="$(/opt/rocm/bin/hipconfig -l)/clang++" \
+         && cmake -S /shel/trellis -B /shel/trellis/build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DSTRIX_TRELLIS_ENABLE_HIP=ON -DSTRIX_TRELLIS_ENABLE_EXPERIMENTAL_TP=ON \
+              -DSTRIX_TRELLIS_BUILD_TESTING=OFF -DCMAKE_HIP_COMPILER="$hipcxx" \
+              -DCMAKE_HIP_COMPILER_ROCM_ROOT="$rocm" -DCMAKE_PREFIX_PATH="$rocm" \
+              -DCMAKE_HIP_ARCHITECTURES=gfx1151 \
+         && cmake --build /shel/trellis/build-hip -j"$(nproc)" --target strix_trellis \
+         && cmake -S /shel/src -B /shel/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_HIP_ARCHITECTURES=gfx1151 -DCMAKE_HIP_COMPILER="$hipcxx" -DSTRIX_ENABLE_HIP_RUNTIME=ON \
+              -DSTRIX_USE_OPENSSL_SHA256=OFF -DSTRIX_FAMILY_DEEPSEEK41=ON \
+              -DSTRIX_DS41_TRELLIS=ON -DSTRIX_DS41_TRELLIS_API=dense_r1 \
+              -DSTRIX_DS41_TRELLIS_LIBRARY=/shel/trellis/build-hip/libstrix_trellis.a \
+              -DSTRIX_DS41_TRELLIS_INCLUDE_DIR=/shel/trellis/include -DBUILD_TESTING=OFF \
+              -DSTRIX_SOURCE_GIT_SHA="$SHEL_COMMIT" -DCMAKE_SKIP_RPATH=ON -DSTRIX_WARNINGS_AS_ERRORS=OFF \
+         && cmake --build /shel/build -j"$(nproc)" --target strix-deepseek41-serve strix-tokenize \
+         && mkdir -p /stage/usr/bin /stage/usr/share/darkbloom \
+         && cp /shel/build/strix-deepseek41-serve /shel/build/strix-tokenize /stage/usr/bin/ \
+         && chmod 0755 /stage/usr/bin/strix-deepseek41-serve /stage/usr/bin/strix-tokenize \
+         && ldd /stage/usr/bin/strix-deepseek41-serve | grep -q 'libamdhip64\.so' \
+         && for f in /stage/usr/bin/strix-deepseek41-serve /stage/usr/bin/strix-tokenize; do \
+              ldd "$f" >/shel/ldd.txt \
+              && ! grep -q 'not found' /shel/ldd.txt \
+              && ! grep -q '/shel/' /shel/ldd.txt \
+              && readelf -lW "$f" | grep -q GNU_RELRO && readelf -dW "$f" | grep -qE 'BIND_NOW|FLAGS_1.*NOW' \
+              && ! readelf -dW "$f" | grep -qE 'RPATH|RUNPATH' || { echo "not hardened or not self-contained: $f"; exit 1; }; done \
+         && (cd /stage && find . -type f -print0 | sort -z | xargs -0 sha256sum) >/shel/files.sha256 \
+         && install -m 0644 /shel/files.sha256 /stage/usr/share/darkbloom/shel-files.sha256 \
+         && cat /stage/usr/share/darkbloom/shel-files.sha256 ;; \
+      *) exit 1 ;; \
+    esac
+
 FROM ${BASE}
 ARG ROCM_VERSION
 ARG THEROCK_VERSION
@@ -98,6 +166,8 @@ ARG SYSTEMD_VERSION=257.13-1~deb13u1
 ARG WIFI_MODE=embedded
 ARG DISPLAY_KIOSK=0
 ARG DISPLAY_PROOF=0
+# 1: a pair image (build.sh PAIR_ROLE) with the shel engine. 0: no shel file.
+ARG PAIR_IMAGE=0
 # 1: enable the return timer (build.sh's RETURN_AFTER time); 0: RETURN_AFTER=never, the
 # timer is masked by build/generated and stays disabled.
 ARG RETURN_TIMER=1
@@ -131,6 +201,32 @@ RUN (cd / && sha256sum -c --quiet /usr/share/darkbloom/llama-files.sha256) \
  && rm /tmp/llama-dependencies \
  && test -z "$(dpkg-query -W -f='${Package}\n' 'llama.cpp*' 'libllama*' 'libggml*' 2>/dev/null)" \
  && /usr/bin/llama-server --version
+
+# The pair engine from the shel-build stage (pair images only). Every library
+# it loads must be a file of a package installed in this image: the pinned
+# Debian and AMD ROCm packages above. A file that no package owns, such as a
+# library another stage shipped, is refused. dpkg records some paths with and
+# some without the /usr prefix, so both forms are looked up.
+COPY --from=shel-build /stage/ /
+RUN case "$PAIR_IMAGE" in \
+      0) test ! -e /usr/share/darkbloom/shel-files.sha256 && test ! -e /usr/bin/strix-deepseek41-serve \
+         && test ! -e /usr/bin/strix-tokenize ;; \
+      1) test "$(wc -l </usr/share/darkbloom/shel-files.sha256)" = 2 \
+         && (cd / && sha256sum -c --quiet /usr/share/darkbloom/shel-files.sha256) \
+         && for bin in /usr/bin/strix-deepseek41-serve /usr/bin/strix-tokenize; do ldd "$bin"; done >/tmp/shel-dependencies \
+         && ! grep -q 'not found' /tmp/shel-dependencies \
+         && ldd /usr/bin/strix-deepseek41-serve | grep -q 'libamdhip64\.so' \
+         && for lib in $(awk '$2 == "=>" && $3 ~ "^/" {print $3} $1 ~ "^/" {print $1}' /tmp/shel-dependencies | sort -u); do \
+              owned=; \
+              for path in "$lib" "$(readlink -f "$lib")"; do \
+                case "$path" in /usr/*) alias=${path#/usr} ;; *) alias=/usr$path ;; esac; \
+                if dpkg -S "$path" >/dev/null 2>&1 || dpkg -S "$alias" >/dev/null 2>&1; then owned=1; fi; \
+              done; \
+              test -n "$owned" || { echo "library outside the image packages: $lib"; exit 1; }; done \
+         && rm /tmp/shel-dependencies \
+         && test -z "$(dpkg-query -W -f='${Package}\n' 'strix*' 2>/dev/null)" ;; \
+      *) exit 1 ;; \
+    esac
 
 # AMD PMF opens signed trusted applications through amdtee. The vendor bundles
 # those TA files in amd64-microcode, separately from the graphics firmware.

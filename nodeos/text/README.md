@@ -234,3 +234,178 @@ Use [runbook step 3](../../RUNBOOK.md#3-sign-install-and-take-a-calibration-capt
 to sign and install. The signer produces `signed.efi`, `signed.efi.sha256` and
 `signer-environment.txt`. Transfer the signed EFI image and its checksum
 to the Halo. Keep the private key on the signer.
+
+## Pair images (scaffold)
+
+A pair image runs DeepSeek V4.1 Flash on two Halos that USB4 cables join,
+with the pair setup of strix-halo-engine-lab ("shel"). This branch has only
+the engine build, the GPU memory limit and the models image. A pair image
+built from this branch cannot serve yet.
+
+Every option below is off by default. Without `PAIR_ROLE`, the builder makes
+the same image as before. The command line is the same. No shel file enters
+the image. `build-inputs.json` has the same fields. All images, pair images
+included, keep the module block of `nodeos/rootfs` unchanged.
+
+### Options
+
+- `PAIR_ROLE=lead` or `PAIR_ROLE=secondary` at `prepare` makes a pair image.
+  Both roles make the same image in this branch. `build-inputs.json` records
+  the role and the shel source pin. `prepare` refuses any other value.
+- `SHEL_SOURCES` names a directory with the two source tarballs that
+  [`shel-source.json`](shel-source.json) pins. `prepare` needs it with
+  `PAIR_ROLE` and refuses it without `PAIR_ROLE`. To download and check the
+  tarballs, run
+  `python3 -I nodeos/text/scripts/pair-image.py fetch nodeos/text/shel-source.json "$SHEL_SOURCES"`.
+  The script keeps a tarball only if its size and SHA-256 match the pin.
+- `MODELS_MANIFEST` and `MODELS_DIR` are the inputs of `build.sh models-set`.
+  This step makes the models image from many files. Use it in place of
+  `build.sh models`.
+
+### What a pair image adds
+
+- **The shel engine.** The Containerfile stage `shel-build` compiles
+  strix-halo-engine-lab ("shel") at `697e0a929634` and its strix-trellis
+  library at `a34516bf91b9`. The stage checks the SHA-256 of both tarballs.
+  The compile has no network. It uses the ROCm packages of the llama.cpp
+  stage, the target gfx1151 and shel's own pair build options. OpenSSL is
+  off. The host code gets the same Debian hardening as llama.cpp. The stage
+  checks RELRO, bind-now and an empty RPATH on each file that it ships. It
+  ships only `strix-deepseek41-serve` and `strix-tokenize` in `/usr/bin`, with
+  their SHA-256 in `/usr/share/darkbloom/shel-files.sha256`. The image
+  stage refuses a library that no installed package owns.
+- **The GPU memory limit.** The signed command line gets
+  `ttm.pages_limit=30720000 kho=off`. The limit is 30,720,000 pages of 4 KiB,
+  about 117 GiB of GTT. These are shel's pair settings. The limit is a
+  ceiling, not a reservation.
+
+Build pair images with `RETURN_AFTER=never`.
+
+### The models set
+
+[`pair/deepseek41-models.json`](pair/deepseek41-models.json) lists the 150
+files of the pair set: 389,329,133,899 bytes (389.33 GB). Both boxes use the
+same set. `scripts/pair-models-manifest.py` writes the list from the mirrors'
+`SHA256SUMS` and file listings at the revisions that shel pins. It reads no
+model file. The list is the directory that shel's `ds41-pair fetch` makes:
+the selected files of each mirror, and `vocab/` copies of `aux/vocab/*.bin`.
+
+`build.sh models-set` reads the manifest. It refuses an unsafe path, a
+duplicate path and a path that is also a directory. It checks that each file
+is a regular file with the listed size, reached without a symbolic link. It
+does this for all files before it hashes any file. Then it places each file
+in the stage and hashes the staged bytes. Other files in `MODELS_DIR` stay out
+of the image. In Node OS the files are in `/usr/share/darkbloom/models/deepseek41/`.
+
+The stage uses no new disk space when it can:
+
+- If `MODELS_DIR` and the build directory are on the same file system device,
+  the stage uses hard links. The source files must have mode 0644, because a
+  link shares the mode.
+- Otherwise the stage uses reflinks, as `cp --reflink` does. Btrfs makes
+  reflinks across subvolumes of the same file system.
+- A full copy needs `MODELS_ALLOW_COPY=1`. Without it, the step stops before
+  it copies.
+
+Before `mkfs.erofs`, the step checks the free space for the image and its
+verity tree. The image is not compressed.
+
+### Disk space for the models image
+
+| Part | GB |
+| --- | ---: |
+| The model files in `MODELS_DIR` | 389.33 |
+| The stage (hard links or reflinks) | 0 |
+| `models.erofs`: the files, not compressed, plus a small metadata area | 389.33 |
+| `models.verity`: 1/127 of the image (SHA-256, 4 KiB blocks) | 3.07 |
+| Compression scratch | 0 |
+| **Total at the end of `models-set`** | **781.7** |
+| A full copy as the stage (`MODELS_ALLOW_COPY=1`) | +389.33 |
+| **Total with a full copy** | **1,171.1** |
+
+The root image, its tar file and the Podman storage come on top. A box with
+1,012 GB free before the download has about 230 GB left after `models-set`.
+It cannot hold the full-copy case. A box with 1.2 TB free has about 418 GB
+left, or about 29 GB in the full-copy case. After the image is built and
+checked, you can delete the files in `MODELS_DIR`. That gives back 389 GB.
+
+The install path is not ready for a pair models image. `tools/halo-e2e`
+refuses a payload file larger than 100 GiB, and it copies each payload file
+into the bundle directory. That copy needs another 392 GB.
+
+### Link: what shel's own pair setup needs in the image
+
+This is a list, not a build. Nothing in it is built in this branch. It comes
+after Phase 1 reproduces shel's numbers on the factory OS. The paths are in
+strix-halo-engine-lab at `697e0a929634`; `ds41-pair` is
+`scripts/pair/ds41-pair`.
+
+- **The USB4 stream driver.** shel's link is host USB4 streams through the
+  `thunderbolt_stream` module of
+  [strix-halo-usb4-driver](https://github.com/hyukudan/strix-halo-usb4-driver)
+  at `DRIVER_COMMIT` `4668b95451cddd613c1268a0c85eedf0c7ae2898`
+  (`ds41-pair` line 53). The series is a set of patches to `thunderbolt` and
+  a new `thunderbolt_stream`, for Linux `7.3-rc5` at
+  `72d3fcf802c45d00b300f25b848a93c3a2bd7c7e` (line 54;
+  `docs/pair-setup.md` lines 100-102). `ds41-pair driver` (lines 692-724)
+  builds `thunderbolt.ko`, `thunderbolt_stream.ko` and `thunderbolt_net.ko`
+  only if the running kernel is the series' version (lines 727-785). For any
+  other kernel, or with `CONFIG_USB4=y`, it builds a whole patched kernel
+  next to the current one (lines 788-834; `docs/pair-setup.md` lines
+  113-116). The image uses the vendor kernel `7.2.7+rex-amd64`, so this is the
+  route that applies. A `thunderbolt_stream` that the vendor kernel may carry
+  is not enough: shel wants the configfs attributes of the pinned series
+  (`ds41-pair` lines 636-639). An image build would compile the pinned tree in a
+  no-network stage like `shel-build`, from the running kernel's configuration
+  plus the driver's `config/usb4-gpu.fragment`, and put that kernel in the
+  UKI in place of the vendor kernel.
+- **Module signing.** `module.sig_enforce=1` and `lockdown=confidentiality`
+  stay. `ds41-pair` warns that Secure Boot refuses unsigned modules (lines
+  845-849). Modules for the vendor kernel need a key that the kernel
+  trusts: our own module key enrolled as a MOK, with a person at each box.
+  A whole kernel from the patched tree can sign its modules with the build's
+  own key; our boot key signs that kernel in the UKI, as today. Either way
+  this needs a security review before it is built.
+- **`thunderbolt_net` absent.** The stream driver needs every ring pair of a
+  controller, and `thunderbolt_net` takes one (`docs/pair-setup.md` lines
+  118-120). shel's route installs `strix-usb4.conf` with
+  `blacklist thunderbolt_net` (`ds41-pair` lines 767-769). `ds41-pair check`
+  warns when it is loaded (lines 493-494).
+- **The IOMMU.** shel's check fails on `amd_iommu=off` or `iommu=off`, warns
+  on `iommu=pt`, and wants each USB4 controller in a translated domain, `DMA`
+  or `DMA-FQ` (`ds41-pair` lines 466-484; `docs/pair-setup.md` lines 49-50
+  and 92). It reports `iommu_dma_protection` and warns when it is 0. Our
+  command line has `iommu.strict=1` and no `amd_iommu=off`. Strict mode gives
+  `DMA` domains, so the check should pass. Phase 3 reads it in Node OS.
+- **The udev rule.** `70-strix-tbstream.rules` makes `/dev/tbstream*` mode
+  0660 for the group that runs the engine (`ds41-pair` lines 764-766 and
+  814-816; installed by lines 837-842).
+- **The boot service.** `usb4stream-pair.service` (lines 770-775) is a
+  oneshot after `systemd-modules-load.service` that runs
+  `setup-usb4stream-lab` from the driver repository. It makes two streams per
+  cable and writes `/run/usb4stream-layout.json` (line 514). The route also
+  installs `usb4stream-describe` (lines 837-842). The whole-kernel route uses
+  the driver's `usb4stream-dedicated.conf` and `usb4stream-lab.service`
+  instead (lines 826-829). These driver files were not read for this list.
+- **`kho=off`** on the command line (lines 456-457 and 652-660). This branch
+  has it with the GPU memory limit.
+- **Two cables.** `ds41-pair check` expects two cables at Gen3 x2. One cable
+  works at about half the bandwidth (lines 495-503).
+
+### Not in this branch
+
+These wait for the security ruling:
+
+- Pairing, the binding between the two boxes, and peer attestation.
+- The secondary role.
+- Coordinator changes.
+- Statement and receipt version 2.
+
+Also not here:
+
+- Everything in "Link" above.
+- The shel adapter in `dbnode`. A pair image still runs the llama.cpp engine.
+- OOM and unit changes.
+- Persistent crash evidence (pstore, decision D14).
+- The BIOS check for PCIe tunnelling over USB4 (decision D6).
+- The install path for a models image larger than 100 GiB.
