@@ -32,10 +32,14 @@
 //! that the fresh rank 0 connects to. Phase 1 must confirm this on the
 //! boxes. `GET /health` answers only once the fresh rank 0 has its peer and
 //! is READY, so the restart is confirmed for the pair, not for rank 0 alone.
+//!
+//! Start: [`Shel::connect`] does not wait for the engine. The pair forms only
+//! after this agent runs, so the coordinator session must not wait on the
+//! engine; jobs return `engine_unavailable` at once until the first fresh
+//! rank 0 answers.
 
 mod manifest;
 
-use crate::comfy::recycle::{GEN_FILE, read_generation};
 use crate::text::http::{Completion, TextHttp};
 use crate::text::recycle::{Recycled, TextRecycler};
 use crate::text::{self, COMPLETIONS};
@@ -141,8 +145,11 @@ impl std::fmt::Debug for Shel {
 }
 
 impl Shel {
-    /// Checks the workflow and reads the models manifest, then requests and
-    /// waits for a fresh rank 0 before serving consumer jobs.
+    /// Checks the configuration and the workflow and reads the models
+    /// manifest. It needs no running engine and no `engine.gen`: the pair
+    /// forms only after this agent is up (the coordinator session must not
+    /// wait on the engine). Jobs return `engine_unavailable` at once until
+    /// the first fresh rank 0 answers (`Recycled::lazy` in `text/recycle.rs`).
     pub async fn connect(cfg: ShelConfig) -> Result<Self, EngineError> {
         if !text::valid_limits(&cfg.model_id, cfg.max_tokens) {
             return Err(EngineError("shel model ID or token limit is invalid".to_owned()));
@@ -156,11 +163,8 @@ impl Shel {
             tokio::task::spawn_blocking(move || Ok::<_, EngineError>((workflow_artifact(&workflow_path)?, manifest::read(&manifest_path)?)))
                 .await
                 .map_err(|_| EngineError("shel configuration check failed".to_owned()))??;
-        if read_generation(&cfg.recycle).is_none() {
-            return Err(EngineError(format!("shel process recycling needs a valid {GEN_FILE}")));
-        }
         let model = text::model_report(&cfg.model_id, files);
-        let jobs = Recycled::start(TextRecycler::new(cfg.recycle.clone(), http.clone(), None, cfg.restart_timeout)).await?;
+        let jobs = Recycled::lazy(TextRecycler::new(cfg.recycle.clone(), http.clone(), None, cfg.restart_timeout));
         Ok(Self { cfg, http, model, workflow, jobs })
     }
 

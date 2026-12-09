@@ -33,6 +33,9 @@ pub(crate) trait Warmup: Send + Sync {
 #[derive(Default)]
 pub(crate) struct Slot {
     pending: Option<Pending>,
+    /// Lazy start only: no engine process has been confirmed since the
+    /// adapter started, so a job checks once and never waits.
+    first: bool,
 }
 
 struct Pending {
@@ -74,6 +77,7 @@ impl TextRecycler {
             let Some(pending) = slot.pending.as_ref() else { return true };
             if self.restarted(pending).await {
                 slot.pending = None;
+                slot.first = false;
                 return true;
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -122,6 +126,10 @@ impl Active {
 
     fn pending(&self) -> bool {
         self.slot.as_ref().is_some_and(|slot| slot.pending.is_some())
+    }
+
+    fn first(&self) -> bool {
+        self.slot.as_ref().is_some_and(|slot| slot.first)
     }
 
     async fn wait(&mut self, deadline: Instant) -> bool {
@@ -181,6 +189,22 @@ impl Recycled {
         Ok(result)
     }
 
+    /// Starts without an engine process: nothing is waited for, and
+    /// `engine.gen` need not exist yet. The first generation published after
+    /// this call (a fresh process, which saw no consumer job) is confirmed by
+    /// the first job that finds it serving; until then every job returns
+    /// [`EngineError::unavailable`] at once. If an engine process already
+    /// runs (an earlier agent may have sent it jobs), a restart is requested
+    /// so that the first job never runs in it.
+    pub(crate) fn lazy(recycler: TextRecycler) -> Self {
+        let before = read_generation(&recycler.dir);
+        if before.is_some() {
+            let _ = create_restart_file(&recycler.dir);
+        }
+        let slot = Slot { pending: Some(Pending { before, requested: Instant::now() }), first: true };
+        Self { recycler, gpu: Arc::new(tokio::sync::Mutex::new(slot)) }
+    }
+
     /// Runs one validated job: takes the GPU slot, waits for a pending
     /// restart (bounded by the restart timeout from the job's arrival), runs
     /// `complete` unless `cancel` fires, then restarts the engine and returns
@@ -203,7 +227,13 @@ impl Recycled {
             slot = self.gpu.clone().lock_owned() => slot,
         };
         let mut active = Active::new(self.recycler.clone(), slot);
-        if active.pending() {
+        if active.first() {
+            // Lazy start, no generation confirmed yet: one check, no wait.
+            // Nothing reached the engine, so nothing needs a restart.
+            if !active.wait(Instant::now()).await {
+                return Err(EngineError::unavailable());
+            }
+        } else if active.pending() {
             let deadline = arrived.checked_add(self.recycler.timeout).unwrap_or(arrived);
             // A pending restart may include a fixed warm-up. Keep the slot
             // until that finishes, even if this caller cancels meanwhile.

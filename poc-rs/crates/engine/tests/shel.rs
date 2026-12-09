@@ -91,7 +91,7 @@ async fn complete(State(state): State<Arc<MockState>>, Json(body): Json<Value>) 
 }
 
 struct Env {
-    tmp: tempfile::TempDir,
+    _tmp: tempfile::TempDir,
     cfg: ShelConfig,
     state: Arc<MockState>,
     server: JoinHandle<()>,
@@ -156,7 +156,7 @@ async fn env() -> Env {
         recycle,
         restart_timeout: Duration::from_secs(5),
     };
-    Env { tmp, cfg, state, server, supervisor }
+    Env { _tmp: tmp, cfg, state, server, supervisor }
 }
 
 fn request(prompt: &str, max_tokens: i64) -> JobRequest {
@@ -186,10 +186,37 @@ fn set_mode(state: &MockState, mode: Mode) {
     state.data.lock().unwrap().mode = mode;
 }
 
+async fn eventually(mut predicate: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !predicate() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Connects (which does not wait for the engine) and waits until the
+/// supervisor has started the fresh process that connect asked for, so the
+/// first job finds it serving.
+async fn connect(e: &Env, cfg: ShelConfig) -> Shel {
+    let before = generation(&e.state);
+    let engine = Shel::connect(cfg).await.unwrap();
+    let control = e.cfg.recycle.clone();
+    eventually(|| {
+        let now = generation(&e.state);
+        now > before
+            && !control.join("restart").exists()
+            && std::fs::read_to_string(control.join("engine.gen")).is_ok_and(|t| t == format!("{now} {}\n", now + 100))
+    })
+    .await;
+    engine
+}
+
 #[tokio::test]
 async fn request_body_matches_shel_api_greedy_and_bounded() {
     let e = env().await;
-    let engine = Shel::connect(e.cfg.clone()).await.unwrap();
+    let engine = connect(&e, e.cfg.clone()).await;
     assert_eq!(engine.name(), SHEL_ENGINE);
     let caps = engine.caps();
     assert_eq!((caps[0].id.as_str(), caps[0].kind.as_str(), caps[0].max_tokens), (MODEL, "text", 64));
@@ -227,7 +254,7 @@ async fn request_body_matches_shel_api_greedy_and_bounded() {
 #[tokio::test]
 async fn every_job_that_reached_the_engine_is_followed_by_a_restart() {
     let e = env().await;
-    let engine = Shel::connect(e.cfg.clone()).await.unwrap();
+    let engine = connect(&e, e.cfg.clone()).await;
     let mut last = generation(&e.state);
     for mode in [Mode::Complete, Mode::Reject, Mode::EarlyLength, Mode::Cached, Mode::Complete] {
         set_mode(&e.state, mode);
@@ -251,7 +278,7 @@ async fn unconfirmed_restart_makes_the_engine_unavailable() {
     let e = env().await;
     let mut cfg = e.cfg.clone();
     cfg.restart_timeout = Duration::from_millis(300);
-    let engine = Shel::connect(cfg).await.unwrap();
+    let engine = connect(&e, cfg).await;
     e.state.restarts.store(false, Ordering::SeqCst);
     let first = generate(&engine, &request("PRIVATE-CANARY", 8), CancellationToken::new()).await.unwrap_err();
     assert!(first.is_unavailable(), "{first}");
@@ -268,7 +295,7 @@ async fn unconfirmed_restart_makes_the_engine_unavailable() {
 #[tokio::test]
 async fn incomplete_or_cached_answers_are_refused_without_echo() {
     let e = env().await;
-    let engine = Shel::connect(e.cfg.clone()).await.unwrap();
+    let engine = connect(&e, e.cfg.clone()).await;
     for mode in [Mode::EarlyLength, Mode::Cached, Mode::NoFinish, Mode::WrongModel, Mode::Reject] {
         set_mode(&e.state, mode);
         let err = generate(&engine, &request("PRIVATE-CANARY", 8), CancellationToken::new()).await.unwrap_err();
@@ -283,17 +310,11 @@ async fn incomplete_or_cached_answers_are_refused_without_echo() {
 #[tokio::test]
 async fn cancellation_restarts_before_the_next_request() {
     let e = env().await;
-    let engine = Shel::connect(e.cfg.clone()).await.unwrap();
+    let engine = connect(&e, e.cfg.clone()).await;
     set_mode(&e.state, Mode::Hang);
     let cancel = CancellationToken::new();
     let canceller = async {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while count(&e.state) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        eventually(|| count(&e.state) > 0).await;
         cancel.cancel();
     };
     let (result, ()) = tokio::join!(generate(&engine, &request("PRIVATE-CANARY", 8), cancel.clone()), canceller);
@@ -302,6 +323,31 @@ async fn cancellation_restarts_before_the_next_request() {
     generate(&engine, &request("next", 8), CancellationToken::new()).await.unwrap();
     let data = e.state.data.lock().unwrap();
     assert!(data.requests[1].0 > data.requests[0].0);
+}
+
+#[tokio::test]
+async fn connects_without_a_running_engine_and_jobs_are_unavailable_until_it_serves() {
+    let e = env().await;
+    let control = e.cfg.recycle.clone();
+    std::fs::remove_file(control.join("engine.gen")).unwrap();
+    // No engine.gen (the pair has not formed): connect needs no engine,
+    // asks for no restart, and reports the manifest's models.
+    let engine = Shel::connect(e.cfg.clone()).await.unwrap();
+    assert!(!control.join("restart").exists());
+    let models = engine.models();
+    assert_eq!((models[0].id.as_str(), models[0].files.len()), (MODEL, 2));
+    let started = std::time::Instant::now();
+    let err = generate(&engine, &request("PRIVATE-CANARY", 8), CancellationToken::new()).await.unwrap_err();
+    assert!(err.is_unavailable(), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(2), "no wait for the engine (restart timeout is 5 s)");
+    assert_eq!(count(&e.state), 0);
+    assert!(!control.join("restart").exists(), "nothing reached the engine, so nothing to restart");
+    // The supervisor starts the first engine process: the next job runs in
+    // it, and a restart follows it.
+    std::fs::write(control.join("engine.gen"), "1 101\n").unwrap();
+    generate(&engine, &request("first", 8), CancellationToken::new()).await.unwrap();
+    assert_eq!(count(&e.state), 1);
+    assert!(generation(&e.state) > 1);
 }
 
 #[tokio::test]
@@ -316,7 +362,7 @@ async fn release_artifacts_equal_the_reported_models() {
     let files = models[0].files.clone().unwrap();
     let listed: Vec<(&str, &str, i64)> = files.iter().map(|f| (f.name.as_str(), f.sha256.as_str(), f.bytes)).collect();
     assert_eq!(listed, [("model-Q2.gguf", SHA_A, 365_713_686_528), ("aux/vocab/core16k.bin", SHA_B, 65536)]);
-    let engine = Shel::connect(e.cfg.clone()).await.unwrap();
+    let engine = connect(&e, e.cfg.clone()).await;
     assert_eq!(engine.workflows(), workflows);
     let reported = engine.models();
     assert_eq!((reported.len(), reported[0].id.as_str()), (1, MODEL));
@@ -390,9 +436,6 @@ async fn configuration_and_workflow_are_checked_before_serving() {
     let mut cfg = e.cfg.clone();
     cfg.max_tokens = 1025;
     assert!(Shel::connect(cfg).await.is_err());
-    let mut cfg = e.cfg.clone();
-    cfg.recycle = e.tmp.path().join("missing");
-    assert!(Shel::connect(cfg).await.unwrap_err().to_string().contains("engine.gen"));
     // The workflow states the BOS contract (the engine adds none) and no
     // state cache; any other value, field or ID is refused.
     for bad in [
