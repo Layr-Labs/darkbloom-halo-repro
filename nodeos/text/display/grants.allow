@@ -13,8 +13,10 @@
 # the image no longer grants. scripts/kiosk-root.py builds the kiosk root tree
 # from exactly the `package` lines. A new grant is a reviewed change to this file.
 #
-# Guarded objects: /dev/dri, the display node /dev/darkbloom-display, /dev/char,
-# the feed directory /run/darkbloom/display, the kiosk's stderr directory
+# Guarded objects: /dev/dri (the display node is /dev/dri/<card>), the old
+# display node name /dev/darkbloom-display, /dev/char,
+# the feed directory /run/darkbloom/display, the display decision's directory
+# /run/darkbloom/display-decision, the kiosk's stderr directory
 # /run/darkbloom/display-diag, the proof frame directory
 # /run/darkbloom/display-proof, the page /usr/share/darkbloom/display,
 # the kiosk tree /usr/lib/darkbloom/kiosk-root, and their parents /run/darkbloom,
@@ -24,18 +26,26 @@
 # `proof` counts only for a display proof image (DARKBLOOM_DISPLAY_PROOF=1),
 # one that starts with `noproof` only for other images.
 
-# --- The kiosk unit (dbnode-display.service), grant-bearing settings -------
-# The confinement settings (PrivateDevices=, PrivateNetwork=, NoExecPaths=+/ ...)
+# --- The kiosk unit (dbnode-display@.service), grant-bearing settings ------
+# One instance per DRM card; %i is the card's kernel name (card0). The
+# confinement settings (PrivateDevices=, PrivateNetwork=, NoExecPaths=+/ ...)
 # are fixed by kiosk_grants.FIXED; they remove access and grant nothing. Its
 # identity is an `identity` line below.
 kiosk CapabilityBoundingSet
+# The display decision before every start (ruling of 2026-12-04, kiosk display
+# design rev 2): root, on the host, outside the tree and the sandbox (+, and
+# RootDirectoryStartOnly so the tree applies to ExecStart= only). It reads
+# /sys/class/drm/<card>-*/{status,enabled,edid} and the card's driver link
+# and writes /run/darkbloom/display-decision/decision.json.
+kiosk ExecCondition +/usr/lib/darkbloom/dbnode display-decide check %i
+kiosk RootDirectoryStartOnly yes
 # Its /tmp: a fresh tmpfs; in proof images host-backed (RAM overlay) so that
 # the capture unit can join it (40-proof.conf).
 noproof kiosk PrivateTmp disconnected
 proof kiosk PrivateTmp yes
 kiosk StandardOutput truncate:/run/darkbloom/display-diag/kiosk.err
 kiosk RootDirectory /usr/lib/darkbloom/kiosk-root
-kiosk BindPaths /dev/darkbloom-display:/dev/dri/card0
+kiosk BindPaths /dev/dri/%i
 kiosk BindReadOnlyPaths /usr/share/darkbloom/display
 kiosk BindReadOnlyPaths /run/darkbloom/display
 kiosk TemporaryFileSystem /dev/shm:mode=1777
@@ -45,20 +55,21 @@ kiosk ExecPaths +/usr/bin/cog
 kiosk ExecPaths +/usr/lib/x86_64-linux-gnu
 kiosk RestrictAddressFamilies AF_UNIX
 kiosk RestrictAddressFamilies AF_NETLINK
-# Its stderr: a root-owned file outside its view (diagnostics, David 2026-12-01).
+# Its stderr: a root-owned file outside its view (diagnostics, ruling of 2026-12-01).
 kiosk StandardError truncate:/run/darkbloom/display-diag/kiosk.err
 # System calls: the @system-service set minus the denied sets, plus mincore
-# (Mesa EGL; David 2026-12-01).
+# (Mesa EGL; ruling of 2026-12-01).
 kiosk SystemCallFilter @system-service
 kiosk SystemCallFilter ~@debug @mount @module @raw-io @reboot @swap @clock
 kiosk SystemCallFilter mincore
 
-# --- The screen capture unit (dbnode-display-proof.service), proof only -----
-# grim, every 10 s (dbnode-display-proof.timer), in the kiosk tree as the
-# kiosk user; it joins the kiosk's /tmp to reach cage's Wayland socket, and
-# its stdout is the frame file dbnode sends (David, 2026-12-01).
-proof joins dbnode-display-proof.service dbnode-display.service
-proof activates dbnode-display-proof.timer dbnode-display-proof.service
+# --- The screen capture unit (dbnode-display-proof@.service), proof only ----
+# grim, every 10 s (dbnode-display-proof@.timer, pulled by the kiosk), in the
+# kiosk tree as the kiosk user; it joins its card's kiosk's /tmp to reach
+# cage's Wayland socket, and its stdout is the frame file dbnode sends
+# (ruling of 2026-12-01).
+proof joins dbnode-display-proof@.service dbnode-display@.service
+proof activates dbnode-display-proof@.timer dbnode-display-proof@.service
 proof capture CapabilityBoundingSet
 proof capture PrivateTmp yes
 proof capture RootDirectory /usr/lib/darkbloom/kiosk-root
@@ -72,19 +83,39 @@ proof capture StandardError null
 proof capture SystemCallFilter @system-service
 proof capture SystemCallFilter ~@debug @mount @module @raw-io @reboot @swap @clock
 
+# --- The display decision's reconcile step (dbnode-display-reconcile@.service) --
+# Root with no capability (security review, 2026-12-04, finding 1), started by
+# udev on a connector hotplug; it starts, stops or restarts the kiosk with
+# systemctl and writes decision.json. Its other settings are fixed by
+# kiosk_grants.RECONCILE_FIXED.
+reconcile ExecStart /usr/lib/darkbloom/dbnode display-decide reconcile %i
+reconcile CapabilityBoundingSet
+reconcile AmbientCapabilities
+reconcile ReadWritePaths /run/darkbloom/display-decision
+reconcile PrivateTmp yes
+reconcile RestrictAddressFamilies AF_UNIX
+reconcile SystemCallFilter @system-service
+reconcile SystemCallFilter ~@debug @mount @module @raw-io @reboot @swap @obsolete @privileged @resources @clock
+
 # --- Device access of every unit in the image source ------------------------
 # policy UNIT closed|strict|auto: DevicePolicy= after PrivateDevices= (closed
 # also allows /dev/null, zero, full, random, urandom, tty, ptmx and pts; auto
 # without DeviceAllow= is unrestricted). device UNIT NODE PERMS: DeviceAllow=,
 # plus any grant systemd adds implicitly (ProtectClock= adds char-rtc).
-policy dbnode-display.service strict
-proof policy dbnode-display-proof.service strict
-proof device dbnode-display-proof.service /dev/null rw
-device dbnode-display.service /dev/darkbloom-display rw
-device dbnode-display.service /dev/null rw
-device dbnode-display.service /dev/zero rw
-device dbnode-display.service /dev/urandom r
-device dbnode-display.service /dev/random r
+policy dbnode-display@.service strict
+proof policy dbnode-display-proof@.service strict
+proof device dbnode-display-proof@.service /dev/null rw
+device dbnode-display@.service /dev/dri/%i rw
+device dbnode-display@.service /dev/null rw
+device dbnode-display@.service /dev/zero rw
+device dbnode-display@.service /dev/urandom r
+device dbnode-display@.service /dev/random r
+# The display decision's reconcile step (root, after a connector hotplug):
+# it opens no device.
+policy dbnode-display-reconcile@.service closed
+# The diagnostics tmpfs: a mount unit with the default device policy; it
+# runs no program.
+policy run-darkbloom-display\x2ddiag.mount auto
 policy dbnode-llama.service closed
 device dbnode-llama.service /dev/kfd rw
 device dbnode-llama.service /dev/dri/renderD128 rw
@@ -110,6 +141,7 @@ package-device systemd-networkd.service char-* rw
 
 # --- Path settings that name a guarded object (all units but the kiosk) ----
 path dbnode.service ReadWritePaths /run/darkbloom/display  # 30-display.conf: dbnode writes the feed
+path run-darkbloom-display\x2ddiag.mount Where /run/darkbloom/display-diag  # the diagnostics file's 1 MiB tmpfs
 path dbnode-boot-health.service RuntimeDirectory darkbloom  # /run/darkbloom: the boot census
 path dbnode-boot-health.service ReadWritePaths /run/darkbloom
 
@@ -118,13 +150,18 @@ tmpfiles darkbloom-display.conf d /run/darkbloom 0750 root dbnode - -
 tmpfiles darkbloom-display.conf d /run/darkbloom/display 2750 dbnode dbdisplay - -
 tmpfiles darkbloom-display.conf d /run/darkbloom/display-diag 0750 root dbnode - -
 tmpfiles darkbloom-display.conf f /run/darkbloom/display-diag/kiosk.err 0640 root dbnode - -
+tmpfiles darkbloom-display.conf d /run/darkbloom/display-decision 0755 root root - -
 proof tmpfiles darkbloom-display-proof.conf d /run/darkbloom/display-proof 0750 root dbnode - -
 proof tmpfiles darkbloom-display-proof.conf f /run/darkbloom/display-proof/frame.png 0640 root dbnode - -
 
 # --- The DRM card node (udev) ----------------------------------------------
 # Every rule line a card node can reach (GOTO and LABEL followed) that sets an
-# owner, group, mode, tag, symlink, program or security label.
-udev 72-darkbloom-display.rules OWNER:="dbdisplay" MODE:="0600" TAG="systemd" SYMLINK+="darkbloom-display"
+# owner, group, mode, tag, symlink, program, security label or the units the
+# device starts (SYSTEMD_WANTS).
+# The card's device pulls its kiosk; a connector hotplug starts the
+# reconcile step (ruling of 2026-12-04, kiosk display design rev 2).
+udev 72-darkbloom-display.rules OWNER:="dbdisplay" MODE:="0600" TAG="systemd" ENV{SYSTEMD_WANTS}+="dbnode-display@%k.service"
+udev 72-darkbloom-display.rules RUN+="/usr/bin/systemctl --no-block restart dbnode-display-reconcile@%k.service"
 # Shipped by the udev and systemd packages. MODE:="0600" above leaves the video
 # group no access; TAG="systemd" above clears the uaccess tag (sticky copy
 # included), so 73-seat-late.rules does not run the uaccess builtin for the
@@ -141,7 +178,9 @@ package-udev 71-seat.rules TAG+="seat" TAG+="master-of-seat"
 package-udev 73-seat-late.rules TAG+="$env{ID_SEAT}"
 package-udev 73-seat-late.rules RUN{builtin}+="uaccess"
 package-udev 80-drivers.rules RUN{builtin}+="kmod load"
-package-udev 99-systemd.rules TAG+="systemd"
+# The smartcard-reader line (ENV{ID_SMARTCARD_READER}=="?*", which the check
+# cannot decide; a card node never has it).
+package-udev 99-systemd.rules TAG+="systemd" ENV{SYSTEMD_WANTS}+="smartcard.target"
 # Shipped by dmsetup: gated on device-mapper properties a card node never has
 # (listed because the check cannot decide ENV{} matches).
 package-udev 60-persistent-storage-dm.rules SYMLINK+="disk/by-id/dm-name-$env{DM_NAME}"
@@ -165,8 +204,9 @@ user dbdisplay dbdisplay
 member dbnode tss
 member dbnode dbjobs
 member dbengine render
-identity dbnode-display.service dbdisplay dbdisplay -
-proof identity dbnode-display-proof.service dbdisplay dbdisplay -
+identity dbnode-display@.service dbdisplay dbdisplay -
+identity dbnode-display-reconcile@.service - - -
+proof identity dbnode-display-proof@.service dbdisplay dbdisplay -
 identity dbnode.service dbnode dbnode tss,dbjobs
 identity dbnode-llama.service dbengine dbjobs render
 identity dbnode-engine.service root dbnode -

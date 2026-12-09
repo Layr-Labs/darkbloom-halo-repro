@@ -6,7 +6,7 @@ Usage: kiosk-root.py GRANTS_ALLOW OUT_DIR PROOF
 The Containerfile's kiosk-root stage runs this as root in a throwaway Debian
 builder, and only for kiosk images (DARKBLOOM_DISPLAY_ASSETS). It writes the
 tree to OUT_DIR/usr/lib/darkbloom/kiosk-root; the final stage copies OUT_DIR
-into the measured image. dbnode-display.service runs with RootDirectory= that
+into the measured image. dbnode-display@.service runs with RootDirectory= that
 tree, so the kiosk sees only these packages' files and the paths its unit binds.
 
 - PROOF is 1 for a display proof image (DARKBLOOM_DISPLAY_PROOF=1), else 0.

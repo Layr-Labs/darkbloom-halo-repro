@@ -688,11 +688,16 @@ On a Halo booted from a kiosk image (built with `DARKBLOOM_DISPLAY_ASSETS`),
 Halo's own monitor shows the page. Other images have no display directory and
 write nothing. Use kiosk images for booth or synthetic traffic only.
 
-The booth page shows each Halo's `display` state from its telemetry. A kiosk
-image keeps the kernel console on, so `lit` is true before the kiosk starts
-too. `kiosk_active` (the kiosk unit runs) and `kiosk_restarts` (how often
-systemd restarted it) show the kiosk itself; other images report them as
-`null`.
+The booth page shows each Halo's `display` state from its telemetry.
+`display.state` says what the screen does: `no_display` (no monitor connected;
+normal, the kiosk is not started), `starting`, `showing` (the kiosk runs and its
+monitor has a mode set; `page_started` separately says the page printed its
+start line) or `crashed`. A monitor can be
+plugged in, unplugged or swapped at any time; the kiosk follows within a few
+seconds. A kiosk image keeps the kernel console on, so `lit` is true before
+the kiosk starts too. `kiosk_active` (the kiosk unit runs) and
+`kiosk_restarts` (how often systemd restarted it) show the kiosk itself;
+other images report them as `null`.
 
 For direct proof that the monitor shows live data, build a display proof
 image (`DARKBLOOM_DISPLAY_ASSETS` and `DARKBLOOM_DISPLAY_PROOF=1` in section 2,

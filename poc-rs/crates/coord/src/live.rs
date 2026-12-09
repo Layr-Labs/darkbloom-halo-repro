@@ -50,7 +50,9 @@ fn device_label(device_id: &str) -> String {
 /// Whether `v` is a systemd state word (`exit-code`, `auto-restart`, ...):
 /// the kiosk diagnostics carry systemd's enum values only, never free text.
 fn systemd_word(v: &str) -> bool {
-    (1..=32).contains(&v.len()) && v.starts_with(|c: char| c.is_ascii_lowercase()) && v.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    (1..=32).contains(&v.len())
+        && v.starts_with(|c: char| c.is_ascii_lowercase())
+        && v.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 pub(crate) fn sane_telemetry(data: &[u8]) -> Option<wire::Telemetry> {
@@ -64,6 +66,7 @@ pub(crate) fn sane_telemetry(data: &[u8]) -> Option<wire::Telemetry> {
         *word = word.take().filter(|v| systemd_word(v));
     }
     t.display_node = t.display_node.filter(|v| wire::drm_node_name(v));
+    t.display_state = t.display_state.filter(|v| wire::DISPLAY_STATES.contains(&v.as_str()));
     t.feed_writes = t.feed_writes.filter(|v| *v >= 0);
     t.feed_write_error = t.feed_write_error.map(|e| wire::short_text(&e, wire::FEED_ERROR_MAX));
     // Kiosk-written text: the same bound and filter the agent applies.
@@ -114,22 +117,24 @@ pub(crate) fn build(st: &State, started: &GoTime, own_provider: Option<String>, 
                     mem_total_bytes: t.mem_total_bytes,
                     at_ms: ms(at),
                 }),
-                display: fresh.and_then(|(t, _)| {
-                    Some(wire::LiveDisplay {
-                        connected: t.display_connected?,
-                        lit: t.display_lit?,
-                        kiosk_active: t.kiosk_active,
-                        kiosk_restarts: t.kiosk_restarts,
-                        kiosk_result: t.kiosk_result.clone(),
-                        kiosk_exit_code: t.kiosk_exit_code.clone(),
-                        kiosk_exit_status: t.kiosk_exit_status,
-                        kiosk_substate: t.kiosk_substate.clone(),
-                        display_device_active: t.display_device_active,
-                        display_node: t.display_node.clone(),
-                        kiosk_stderr_tail: t.kiosk_stderr_tail.clone(),
-                        feed_writes: t.feed_writes,
-                        feed_write_error: t.feed_write_error.clone(),
-                    })
+                // Always sent with fresh telemetry (D36): the kiosk facts
+                // matter most when no connector is readable.
+                display: fresh.map(|(t, _)| wire::LiveDisplay {
+                    state: t.display_state.clone(),
+                    connected: t.display_connected,
+                    lit: t.display_lit,
+                    kiosk_active: t.kiosk_active,
+                    kiosk_restarts: t.kiosk_restarts,
+                    kiosk_result: t.kiosk_result.clone(),
+                    kiosk_exit_code: t.kiosk_exit_code.clone(),
+                    kiosk_exit_status: t.kiosk_exit_status,
+                    kiosk_substate: t.kiosk_substate.clone(),
+                    display_device_active: t.display_device_active,
+                    display_node: t.display_node.clone(),
+                    kiosk_stderr_tail: t.kiosk_stderr_tail.clone(),
+                    feed_writes: t.feed_writes,
+                    feed_write_error: t.feed_write_error.clone(),
+                    page_started: t.page_started,
                 }),
                 last_tok_s: ps.last_text_usage.and_then(|(tokens, gpu_ms)| (gpu_ms > 0).then(|| tokens as f64 * 1000.0 / gpu_ms as f64)),
                 serving: serving.into_iter().map(|j| j.id.clone()).collect(),
@@ -204,10 +209,7 @@ pub(crate) async fn handle_screens(AxState(s): AxState<Arc<Server>>, UrlPath(pro
 }
 
 /// `GET /v1/live/screens/{provider}/{n}.png` (`-live-screens` only).
-pub(crate) async fn handle_screen_png(
-    AxState(s): AxState<Arc<Server>>,
-    UrlPath((provider, file)): UrlPath<(String, String)>,
-) -> Response {
+pub(crate) async fn handle_screen_png(AxState(s): AxState<Arc<Server>>, UrlPath((provider, file)): UrlPath<(String, String)>) -> Response {
     if !s.cfg.live.screens {
         return text(StatusCode::NOT_FOUND, SCREENS_OFF);
     }
@@ -524,10 +526,10 @@ mod tests {
         // feed-contract.md: the kiosk fields are null on images without the kiosk.
         assert_eq!(
             p["display"],
-            serde_json::json!({"connected": true, "lit": true, "kiosk_active": null, "kiosk_restarts": null,
+            serde_json::json!({"state": null, "connected": true, "lit": true, "kiosk_active": null, "kiosk_restarts": null,
                 "kiosk_result": null, "kiosk_exit_code": null, "kiosk_exit_status": null, "kiosk_substate": null,
                 "display_device_active": null, "display_node": null, "kiosk_stderr_tail": null,
-                "feed_writes": null, "feed_write_error": null})
+                "feed_writes": null, "feed_write_error": null, "page_started": null})
         );
         assert_eq!(p["last_tok_s"], 30.0);
         assert_eq!(p["serving"], serde_json::json!(["job-queued"]));
@@ -633,15 +635,27 @@ mod tests {
         assert_eq!(p.gpu, None, "telemetry older than 10 s shown");
         assert_eq!(p.display, None, "monitor state older than 10 s shown");
         // Telemetry without monitor fields (a card with no readable
-        // connector) gives a null display but keeps the GPU figures.
+        // connector) still carries the display block, with the kiosk facts
+        // (D36: they matter most then), and keeps the GPU figures.
         let t = &mut st.conns.get_mut(&1).unwrap().1.telemetry.as_mut().unwrap().0;
         (t.display_connected, t.display_lit) = (None, None);
+        (t.display_state, t.kiosk_active, t.kiosk_restarts) = (Some("no_display".to_owned()), Some(false), Some(0));
         let p = build(&st, &GoTime::now_utc(), None, &GoTime::now_utc()).providers.remove(0);
-        assert_eq!((p.gpu.map(|g| g.busy_pct), p.display), (Some(Some(87)), None));
+        assert_eq!(p.gpu.map(|g| g.busy_pct), Some(Some(87)));
+        assert_eq!(
+            p.display,
+            Some(wire::LiveDisplay {
+                state: Some("no_display".to_owned()),
+                kiosk_active: Some(false),
+                kiosk_restarts: Some(0),
+                ..wire::LiveDisplay::default()
+            })
+        );
         let t = &mut st.conns.get_mut(&1).unwrap().1.telemetry.as_mut().unwrap().0;
         (t.display_connected, t.display_lit) = (Some(true), Some(false));
+        (t.display_state, t.kiosk_active, t.kiosk_restarts) = (None, None, None);
         let p = build(&st, &GoTime::now_utc(), None, &GoTime::now_utc()).providers.remove(0);
-        assert_eq!(p.display, Some(wire::LiveDisplay { connected: true, lit: false, ..wire::LiveDisplay::default() }));
+        assert_eq!(p.display, Some(wire::LiveDisplay { connected: Some(true), lit: Some(false), ..wire::LiveDisplay::default() }));
         // A kiosk image's kiosk state is carried with the monitor state.
         let t = &mut st.conns.get_mut(&1).unwrap().1.telemetry.as_mut().unwrap().0;
         (t.kiosk_active, t.kiosk_restarts) = (Some(false), Some(4));
@@ -650,12 +664,14 @@ mod tests {
         t.kiosk_stderr_tail = Some("[render/allocator] Failed to create allocator\n".to_owned());
         t.display_node = Some("card0".to_owned());
         (t.feed_writes, t.feed_write_error) = (Some(0), Some("display directory missing".to_owned()));
+        (t.display_state, t.page_started) = (Some("crashed".to_owned()), Some(false));
         let p = build(&st, &GoTime::now_utc(), None, &GoTime::now_utc()).providers.remove(0);
         assert_eq!(
             p.display,
             Some(wire::LiveDisplay {
-                connected: true,
-                lit: false,
+                state: Some("crashed".to_owned()),
+                connected: Some(true),
+                lit: Some(false),
                 kiosk_active: Some(false),
                 kiosk_restarts: Some(4),
                 kiosk_result: Some("exit-code".to_owned()),
@@ -667,6 +683,7 @@ mod tests {
                 kiosk_stderr_tail: Some("[render/allocator] Failed to create allocator\n".to_owned()),
                 feed_writes: Some(0),
                 feed_write_error: Some("display directory missing".to_owned()),
+                page_started: Some(false),
             })
         );
         st.conns.get_mut(&1).unwrap().1.last_text_usage = None;
@@ -745,6 +762,19 @@ mod tests {
         for (node, kept) in [("card0", true), ("renderD128", true), ("card", false), ("card0;x", false), ("../card0", false)] {
             let t = sane_telemetry(format!(r#"{{"type":"telemetry","display_node":"{node}"}}"#).as_bytes()).unwrap();
             assert_eq!(t.display_node.is_some(), kept, "{node}");
+        }
+        // The display state is one of the four words or nothing.
+        for (state, kept) in [
+            ("no_display", true),
+            ("starting", true),
+            ("showing", true),
+            ("crashed", true),
+            ("Showing", false),
+            ("lit", false),
+            ("", false),
+        ] {
+            let t = sane_telemetry(format!(r#"{{"type":"telemetry","display_state":"{state}"}}"#).as_bytes()).unwrap();
+            assert_eq!(t.display_state.is_some(), kept, "{state}");
         }
         // The kiosk's stderr tail is bounded and filtered again on arrival.
         let long = format!(r#"{{"type":"telemetry","kiosk_stderr_tail":"{}\u001b[1mend\r\n"}}"#, "y".repeat(3000));

@@ -1,13 +1,21 @@
 [Unit]
-# Kiosk images only (the build took DARKBLOOM_DISPLAY_ASSETS).
-Description=Darkbloom GridLive display kiosk (cage + cog, software rendering, read-only feed)
+# Kiosk images only (the build took DARKBLOOM_DISPLAY_ASSETS). One instance per
+# DRM card, named by the card's kernel name (%i, for example card0).
+Description=Darkbloom GridLive display kiosk on %i (cage + cog, software rendering, read-only feed)
 ConditionPathExists=/usr/share/darkbloom/display/index.html
-# The display node (72-darkbloom-display.rules) must exist before the device
-# allow-list is resolved, and the kiosk stops if it goes away. Start after the
-# once-only pre-admission boot census and after the engine has loaded its model,
-# so a kiosk fault can never enter the census or block serving.
-BindsTo=dev-darkbloom\x2ddisplay.device
-After=dev-darkbloom\x2ddisplay.device dbnode-gpu.service dbnode-boot-health.service systemd-tmpfiles-setup.service
+# The card's device pulls this unit (72-darkbloom-display.rules,
+# SYSTEMD_WANTS), so it starts when the card appears, however late, and again
+# when the card comes back after a removal. It stops with the device. It is
+# not enabled: no boot step waits for it or for a monitor. Start after the
+# once-only pre-admission boot census and after the engine has loaded its
+# model, so a kiosk fault can never enter the census or block serving.
+BindsTo=dev-dri-%i.device
+After=dev-dri-%i.device dbnode-gpu.service dbnode-boot-health.service systemd-tmpfiles-setup.service
+# No start limit: the display decision (ExecCondition= below) and systemd's
+# restart backoff decide every start; nothing gives up for the rest of a boot.
+StartLimitIntervalSec=0
+# The diagnostics file's 1 MiB tmpfs (run-darkbloom-display\x2ddiag.mount).
+RequiresMountsFor=/run/darkbloom/display-diag
 
 [Service]
 # Every grant below is listed in display/grants.allow; tests/test_display_kiosk.py
@@ -20,13 +28,11 @@ UMask=0077
 # Bind sources are host paths; destinations are inside the tree.
 RootDirectory=/usr/lib/darkbloom/kiosk-root
 BindReadOnlyPaths=/usr/share/darkbloom/display /run/darkbloom/display
-# The one display node, at its kernel name: libdrm tells a primary node from a
-# render node only by access("/dev/dri/card<minor>"), and wlroots' dumb
+# The one display node, at its kernel name (%i): libdrm tells a primary node
+# from a render node only by access("/dev/dri/card<minor>"), and wlroots' dumb
 # allocator refuses a node it cannot classify. A bind-mounted node is not a
-# symlink, so libseat's noop backend (O_NOFOLLOW) opens it. This assumes the
-# amdgpu card is card0, the Halo's only DRM card; dbnode reports the real name
-# as display_node (nodeos/text/README.md, kiosk troubleshooting).
-BindPaths=/dev/darkbloom-display:/dev/dri/card0
+# symlink, so libseat's noop backend (O_NOFOLLOW) opens it.
+BindPaths=/dev/dri/%i
 # Runtime state lives in the private /tmp.
 Environment=HOME=/tmp XDG_RUNTIME_DIR=/tmp TMPDIR=/tmp
 Environment=XDG_CACHE_HOME=/tmp/cache XDG_DATA_HOME=/tmp/data XDG_CONFIG_HOME=/tmp/config
@@ -34,7 +40,7 @@ Environment=XDG_CACHE_HOME=/tmp/cache XDG_DATA_HOME=/tmp/data XDG_CONFIG_HOME=/t
 # opener (libseat noop backend: no seat manager, no VT handling). Only the DRM
 # backend is loaded: no libinput backend, so no keyboard, pointer or touch
 # device is opened.
-Environment=LIBSEAT_BACKEND=noop WLR_BACKENDS=drm WLR_DRM_DEVICES=/dev/dri/card0
+Environment=LIBSEAT_BACKEND=noop WLR_BACKENDS=drm WLR_DRM_DEVICES=/dev/dri/%i
 # Software rendering only. The compositor and WebKit submit no GPU work, so the
 # engine stays the only GPU client (amdgpu enforce_isolation serializes all GPU
 # clients and runs the cleaner shader between them).
@@ -50,6 +56,16 @@ Environment=WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
 Environment=GST_REGISTRY_FORK=no GSETTINGS_BACKEND=memory
 Environment=COG_PLATFORM_WL_VIEW_FULLSCREEN=1
 UnsetEnvironment=WEBKIT_INSPECTOR_SERVER WEBKIT_INSPECTOR_HTTP_SERVER DISPLAY WAYLAND_DISPLAY
+# The display decision (dbnode display-decide, root-side: + and
+# RootDirectoryStartOnly=, so it runs on the host, outside the tree, the
+# kiosk's sandbox and its user): before every start, systemd's own restarts
+# included, it reads the card's connectors (status and EDID) until they hold
+# for 2 s, writes /run/darkbloom/display-decision/decision.json, and exits 0 if a
+# monitor is connected. Otherwise it exits 1 and systemd skips the start
+# quietly: no failure, no restart. A monitor plugged in later starts the kiosk
+# through dbnode-display-reconcile@.service.
+ExecCondition=+/usr/lib/darkbloom/dbnode display-decide check %i
+RootDirectoryStartOnly=yes
 # The page reads one other local file (the feed) with XHR. No inspector, no
 # automation. The page's console messages (WebKit's own load and security
 # errors among them) go to stdout, the diagnostics file below, so a feed
@@ -58,9 +74,15 @@ ExecStart=/usr/bin/cage -- /usr/bin/cog --platform=wl --webprocess-failure=resta
   --allow-file-access-from-file-urls=true --allow-universal-access-from-file-urls=false \
   --enable-developer-extras=false --enable-write-console-messages-to-stdout=true \
   file:///usr/share/darkbloom/display/index.html?feed=file:///run/darkbloom/display/live.json
-# cage exits 0 when cog exits, so restart on every exit, not only on failure.
+# Restart after every exit (cage returns its client's status: 0 when cog
+# exits cleanly, 128 + N when cog dies of signal N), with systemd's backoff,
+# 5 s growing to 60 s, without end: with a monitor connected the kiosk runs
+# (invariant I-D). Each restart asks the display decision again, so an exit
+# because the monitor went away ends quietly at the next start.
 Restart=always
 RestartSec=5
+RestartSteps=5
+RestartMaxDelaySec=60
 TimeoutStopSec=5
 KillMode=control-group
 # The kiosk yields CPU and memory to the agent and engine.
@@ -78,7 +100,7 @@ PrivateTmp=disconnected
 # private instances.
 PrivateDevices=yes
 DevicePolicy=strict
-DeviceAllow=/dev/darkbloom-display rw
+DeviceAllow=/dev/dri/%i rw
 DeviceAllow=/dev/null rw
 DeviceAllow=/dev/zero rw
 DeviceAllow=/dev/urandom r
@@ -113,7 +135,7 @@ SystemCallFilter=~@debug @mount @module @raw-io @reboot @swap @clock
 # with SIGSYS without it). Since Linux 5.2 it reports page-cache residency
 # only for anonymous memory and files the caller could write.
 SystemCallFilter=mincore
-# Diagnostics (David, 2026-12-01): cage's and cog's error messages and the
+# Diagnostics (ruling of 2026-12-01): cage's and cog's error messages and the
 # page's console messages go to a root-owned file outside the kiosk's view,
 # emptied at each start. systemd opens it on the host, as root, before it
 # enters RootDirectory=, once: stdout and stderr name the same file, so stderr
@@ -123,6 +145,3 @@ SystemCallFilter=mincore
 # telemetry.
 StandardOutput=truncate:/run/darkbloom/display-diag/kiosk.err
 StandardError=truncate:/run/darkbloom/display-diag/kiosk.err
-
-[Install]
-WantedBy=multi-user.target
