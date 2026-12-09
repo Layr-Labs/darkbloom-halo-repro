@@ -77,7 +77,13 @@ PY
     install -d -m 0755 /var/lib/darkbloom-text-nodeos "$DATA" "$EFI_DIR"
     printf '%s\n' "$before" >"$DATA/boot-order.before"
     for name in root.erofs root.verity models.erofs models.verity; do
-        cp --reflink=auto "$OUT/$name" "$DATA/$name"
+        # The accepted bundle is root-private and already checked against the
+        # signed manifest, so a hard link places it without a second copy (a
+        # pair models image is about 389 GB). Only across file systems does
+        # this fall back to a copy (a reflink where the file system has them).
+        # The hashes are checked again below either way.
+        [[ -f $OUT/$name && ! -L $OUT/$name ]]
+        ln -T -- "$OUT/$name" "$DATA/$name" 2>/dev/null || cp --reflink=auto "$OUT/$name" "$DATA/$name"
         chown root:root "$DATA/$name"
         chmod 0600 "$DATA/$name"
     done

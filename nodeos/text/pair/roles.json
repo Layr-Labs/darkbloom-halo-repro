@@ -1,0 +1,38 @@
+{
+ "v": 1,
+ "engine": {
+  "unit": "dbnode-shel.service",
+  "binary": "/usr/bin/strix-deepseek41-serve",
+  "model": "DeepSeek-V4.1-Flash-1017-Q2.gguf",
+  "packs_env": "STRIX_DS41_PACKS",
+  "args": ["--transport", "usb4auto", "--profile", "default"],
+  "device_group": "render",
+  "stream_devices": ["/dev/tbstream0", "/dev/tbstream1", "/dev/tbstream2", "/dev/tbstream3"]
+ },
+ "pair_inputs": {
+  "required": ["SHEL_SOURCES", "MODELS_MANIFEST", "PAIR_KERNEL_DEB", "PAIR_ENGINE_START_TIMEOUT"],
+  "refused": ["TEXT_MODEL", "TEXT_MODEL_SHA256", "TEXT_CONTEXT_SIZE", "TEXT_GPU_LAYERS", "TEXT_THREADS"]
+ },
+ "roles": {
+  "lead": {
+   "rank": 0,
+   "coordinator_session": true,
+   "wifi_modes": ["embedded", "tpm-sealed"],
+   "http": {"bind": "127.0.0.1", "port": 8080, "health": "/health"},
+   "inputs": {
+    "required": ["COORDINATOR", "CA_CERT", "PAIRING_TOKEN_FILE"],
+    "refused": ["PAIR_RANK1_READY_AFTER"]
+   }
+  },
+  "secondary": {
+   "rank": 1,
+   "coordinator_session": false,
+   "wifi_modes": ["none"],
+   "http": null,
+   "inputs": {
+    "required": ["PAIR_RANK1_READY_AFTER"],
+    "refused": ["COORDINATOR", "CA_CERT", "PAIRING_TOKEN_FILE", "WIFI_PROFILE"]
+   }
+  }
+ }
+}

@@ -2,6 +2,7 @@
 """Check a multi-file model set and stage it for the models image.
 
 Usage: stage-models.py MANIFEST SOURCE STAGE SUMMARY [--allow-copy]
+       stage-models.py --mkfs-options
 
 MANIFEST is JSON: {"v": 1, "name": NAME, "files": [{"path", "bytes",
 "sha256"}, ...]} with an optional "provenance" object, which is recorded but
@@ -18,13 +19,24 @@ file before any file is hashed.
 STAGE must not exist. Each file is placed at STAGE/NAME/PATH without a new
 data copy where possible:
   - a hard link when SOURCE and STAGE are on the same file system device;
-    the file's mode must then already be readable by all and writable only
-    by its owner (for example 0644), because a link shares the mode;
+    the file's mode must then already be 0644, because a link shares the
+    mode and the image keeps it;
   - otherwise a reflink (FICLONE), as cp --reflink does, mode 0644;
   - otherwise, only with --allow-copy, a full copy, mode 0644.
-The staged bytes are then hashed and compared with the manifest. Any error
-removes STAGE. SUMMARY gets the manifest digest, the file count, the total
-size and the staging method of each file.
+The staged bytes are then hashed and compared with the manifest. The exact
+manifest bytes go to STAGE/models-set.json (mode 0644), so the image's verity
+root hash covers the file list and its digests: in Node OS the file is
+/usr/share/darkbloom/models/models-set.json, and its SHA-256 is the model
+set's identity. Any error removes STAGE. SUMMARY gets the manifest digest, the
+file count, the total size and the staging method of each file.
+
+--mkfs-options prints the mkfs.erofs options for the stage, one per line. They
+make the image a function of the staged names, sizes, modes and bytes only:
+owner root, every time stamp 0 (which is also the build time in the super
+block), the null UUID, no extended attributes, and every path its own inode
+even where the source files are hard links of each other. mkfs.erofs sorts
+each directory by name. The same erofs-utils version then gives the same
+image bytes, so both pair roles share one models image and one root hash.
 """
 import errno
 import fcntl
@@ -38,6 +50,8 @@ import stat
 import sys
 
 FICLONE = 0x40049409
+MANIFEST_IN_IMAGE = "models-set.json"
+MKFS_OPTIONS = ("--quiet", "--all-root", "-T0", "-Uclear", "-x-1", "--hard-dereference")
 COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._+-]{0,254}")
 MAX_FILES = 10000
 MAX_BYTES = 1 << 50
@@ -52,7 +66,8 @@ def check_manifest(manifest):
         raise ValueError("manifest fields must be v, name, files and an optional provenance")
     if manifest["v"] != 1 or type(manifest["v"]) is not int:
         raise ValueError("manifest version must be 1")
-    if not isinstance(manifest["name"], str) or not COMPONENT.fullmatch(manifest["name"]):
+    if not isinstance(manifest["name"], str) or not COMPONENT.fullmatch(manifest["name"]) \
+            or manifest["name"] == MANIFEST_IN_IMAGE:
         raise ValueError("manifest name must be one safe path component")
     if "provenance" in manifest and not isinstance(manifest["provenance"], dict):
         raise ValueError("provenance must be an object")
@@ -161,7 +176,7 @@ def place(row, directory, fd, info, target_dir, name, same_device, allow_copy):
     """Stage one file; returns the method and an fd that reads the staged bytes."""
     if same_device:
         mode = stat.S_IMODE(info.st_mode)
-        if mode & 0o7022 or not mode & 0o004:
+        if mode != 0o644:
             raise ValueError(f"{row['path']}: mode {mode:04o} cannot be linked; make it 0644")
         os.link(os.path.basename(row["path"]), name, src_dir_fd=directory, dst_dir_fd=target_dir, follow_symlinks=False)
         if os.stat(name, dir_fd=target_dir, follow_symlinks=False).st_ino != info.st_ino:
@@ -227,8 +242,19 @@ def stage(manifest_path, source, stage_dir, allow_copy=False):
                     if length != row["bytes"] or digest != row["sha256"]:
                         raise ValueError(f"{row['path']}: SHA-256 or size differs from the manifest")
                     methods[method] = methods.get(method, 0) + 1
+                out = os.open(MANIFEST_IN_IMAGE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              0o644, dir_fd=stage_fd)
+                try:
+                    os.fchmod(out, 0o644)
+                    view = memoryview(raw)
+                    while view:
+                        view = view[os.write(out, view):]
+                finally:
+                    os.close(out)
             finally:
                 os.close(stage_fd)
+            if sorted(path.name for path in stage_dir.iterdir()) != sorted([manifest["name"], MANIFEST_IN_IMAGE]):
+                raise ValueError("staged tree differs from the manifest")
             top = stage_dir / manifest["name"]
             staged = {path.relative_to(top).as_posix() for path in top.rglob("*") if not path.is_dir() or path.is_symlink()}
             if staged != {row["path"] for row in rows}:
@@ -239,11 +265,15 @@ def stage(manifest_path, source, stage_dir, allow_copy=False):
     finally:
         os.close(source_fd)
     return {"v": 1, "name": manifest["name"], "manifest_sha256": hashlib.sha256(raw).hexdigest(),
-            "files": len(rows), "bytes": sum(row["bytes"] for row in rows), "methods": methods}
+            "image_manifest": MANIFEST_IN_IMAGE, "files": len(rows), "bytes": sum(row["bytes"] for row in rows),
+            "methods": methods}
 
 
 def main(argv):
     args = argv[1:]
+    if args == ["--mkfs-options"]:
+        print("\n".join(MKFS_OPTIONS))
+        return
     allow_copy = "--allow-copy" in args
     args = [arg for arg in args if arg != "--allow-copy"]
     if len(args) != 4:

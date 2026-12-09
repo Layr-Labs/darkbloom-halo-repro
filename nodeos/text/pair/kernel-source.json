@@ -1,0 +1,49 @@
+{
+ "v": 1,
+ "kernel": {
+  "release": "7.3.0-rc5-strix-gpu-bosgame-pair4668b954",
+  "deb_name": "linux-image-7.3.0-rc5-strix-gpu-bosgame-pair4668b954_7.3.0~rc5-2_amd64.deb",
+  "deb_sha256": "08862d0aeaadf0be8a67cddd39ef20a5a45557543a9bd9a152bf6b182eb50030",
+  "linux_commit": "72d3fcf802c45d00b300f25b848a93c3a2bd7c7e",
+  "driver_commit": "4668b95451cddd613c1268a0c85eedf0c7ae2898",
+  "recipe_commit": "537533da6f019ee5878a3d9f054d4df4d81bc738",
+  "recipe": "scripts/pair/ds41-pair driver --kernel",
+  "config": "the vendor /boot/config-7.2.7+rex-amd64, merged with the driver's config/usb4-gpu.fragment, LOCALVERSION -strix-gpu-bosgame-pair4668b954, make olddefconfig, make bindeb-pkg",
+  "config_requires": ["CONFIG_EFI_STUB=y", "CONFIG_MODULE_SIG=y", "CONFIG_MODULE_SIG_ALL=y",
+                      "CONFIG_SECURITY_LOCKDOWN_LSM=y", "CONFIG_USB4=m", "CONFIG_USB4_STREAM=m"],
+  "modules_require": ["kernel/drivers/thunderbolt/thunderbolt", "kernel/drivers/thunderbolt/thunderbolt_stream"]
+ },
+ "sources": {
+  "driver": {
+   "name": "strix-halo-usb4-driver",
+   "repository": "hyukudan/strix-halo-usb4-driver",
+   "commit": "4668b95451cddd613c1268a0c85eedf0c7ae2898",
+   "url": "https://codeload.github.com/hyukudan/strix-halo-usb4-driver/tar.gz/4668b95451cddd613c1268a0c85eedf0c7ae2898",
+   "bytes": 523863,
+   "sha256": "4fd1147f4e74dc01a648f1f3466b423e3aa3005232712b83eeb2f8132096838b"
+  },
+  "recipe": {
+   "name": "strix-halo-engine-lab",
+   "repository": "hyukudan/strix-halo-engine-lab",
+   "commit": "537533da6f019ee5878a3d9f054d4df4d81bc738",
+   "url": "https://codeload.github.com/hyukudan/strix-halo-engine-lab/tar.gz/537533da6f019ee5878a3d9f054d4df4d81bc738",
+   "bytes": 28999922,
+   "sha256": "989361a461a25d8a30bf8c894fddcc904120ce0f12eb82c12b5b5f4db92a6381"
+  }
+ },
+ "files": [
+  {"source": "driver", "path": "tools/lab/usb4stream-dedicated.conf", "install": "/etc/modprobe.d/usb4stream-dedicated.conf",
+   "mode": "0644", "sha256": "7d323a2f75e194cb4927c186dde24d40cd910fb2917a888abb7c958356e2693a"},
+  {"source": "driver", "path": "tools/lab/usb4stream-lab.service", "install": "/etc/systemd/system/usb4stream-lab.service",
+   "mode": "0644", "sha256": "22ed29c3766731e483d16842d6587fe36b0112cf7528416669d8e438a3386ec0"},
+  {"source": "driver", "path": "tools/lab/usb4stream_describe.py", "install": "/usr/local/sbin/usb4stream-describe",
+   "mode": "0755", "sha256": "25a9f9e1facfcebae8c29af6a7578c0b2c6dc4f9df31514aa1c3195f3b4edd62"},
+  {"source": "recipe", "path": "scripts/pair/setup-usb4stream-lab", "install": "/usr/local/sbin/setup-usb4stream-lab",
+   "mode": "0755", "sha256": "de235c4f1c55f13fdfc844d54881d96ed11660cd09f68321e571825a778a929b"}
+ ],
+ "udev_rule": {
+  "install": "/etc/udev/rules.d/70-strix-tbstream.rules",
+  "template": {"source": "recipe", "path": "scripts/pair/ds41-pair",
+               "sha256": "a3ea2b6c08567d41fe3c3d3f4b8855df2fdd8b51a13d5e4923e4cf876f412953"}
+ }
+}

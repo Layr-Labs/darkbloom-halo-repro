@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Strict data-only release envelope shared by the signer and root controller."""
+import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -14,6 +16,14 @@ NAMES = frozenset("out/" + n for n in (
     "payload.sha256", "signed.efi.sha256", "install-id"))
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
 MAX_FILE = 100 * 1024**3
+# Only the models image may be larger. The DeepSeek V4.1 pair set makes a
+# models.erofs of about 389.3 GB (362.6 GiB); the bound, 512 GiB, leaves room
+# for a set about 40 % larger.
+MAX_MODELS_IMAGE = 512 * 1024**3
+LIMITS = {"out/models.erofs": MAX_MODELS_IMAGE}
+FICLONE = 0x40049409
+NO_REFLINK = {errno.EXDEV, errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL, errno.ENOSYS}
+CHUNK = 4 * 1024 * 1024
 
 
 def canonical(value):
@@ -49,7 +59,7 @@ def parse_manifest(raw):
             raise ValueError("invalid file row")
         if not isinstance(row["name"], str) or row["name"] not in NAMES:
             raise ValueError("unapproved filename")
-        if type(row["size"]) is not int or not 0 < row["size"] <= MAX_FILE:
+        if type(row["size"]) is not int or not 0 < row["size"] <= LIMITS.get(row["name"], MAX_FILE):
             raise ValueError("invalid file size")
         if row["name"] in {"out/install-id", "out/payload.sha256", "out/signed.efi.sha256"} and row["size"] > 4096:
             raise ValueError("oversized metadata file")
@@ -91,8 +101,50 @@ def verify_signature(raw, signature, public_key, private_directory):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def hash_fd(fd, size):
+    """SHA-256 and length of FD from offset 0, reading at most SIZE + 1 bytes."""
+    digest, length = hashlib.sha256(), 0
+    os.lseek(fd, 0, os.SEEK_SET)
+    while True:
+        chunk = os.read(fd, min(CHUNK, size - length + 1))
+        if not chunk:
+            break
+        length += len(chunk)
+        if length > size:
+            raise ValueError("payload grew while reading")
+        digest.update(chunk)
+    return digest.hexdigest(), length
+
+
+def copy_stream(src, dst, size):
+    """Copy SRC to DST and hash the same bytes; never more than SIZE + 1 bytes."""
+    digest, length = hashlib.sha256(), 0
+    while True:
+        chunk = os.read(src, min(CHUNK, size - length + 1))
+        if not chunk:
+            break
+        length += len(chunk)
+        if length > size:
+            raise ValueError("payload grew while reading")
+        digest.update(chunk)
+        view = memoryview(chunk)
+        while view:
+            view = view[os.write(dst, view):]
+    return digest.hexdigest(), length
+
+
 def copy_payload(staging_fd, manifest, destination):
-    """Same source FD is streamed, hashed and size checked; never follow links."""
+    """Place each payload file once in root-private storage and check it there.
+
+    The source is opened without following links and must be a regular file
+    with the signed size. Where the file system can share extents (a reflink,
+    as cp --reflink does: btrfs, XFS), the accepted file is a copy-on-write
+    clone, which uses no new space, and the hash is read from the clone itself,
+    so a later write to the owner's staging file cannot reach it. Otherwise
+    the bytes are streamed from the same source descriptor, hashed and written
+    in one pass. Either way the accepted file must match the signed size and
+    SHA-256 before it is used.
+    """
     out_fd = open_dir("out", dir_fd=staging_fd)
     destination = Path(destination)
     (destination / "out").mkdir(mode=0o700)
@@ -104,22 +156,23 @@ def copy_payload(staging_fd, manifest, destination):
                 info = os.fstat(src)
                 if not stat.S_ISREG(info.st_mode) or info.st_size != row["size"]:
                     raise ValueError("payload is not a regular file with signed size")
-                digest, length = hashlib.sha256(), 0
                 target = destination / row["name"]
-                with target.open("xb") as output:
-                    os.chmod(target, 0o600)
-                    while True:
-                        chunk = os.read(src, min(4*1024*1024, row["size"] - length + 1))
-                        if not chunk:
-                            break
-                        length += len(chunk)
-                        if length > row["size"]:
-                            raise ValueError("payload grew while reading")
-                        digest.update(chunk)
-                        output.write(chunk)
-                    output.flush()
-                    os.fsync(output.fileno())
-                if length != row["size"] or digest.hexdigest() != row["sha256"]:
+                dst = os.open(target, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                try:
+                    os.fchmod(dst, 0o600)
+                    try:
+                        fcntl.ioctl(dst, FICLONE, src)
+                    except OSError as error:
+                        if error.errno not in NO_REFLINK:
+                            raise
+                        os.ftruncate(dst, 0)
+                        digest, length = copy_stream(src, dst, row["size"])
+                    else:
+                        digest, length = hash_fd(dst, row["size"])
+                    os.fsync(dst)
+                finally:
+                    os.close(dst)
+                if length != row["size"] or digest != row["sha256"]:
                     raise ValueError("payload digest/size mismatch")
             finally:
                 os.close(src)

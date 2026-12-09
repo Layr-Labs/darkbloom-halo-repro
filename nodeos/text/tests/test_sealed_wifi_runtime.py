@@ -159,7 +159,7 @@ class BuildModeTests(unittest.TestCase):
     def test_real_staging_branch_omits_plaintext_and_keeps_embedded_flow(self):
         source = (ROOT / "nodeos/text/build.sh").read_text()
         marker = '    if [[ $WIFI_MODE == embedded ]]; then\n'
-        block = marker + source.split(marker, 1)[1].split('    cat >"$B/generated/usr/share/darkbloom/agent.env"', 1)[0]
+        block = marker + source.split(marker, 1)[1].split('    # Agent settings: only where a coordinator session exists.', 1)[0]
         with tempfile.TemporaryDirectory(prefix="sealed-wifi-staging-") as temporary:
             base = Path(temporary).resolve()
             profile = base / "fixture.nmconnection"

@@ -7,6 +7,7 @@ PROFILE=$(cd "$(dirname "$0")" && pwd)
 PROJECT=$(cd "$PROFILE/../.." && pwd)
 WORK=${NODEOS_TEXT_WORK:-$PROFILE/.work}
 OUT=$WORK/out
+KVER_FROM_ENV=${KVER:-}
 KVER=${KVER:-$(uname -r)}
 BUILDER=localhost/darkbloom-nodeos-text-builder
 ROOTFS=localhost/darkbloom-nodeos-text-rootfs
@@ -31,28 +32,52 @@ verity() {
     builder veritysetup verify "out/$1.erofs" "out/$1.verity" "$(cat "$OUT/$1.roothash")"
     printf '%s image and verity tree verified\n' "$1"
 }
+# The kernel of the initrd and the UKI: the host's (KVER), or for a pair
+# image the pinned kernel that prepare took out of PAIR_KERNEL_DEB.
+pair_kernel() {
+    LINUX=/boot/vmlinuz-$KVER
+    test -s "$OUT/build-inputs.json" || return 0
+    local release digest
+    read -r release digest < <(python3 -c 'import json,sys; k=json.load(open(sys.argv[1])).get("pair_kernel") or {}; print(k.get("release","-"), k.get("vmlinuz_sha256","-"))' "$OUT/build-inputs.json")
+    [[ $release != - ]] || return 0
+    [[ -z $KVER_FROM_ENV || $KVER_FROM_ENV == "$release" ]] || die 'KVER differs from the pinned pair kernel'
+    KVER=$release
+    LINUX=$WORK/build/kernel/vmlinuz-$KVER
+    [[ $(sha256sum "$LINUX" | cut -d' ' -f1) == "$digest" ]] || die 'Staged pair kernel changed after prepare'
+}
 case "${1:-}" in
 prepare)
     TEXT_WORKFLOW=${TEXT_WORKFLOW:-$PROFILE/workflow.json}
-    WIFI_MODE=${WIFI_MODE:-embedded}
+    # Pair images (DeepSeek V4.1 on two Halos) only: PAIR_ROLE=lead or
+    # secondary. pair/roles.json is the one definition of what differs
+    # between the roles; scripts/pair-image.py checks the inputs against it
+    # and refuses every pair-only input without PAIR_ROLE. Unset, the image is
+    # unchanged.
+    PAIR_ROLE=${PAIR_ROLE:-}
+    COORDINATOR_SESSION=1
+    PAIR_ENGINE_UNIT=
+    if [[ -z $PAIR_ROLE ]]; then
+        python3 -I "$PROFILE/scripts/pair-image.py" role-inputs '' || exit 1
+        WIFI_MODE=${WIFI_MODE:-embedded}
+    else
+        read -r COORDINATOR_SESSION WIFI_MODE PAIR_ENGINE_UNIT < <(python3 -I "$PROFILE/scripts/pair-image.py" role-inputs "$PAIR_ROLE" || echo FAIL)
+        [[ $COORDINATOR_SESSION == 0 || $COORDINATOR_SESSION == 1 ]] || exit 1
+    fi
     case "$WIFI_MODE" in
         embedded) : "${WIFI_PROFILE:?private .nmconnection file prepared by administrator}" ;;
         tpm-sealed) [[ -z ${WIFI_PROFILE:-} ]] || die 'WIFI_PROFILE is forbidden in tpm-sealed mode' ;;
-        *) die 'WIFI_MODE must be embedded or tpm-sealed' ;;
+        # A pair secondary: no coordinator session and no Wi-Fi profile.
+        none) [[ -n $PAIR_ROLE && -z ${WIFI_PROFILE:-} ]] || die 'WIFI_MODE=none is only for a pair secondary' ;;
+        *) die 'WIFI_MODE must be embedded or tpm-sealed (none: pair secondary only)' ;;
     esac
-    # Pair images (DeepSeek V4.1 on two Halos) only: PAIR_ROLE=lead or
-    # secondary adds the shel engine and the GPU memory limit on the command
-    # line. Unset, the image is unchanged.
-    PAIR_ROLE=${PAIR_ROLE:-}
-    case "$PAIR_ROLE" in
-        '') [[ -z ${SHEL_SOURCES:-} ]] || die 'SHEL_SOURCES needs PAIR_ROLE' ;;
-        lead|secondary) : "${SHEL_SOURCES:?directory with the shel and strix-trellis tarballs named in shel-source.json}" ;;
-        *) die 'PAIR_ROLE must be lead, secondary or unset' ;;
-    esac
-    : "${AGENT:?compatible Linux x86_64 dbnode binary}" "${COORDINATOR:?wss coordinator URL}" \
-      "${CA_CERT:?coordinator CA PEM}" \
-      "${PAIRING_TOKEN_FILE:?private pairing-token file}" "${TEXT_MODEL:?one GGUF file}" \
-      "${TEXT_MODEL_ID:?model identifier}" "${TEXT_WORKFLOW:?approved text workflow JSON}" \
+    if [[ -z $PAIR_ROLE ]]; then
+        : "${AGENT:?compatible Linux x86_64 dbnode binary}" "${COORDINATOR:?wss coordinator URL}" \
+          "${CA_CERT:?coordinator CA PEM}" \
+          "${PAIRING_TOKEN_FILE:?private pairing-token file}" "${TEXT_MODEL:?one GGUF file}"
+    else
+        : "${AGENT:?compatible Linux x86_64 dbnode binary}"
+    fi
+    : "${TEXT_MODEL_ID:?model identifier}" "${TEXT_WORKFLOW:?approved text workflow JSON}" \
       "${SYSTEMD_CORE:?reviewed confidentiality-compatible libsystemd-core-257.so}" \
       "${DEVICE_CONFIG:?explicit per-device device.json; see tools/halo-e2e}" \
       "${LLAMA_SOURCE:?llama.cpp source tarball named in llama-source.json}"
@@ -60,9 +85,12 @@ prepare)
     install -m 0600 "$DEVICE_CONFIG" "$OUT/device.json"
     DEVICE_CONFIG_SHA256=$(sha256sum "$OUT/device.json" | cut -d' ' -f1)
     SYSTEMD_EXECUTOR=${SYSTEMD_EXECUTOR:-$(dirname "$SYSTEMD_CORE")/systemd-executor}
-    [[ $COORDINATOR =~ ^wss://[A-Za-z0-9.:-]+/v1/provider/ws$ ]] || die 'Only a named/direct-LAN wss:// coordinator is accepted'
+    [[ $COORDINATOR_SESSION == 0 || $COORDINATOR =~ ^wss://[A-Za-z0-9.:-]+/v1/provider/ws$ ]] || die 'Only a named/direct-LAN wss:// coordinator is accepted'
     [[ $TEXT_MODEL_ID =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || die 'Invalid text model ID'
-    for file in "$AGENT" "$CA_CERT" "$PAIRING_TOKEN_FILE" "$TEXT_MODEL" "$LLAMA_SOURCE" "$TEXT_WORKFLOW" "$SYSTEMD_CORE" "$SYSTEMD_CORE.sha256" "$SYSTEMD_EXECUTOR" "$SYSTEMD_EXECUTOR.sha256"; do test -s "$file" || die "Missing input: $file"; done
+    inputs=("$AGENT" "$LLAMA_SOURCE" "$TEXT_WORKFLOW" "$SYSTEMD_CORE" "$SYSTEMD_CORE.sha256" "$SYSTEMD_EXECUTOR" "$SYSTEMD_EXECUTOR.sha256")
+    [[ $COORDINATOR_SESSION == 0 ]] || inputs+=("$CA_CERT" "$PAIRING_TOKEN_FILE")
+    if [[ -z $PAIR_ROLE ]]; then inputs+=("$TEXT_MODEL"); else inputs+=("$MODELS_MANIFEST" "$PAIR_KERNEL_DEB"); fi
+    for file in "${inputs[@]}"; do test -s "$file" || die "Missing input: $file"; done
     [[ $WIFI_MODE != embedded ]] || test -s "$WIFI_PROFILE" || die 'Missing private Wi-Fi profile'
     # Optional private GridLive page for the Halo's own monitor. Unset: no display.
     DISPLAY_ASSETS=${DARKBLOOM_DISPLAY_ASSETS:-}
@@ -92,8 +120,14 @@ prepare)
         (( return_minutes >= 5 && return_minutes <= 120 )) || die 'Return interval must be 5..120min or never'
         RETURN_AFTER=${return_minutes}min
     fi
-    actual_model=$(sha256sum "$TEXT_MODEL" | cut -d' ' -f1)
-    if [[ -n ${TEXT_MODEL_SHA256:-} ]]; then [[ ${TEXT_MODEL_SHA256,,} == "$actual_model" ]] || die 'Model SHA-256 differs from supplied pin'; fi
+    if [[ -z $PAIR_ROLE ]]; then
+        actual_model=$(sha256sum "$TEXT_MODEL" | cut -d' ' -f1)
+        if [[ -n ${TEXT_MODEL_SHA256:-} ]]; then [[ ${TEXT_MODEL_SHA256,,} == "$actual_model" ]] || die 'Model SHA-256 differs from supplied pin'; fi
+    else
+        # A pair image's model identity is its models-set manifest, which the
+        # models image carries as models-set.json under its verity root hash.
+        actual_model=$(sha256sum "$MODELS_MANIFEST" | cut -d' ' -f1)
+    fi
     # The engine is built from the pinned llama.cpp source (Containerfile,
     # llama-build stage) against the host's AMD ROCm version.
     LLAMA_PIN=$PROFILE/llama-source.json
@@ -117,7 +151,7 @@ for source in sys.argv[1:]:
         raise SystemExit('Patched systemd artifacts must be ELF64 little-endian x86_64')
 PY
     B=$WORK/build
-    rm -rf "$B" "$WORK/nodeos"
+    rm -rf "$B" "$WORK/nodeos" "$OUT/pair-inputs.json" "$OUT/models-manifest.json"
     mkdir -p "$B/apt" "$B/keyrings" "$B/kiosk" "$B/llama" "$B/shel" "$B/modules" "$B/systemd" "$B/generated/usr/share/darkbloom/text" "$B/secrets/etc/NetworkManager/system-connections" "$WORK/nodeos/text"
     install -m 0644 "$SYSTEMD_CORE" "$B/systemd/libsystemd-core-257.so"
     install -m 0755 "$SYSTEMD_EXECUTOR" "$B/systemd/systemd-executor"
@@ -131,13 +165,27 @@ PY
     chmod 0755 "$B/apt" "$B/keyrings"
     install -m 0644 /etc/apt/sources.list.d/ryai.sources /etc/apt/sources.list.d/ryai-security.sources "$B/apt/"
     install -m 0644 /usr/share/keyrings/ryai-archive-keyring.gpg "$B/keyrings/"
-    cp -a --reflink=auto "/usr/lib/modules/$KVER" "$B/modules/"
+    SHEL_PIN=$PROFILE/shel-source.json
+    if [[ -z $PAIR_ROLE ]]; then
+        cp -a --reflink=auto "/usr/lib/modules/$KVER" "$B/modules/"
+    else
+        # The pinned kernel of shel's own pair route (pair/kernel-source.json)
+        # replaces the host's: vmlinuz and its modules come from the
+        # PAIR_KERNEL_DEB package, and depmod indexes the modules. The script
+        # also stages the shel sources, the USB4 stream files, the engine unit
+        # of the role and the models manifest.
+        python3 -I "$PROFILE/scripts/pair-image.py" stage-pair "$PAIR_ROLE" "$B" "$WORK" "$OUT"
+        PAIR_KVER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pair_kernel"]["release"])' "$OUT/pair-inputs.json")
+        [[ -z $KVER_FROM_ENV || $KVER_FROM_ENV == "$PAIR_KVER" ]] || die 'KVER differs from the pinned pair kernel'
+        KVER=$PAIR_KVER
+        depmod -b "$B/kroot" "$KVER"
+        mv "$B/kroot/usr/lib/modules/$KVER" "$B/modules/$KVER"
+        rm -rf "$B/kroot"
+    fi
     if [[ -d /usr/lib/firmware/amd-ucode ]]; then cp -a /usr/lib/firmware/amd-ucode "$B/amd-ucode"; fi
     install -m 0755 "$AGENT" "$B/dbnode"
     install -m 0644 "$LLAMA_SOURCE" "$B/llama/llama.cpp.tar.gz"
-    SHEL_PIN=$PROFILE/shel-source.json
-    python3 -I "$PROFILE/scripts/pair-image.py" stage "$PAIR_ROLE" "$SHEL_PIN" "${SHEL_SOURCES:-}" "$B"
-    install -m 0644 "$CA_CERT" "$B/generated/usr/share/darkbloom/coordinator-ca.pem"
+    [[ $COORDINATOR_SESSION == 0 ]] || install -m 0644 "$CA_CERT" "$B/generated/usr/share/darkbloom/coordinator-ca.pem"
     install -m 0644 "$TEXT_WORKFLOW" "$B/generated/usr/share/darkbloom/text/workflow.json"
     python3 - "$B/generated/usr/share/darkbloom" <<'PY'
 import hashlib, json, pathlib, stat, sys
@@ -160,7 +208,7 @@ for name in names:
 (out/'amdtee-firmware.json').write_text(json.dumps(rows, sort_keys=True, indent=2)+'\n')
 PY
     mkdir -p "$B/secrets/usr/share/darkbloom"
-    install -m 0600 "$PAIRING_TOKEN_FILE" "$B/secrets/usr/share/darkbloom/pairing-token"
+    [[ $COORDINATOR_SESSION == 0 ]] || install -m 0600 "$PAIRING_TOKEN_FILE" "$B/secrets/usr/share/darkbloom/pairing-token"
     if [[ $WIFI_MODE == embedded ]]; then
         python3 - "$WIFI_PROFILE" "$B/secrets/etc/NetworkManager/system-connections/nodeos.nmconnection" "$TEXT_WORKFLOW" <<'PY'
 import configparser, json, pathlib, sys
@@ -179,14 +227,14 @@ if security and p[security].get('key-mgmt') in ('wpa-psk','sae'):
 with open(output, 'w') as f: p.write(f, space_around_delimiters=False)
 pathlib.Path(output).chmod(0o600)
 PY
-    else
+    elif [[ $WIFI_MODE == tpm-sealed ]]; then
         # Only reviewed decryptor code enters the image. The encrypted profile
         # is provisioned separately after the credential-free calibration boot.
         mkdir -p "$B/generated/usr/lib/darkbloom" "$B/generated/etc/modules-load.d" "$B/generated/etc/systemd/system/darkbloom-offline-calibration.service.d"
         install -m 0755 "$PROJECT/tools/halo-e2e/sealed-wifi-unseal.py" "$B/generated/usr/lib/darkbloom/sealed-wifi-unseal.py"
         install -m 0644 "$PROJECT/tools/halo-e2e/sealed-wifi.py" "$B/generated/usr/lib/darkbloom/sealed-wifi.py"
         install -m 0644 "$PROJECT/tools/tpm/collect_quote.py" "$B/generated/usr/lib/darkbloom/collect_quote.py"
-        for unit in NetworkManager dbnode-engine dbnode-llama dbnode; do
+        for unit in NetworkManager dbnode-engine dbnode-llama dbnode ${PAIR_ENGINE_UNIT:+${PAIR_ENGINE_UNIT%.service}}; do
             mkdir -p "$B/generated/etc/systemd/system/$unit.service.d"
             printf '[Unit]\nRequires=darkbloom-sealed-wifi.service\nAfter=darkbloom-sealed-wifi.service\n' >"$B/generated/etc/systemd/system/$unit.service.d/20-darkbloom-sealed-wifi.conf"
         done
@@ -200,18 +248,25 @@ device, partuuid, output = sys.argv[1:]
 pathlib.Path(output).write_text(json.dumps(dict(v=1,esp_device=device,esp_partuuid=partuuid),sort_keys=True,separators=(',',':'))+'\n')
 PY
     fi
-    cat >"$B/generated/usr/share/darkbloom/agent.env" <<EOF
+    # Agent settings: only where a coordinator session exists. The llama
+    # engine's settings: only without PAIR_ROLE (a pair role's engine unit
+    # comes from pair/roles.json).
+    if [[ $COORDINATOR_SESSION == 1 ]]; then
+        cat >"$B/generated/usr/share/darkbloom/agent.env" <<EOF
 DB_COORDINATOR=$COORDINATOR
 DB_TEXT_MODEL_ID=$TEXT_MODEL_ID
 DB_TEXT_MODEL_SHA256=$actual_model
 DB_TEXT_MAX_TOKENS=$TEXT_MAX_TOKENS
 EOF
-    cat >"$B/generated/usr/share/darkbloom/engine.env" <<EOF
+    fi
+    if [[ -z $PAIR_ROLE ]]; then
+        cat >"$B/generated/usr/share/darkbloom/engine.env" <<EOF
 DB_TEXT_MODEL_ID=$TEXT_MODEL_ID
 DB_TEXT_CONTEXT_SIZE=$TEXT_CONTEXT_SIZE
 DB_TEXT_GPU_LAYERS=$TEXT_GPU_LAYERS
 DB_TEXT_THREADS=$TEXT_THREADS
 EOF
+    fi
     # Kiosk files enter the image only here. Without the page, the image has
     # no kiosk unit, user, tmpfiles entry, udev rule, dbnode feed drop-in or
     # kiosk root tree ($B/kiosk stays empty, so the kiosk-root stage builds nothing).
@@ -231,10 +286,12 @@ EOF
     find "$B/generated" -type f -exec chmod 0644 {} +
     chmod 0700 "$B/secrets/etc/NetworkManager/system-connections"
     chmod 0755 "$B/modules" "$B/kiosk"
-    python3 - "$OUT/build-inputs.json" "$TEXT_MODEL" "$actual_model" "$TEXT_MODEL_ID" "$LLAMA_PIN" "$ROCM_VERSION|$THEROCK_VERSION" "$KVER" "$RETURN_AFTER" "$MICROCODE_VERSION" "$B/generated/usr/share/darkbloom/amdtee-firmware.json" "$SYSTEMD_CORE_SHA256" "$SYSTEMD_PACKAGE_VERSION" "$SYSTEMD_EXECUTOR_SHA256" "$DEVICE_CONFIG_SHA256" "$WIFI_MODE" "$DISPLAY_KIOSK" "$OUT/display-assets.json" "$DISPLAY_PROOF" "$PAIR_ROLE" "$SHEL_PIN" <<'PY'
+    python3 - "$OUT/build-inputs.json" "${TEXT_MODEL:-}" "$actual_model" "$TEXT_MODEL_ID" "$LLAMA_PIN" "$ROCM_VERSION|$THEROCK_VERSION" "$KVER" "$RETURN_AFTER" "$MICROCODE_VERSION" "$B/generated/usr/share/darkbloom/amdtee-firmware.json" "$SYSTEMD_CORE_SHA256" "$SYSTEMD_PACKAGE_VERSION" "$SYSTEMD_EXECUTOR_SHA256" "$DEVICE_CONFIG_SHA256" "$WIFI_MODE" "$DISPLAY_KIOSK" "$OUT/display-assets.json" "$DISPLAY_PROOF" "$PAIR_ROLE" "$SHEL_PIN" "$OUT/pair-inputs.json" <<'PY'
 import json, pathlib, sys
-out, model, digest, model_id, llama_pin, rocm, kernel, return_after, microcode, firmware, systemd_core, systemd_package, systemd_executor, device_config, wifi_mode, display_kiosk, display_assets, display_proof, pair_role, shel_pin = sys.argv[1:]
-pathlib.Path(out).write_text(json.dumps(dict(profile='text-uki',model_source=str(pathlib.Path(model).resolve()),model_sha256=digest,model_id=model_id,llama_source=json.loads(pathlib.Path(llama_pin).read_text()),rocm_version=rocm.split('|')[0],therock_version=rocm.split('|')[1],kernel=kernel,return_after=return_after,microcode_version=microcode,amdtee_firmware=json.loads(pathlib.Path(firmware).read_text()),systemd_core_sha256=systemd_core,systemd_package_version=systemd_package,systemd_executor_sha256=systemd_executor,device_config_sha256=device_config,wifi_mode=wifi_mode,display_kiosk=int(display_kiosk),display_assets=json.loads(pathlib.Path(display_assets).read_text()),**({'display_proof':1} if display_proof=='1' else {}),**({'pair_role':pair_role,'shel_source':json.loads(pathlib.Path(shel_pin).read_text())} if pair_role else {})),indent=2)+'\n')
+out, model, digest, model_id, llama_pin, rocm, kernel, return_after, microcode, firmware, systemd_core, systemd_package, systemd_executor, device_config, wifi_mode, display_kiosk, display_assets, display_proof, pair_role, shel_pin, pair_inputs = sys.argv[1:]
+pair = dict(pair_role=pair_role, shel_source=json.loads(pathlib.Path(shel_pin).read_text()), **json.loads(pathlib.Path(pair_inputs).read_text())) if pair_role else {}
+source = {} if pair_role else {'model_source': str(pathlib.Path(model).resolve())}
+pathlib.Path(out).write_text(json.dumps(dict(profile='text-uki',**source,model_sha256=digest,model_id=model_id,llama_source=json.loads(pathlib.Path(llama_pin).read_text()),rocm_version=rocm.split('|')[0],therock_version=rocm.split('|')[1],kernel=kernel,return_after=return_after,microcode_version=microcode,amdtee_firmware=json.loads(pathlib.Path(firmware).read_text()),systemd_core_sha256=systemd_core,systemd_package_version=systemd_package,systemd_executor_sha256=systemd_executor,device_config_sha256=device_config,wifi_mode=wifi_mode,display_kiosk=int(display_kiosk),display_assets=json.loads(pathlib.Path(display_assets).read_text()),**({'display_proof':1} if display_proof=='1' else {}),**pair),indent=2)+'\n')
 PY
     printf 'out/\nmodels-stage/\n*.log\n' >"$WORK/.containerignore"
     echo 'Text inputs staged privately; no Tailscale identity or external debug channel included'
@@ -249,7 +306,7 @@ rootfs)
     SYSTEMD_CORE_SHA256=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["systemd_core_sha256"])' "$OUT/build-inputs.json")
     SYSTEMD_EXECUTOR_SHA256=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["systemd_executor_sha256"])' "$OUT/build-inputs.json")
     WIFI_MODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("wifi_mode","embedded"))' "$OUT/build-inputs.json")
-    [[ $WIFI_MODE == embedded || $WIFI_MODE == tpm-sealed ]] || die 'Invalid prepared Wi-Fi mode'
+    [[ $WIFI_MODE == embedded || $WIFI_MODE == tpm-sealed || $WIFI_MODE == none ]] || die 'Invalid prepared Wi-Fi mode'
     DISPLAY_KIOSK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("display_kiosk",0))' "$OUT/build-inputs.json")
     [[ $DISPLAY_KIOSK == 0 || $DISPLAY_KIOSK == 1 ]] || die 'Invalid prepared display mode'
     DISPLAY_PROOF=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("display_proof",0))' "$OUT/build-inputs.json")
@@ -259,25 +316,35 @@ rootfs)
     case "$PAIR_ROLE" in
         '') ;;
         lead|secondary) mapfile -t PAIR_ARGS < <(python3 -I "$PROFILE/scripts/pair-image.py" build-args "$OUT/build-inputs.json" "$WORK/build/shel" || echo FAIL)
-            [[ ${#PAIR_ARGS[@]} -eq 10 && ${PAIR_ARGS[1]} == PAIR_IMAGE=1 ]] || die 'Staged shel sources differ from the prepared pin' ;;
+            [[ ${#PAIR_ARGS[@]} -eq 12 && ${PAIR_ARGS[1]} == PAIR_IMAGE=1 ]] || die 'Staged shel sources differ from the prepared pin' ;;
         *) die 'Invalid prepared pair role' ;;
     esac
     RETURN_TIMER=1
     [[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["return_after"])' "$OUT/build-inputs.json") != never ]] || RETURN_TIMER=0
     podman build -t "$ROOTFS" --build-arg RETURN_TIMER="$RETURN_TIMER" --build-arg ROCM_VERSION="$ROCM_VERSION" --build-arg THEROCK_VERSION="$THEROCK_VERSION" --build-arg LLAMA_SOURCE_SHA256="$LLAMA_SOURCE_SHA256" --build-arg LLAMA_BUILD_NUMBER="$LLAMA_BUILD_NUMBER" --build-arg LLAMA_COMMIT="$LLAMA_COMMIT" --build-arg MICROCODE_VERSION="$MICROCODE_VERSION" --build-arg SYSTEMD_CORE_SHA256="$SYSTEMD_CORE_SHA256" --build-arg SYSTEMD_EXECUTOR_SHA256="$SYSTEMD_EXECUTOR_SHA256" --build-arg WIFI_MODE="$WIFI_MODE" --build-arg DISPLAY_KIOSK="$DISPLAY_KIOSK" --build-arg DISPLAY_PROOF="$DISPLAY_PROOF" "${PAIR_ARGS[@]}" -f "$PROFILE/Containerfile" "$WORK"
-    podman run --rm --network=none --user=dbnode "$ROOTFS" /bin/sh -eu -c '
-        test -x /usr/lib/darkbloom/dbnode
-        test -r /usr/share/darkbloom/coordinator-ca.pem
-        test -r /usr/share/darkbloom/text/workflow.json
-        test -r /usr/share/darkbloom/pairing-token
-        test -x /usr/share/darkbloom/models
-    '
+    COORDINATOR_SESSION=$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("coordinator_session",True)))' "$OUT/build-inputs.json")
+    if [[ $COORDINATOR_SESSION == 1 ]]; then
+        podman run --rm --network=none --user=dbnode "$ROOTFS" /bin/sh -eu -c '
+            test -x /usr/lib/darkbloom/dbnode
+            test -r /usr/share/darkbloom/coordinator-ca.pem
+            test -r /usr/share/darkbloom/text/workflow.json
+            test -r /usr/share/darkbloom/pairing-token
+            test -x /usr/share/darkbloom/models
+        '
+        podman run --rm --network=none --user=dbengine "$ROOTFS" /bin/sh -eu -c '
+            test -r /usr/share/darkbloom/agent.env
+            test -r /usr/lib/darkbloom/engine/check-network.py
+        '
+    else
+        podman run --rm --network=none "$ROOTFS" /bin/sh -eu -c '
+            test ! -e /usr/share/darkbloom/coordinator-ca.pem
+            test ! -e /usr/share/darkbloom/pairing-token
+            test ! -e /usr/share/darkbloom/agent.env
+            test ! -e /etc/systemd/system/multi-user.target.wants/dbnode.service
+        '
+    fi
     podman run --rm --network=none --user=dbengine "$ROOTFS" /bin/sh -eu -c '
-        test -x /usr/bin/llama-server
         test -x /usr/share/darkbloom/models
-        test -r /usr/share/darkbloom/engine.env
-        test -r /usr/share/darkbloom/agent.env
-        test -r /usr/lib/darkbloom/engine/check-network.py
     '
     if [[ $RETURN_TIMER == 1 ]]; then
         podman run --rm --network=none "$ROOTFS" /bin/sh -eu -c '
@@ -297,12 +364,28 @@ rootfs)
             test -x /usr/bin/strix-deepseek41-serve
             test -x /usr/bin/strix-tokenize
             test -r /usr/share/darkbloom/shel-files.sha256
+            test -r /usr/share/darkbloom/pair-files.sha256
+            test ! -e /usr/share/darkbloom/engine.env
+        '
+        podman run --rm --network=none "$ROOTFS" /bin/sh -eu -c '
+            test ! -e /etc/systemd/system/dbnode-llama.service
+            test -L /etc/systemd/system/multi-user.target.wants/usb4stream-lab.service
+            ! grep -q "^install thunderbolt " /etc/modprobe.d/90-darkbloom.conf
         '
     else
+        podman run --rm --network=none --user=dbengine "$ROOTFS" /bin/sh -eu -c '
+            test -x /usr/bin/llama-server
+            test -r /usr/share/darkbloom/engine.env
+            test -r /usr/share/darkbloom/agent.env
+            test -r /usr/lib/darkbloom/engine/check-network.py
+        '
         podman run --rm --network=none "$ROOTFS" /bin/sh -eu -c '
             test ! -e /usr/bin/strix-deepseek41-serve
             test ! -e /usr/bin/strix-tokenize
             test ! -e /usr/share/darkbloom/shel-files.sha256
+            test ! -e /usr/share/darkbloom/pair-files.sha256
+            test ! -e /etc/systemd/system/usb4stream-lab.service
+            grep -qx "install thunderbolt /bin/false" /etc/modprobe.d/90-darkbloom.conf
         '
     fi
     if [[ $DISPLAY_KIOSK == 1 ]]; then
@@ -335,6 +418,7 @@ rootfs)
     ;;
 models)
     test -s "$OUT/build-inputs.json" || die 'Run prepare first'
+    [[ -z $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pair_role",""))' "$OUT/build-inputs.json") ]] || die 'A pair image takes its models image from build.sh models-set'
     model=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["model_source"])' "$OUT/build-inputs.json")
     expected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["model_sha256"])' "$OUT/build-inputs.json")
     [[ $(sha256sum "$model" | cut -d' ' -f1) == "$expected" ]] || die 'Source model changed after prepare'
@@ -349,17 +433,26 @@ models)
     verity models
     ;;
 models-set)
-    # A models image from a manifest of many files (the DeepSeek V4.1 pair
-    # set: pair/deepseek41-models.json). Each file is hard-linked or
-    # reflinked into the stage, never copied unless MODELS_ALLOW_COPY=1,
-    # and its size and SHA-256 are checked before the image is made.
+    # A pair image's models image, from the manifest of many files that
+    # prepare checked (MODELS_MANIFEST, kept as out/models-manifest.json; the
+    # DeepSeek V4.1 pair set is pair/deepseek41-models.json). Each file is
+    # hard-linked or reflinked into the stage, never copied unless
+    # MODELS_ALLOW_COPY=1, and its size and SHA-256 are checked before the
+    # image is made. The manifest goes into the image as models-set.json. The
+    # mkfs.erofs options (stage-models.py --mkfs-options) make the image bytes
+    # depend on the staged tree only, so both roles get one models image and
+    # one root hash.
     test -s "$OUT/build-inputs.json" || die 'Run prepare first'
-    : "${MODELS_MANIFEST:?manifest JSON of the model file set}" "${MODELS_DIR:?directory that holds the listed files}"
+    manifest_sha256=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("models_manifest_sha256",""))' "$OUT/build-inputs.json")
+    [[ -n $manifest_sha256 ]] || die 'models-set is for pair images; run prepare with PAIR_ROLE and MODELS_MANIFEST'
+    [[ $(sha256sum "$OUT/models-manifest.json" | cut -d' ' -f1) == "$manifest_sha256" ]] || die 'Models manifest changed after prepare'
+    [[ -z ${MODELS_MANIFEST:-} || $(sha256sum "$MODELS_MANIFEST" | cut -d' ' -f1) == "$manifest_sha256" ]] || die 'MODELS_MANIFEST differs from the prepared manifest'
+    : "${MODELS_DIR:?directory that holds the listed files}"
     MODELS_ALLOW_COPY=${MODELS_ALLOW_COPY:-0}
     copy=()
     case "$MODELS_ALLOW_COPY" in 0) ;; 1) copy=(--allow-copy) ;; *) die 'MODELS_ALLOW_COPY must be 0 or 1' ;; esac
     rm -rf "$WORK/models-stage" "$OUT/models-set.json"
-    python3 -I "$PROFILE/scripts/stage-models.py" "$MODELS_MANIFEST" "$MODELS_DIR" "$WORK/models-stage" "$OUT/models-set.json" "${copy[@]}"
+    python3 -I "$PROFILE/scripts/stage-models.py" "$OUT/models-manifest.json" "$MODELS_DIR" "$WORK/models-stage" "$OUT/models-set.json" "${copy[@]}"
     total=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["bytes"])' "$OUT/models-set.json")
     # The image is about the size of the set; the verity tree adds 1/127.
     need_kib=$(( (total + total / 127) / 1024 + 1048576 ))
@@ -367,11 +460,21 @@ models-set)
     (( free_kib >= need_kib )) || { rm -rf "$WORK/models-stage"; die "Need $need_kib KiB free in $OUT for the image and its verity tree; $free_kib KiB free"; }
     ensure_builder
     rm -f "$OUT/models.erofs"
-    builder mkfs.erofs --quiet --all-root out/models.erofs models-stage
+    mapfile -t mkfs_options < <(python3 -I "$PROFILE/scripts/stage-models.py" --mkfs-options)
+    builder mkfs.erofs "${mkfs_options[@]}" out/models.erofs models-stage
     rm -rf "$WORK/models-stage"
     verity models
+    # Identical image bytes need the same erofs-utils version; record it.
+    python3 - "$OUT/models-set.json" "$(builder mkfs.erofs --version | head -n 1)" "${mkfs_options[*]}" "$(cat "$OUT/models.roothash")" <<'PY'
+import json, pathlib, sys
+path, version, options, roothash = sys.argv[1:]
+summary = json.loads(pathlib.Path(path).read_text())
+summary.update(mkfs_version=version, mkfs_options=options.split(), models_roothash=roothash)
+pathlib.Path(path).write_text(json.dumps(summary, sort_keys=True, indent=2) + "\n")
+PY
     ;;
 initrd)
+    pair_kernel
     ensure_builder
     ucode=()
     [[ ! -d $WORK/build/amd-ucode ]] || ucode=(/work/build/amd-ucode)
@@ -401,7 +504,7 @@ options)
     ESP_OPTION=
     if [[ $WIFI_MODE == tpm-sealed ]]; then
         ESP_OPTION=" nodeos.esp-partuuid=$(device_get "$OUT/device.json" esp_partuuid)"
-    elif [[ $WIFI_MODE != embedded ]]; then
+    elif [[ $WIFI_MODE != embedded && $WIFI_MODE != none ]]; then
         die 'Invalid prepared Wi-Fi mode'
     fi
     D=/var/lib/darkbloom-text-nodeos/$ID
@@ -412,7 +515,8 @@ options)
 uki)
     test -s "$OUT/options" && test -s "$OUT/initrd.img" || die 'Run initrd and options first'
     ensure_builder
-    cp "/boot/vmlinuz-$KVER" "$OUT/linux"
+    pair_kernel
+    cp "$LINUX" "$OUT/linux"
     ID=$(cat "$OUT/install-id")
     printf 'NAME="Darkbloom text Node OS"\nID=darkbloom-nodeos\nVERSION_ID="%s"\n' "$ID" >"$OUT/os-release"
     printf 'sbat,1,SBAT Version,sbat,1,https://github.com/rhboot/shim/blob/main/SBAT.md\nuki.darkbloom.text,1,Darkbloom,uki.darkbloom.text,1,https://github.com/Layr-Labs/darkbloom-amd\n' >"$OUT/sbat.csv"

@@ -168,6 +168,9 @@ ARG DISPLAY_KIOSK=0
 ARG DISPLAY_PROOF=0
 # 1: a pair image (build.sh PAIR_ROLE) with the shel engine. 0: no shel file.
 ARG PAIR_IMAGE=0
+# 1: the role has a coordinator session (dbnode runs). 0: a pair secondary,
+# from pair/roles.json; it has no agent settings, CA or pairing token.
+ARG COORDINATOR_SESSION=1
 # 1: enable the return timer (build.sh's RETURN_AFTER time); 0: RETURN_AFTER=never, the
 # timer is masked by build/generated and stays disabled.
 ARG RETURN_TIMER=1
@@ -239,10 +242,20 @@ RUN test -n "$MICROCODE_VERSION" \
 # The TPM-sealed image reads its Wi-Fi credential from device-bound ciphertext
 # outside the immutable image. Only the decryptor and its dependencies go here.
 RUN case "$WIFI_MODE" in \
-      embedded) ;; \
+      embedded|none) ;; \
       tpm-sealed) apt-get update \
         && apt-get install -y --no-install-recommends tpm2-tools python3-cryptography mount util-linux \
         && apt-get clean && rm -rf /var/lib/apt/lists/* ;; \
+      *) exit 1 ;; \
+    esac
+
+# Pair images only: shel's USB4 stream scripts (usb4stream-describe and
+# setup-usb4stream-lab) are written for Debian's standard Python, so the pair
+# image has the full standard library, not only python3-minimal.
+RUN case "$PAIR_IMAGE" in \
+      0) ;; \
+      1) apt-get update && apt-get install -y --no-install-recommends python3 \
+         && apt-get clean && rm -rf /var/lib/apt/lists/* ;; \
       *) exit 1 ;; \
     esac
 
@@ -307,15 +320,53 @@ COPY nodeos/text/rootfs/ /
 COPY build/generated/ /
 COPY build/secrets/ /
 COPY build/dbnode /usr/lib/darkbloom/dbnode
+# Pair images only: the files of shel's own pair route (pair/kernel-source.json:
+# the USB4 stream driver's lab files and shel's stream setup, unchanged, and
+# the udev rule for the USB4 stream nodes), the engine unit of the role and the
+# supervisor settings (pair/roles.json). build.sh staged them with their
+# SHA-256 in pair-files.sha256. thunderbolt loads only in a pair image: the
+# staged rootfs copy of a pair image has no "install thunderbolt /bin/false".
+# The llama.cpp engine unit is removed; the supervisor runs the shel unit.
+RUN case "$PAIR_IMAGE" in \
+      0) test ! -e /usr/share/darkbloom/pair-files.sha256 && test ! -e /etc/systemd/system/usb4stream-lab.service \
+         && test ! -e /etc/systemd/system/dbnode-engine.service.d/30-pair.conf \
+         && grep -qx 'install thunderbolt /bin/false' /etc/modprobe.d/90-darkbloom.conf ;; \
+      1) (cd / && sha256sum -c --quiet /usr/share/darkbloom/pair-files.sha256) \
+         && test "$(wc -l </usr/share/darkbloom/pair-files.sha256)" = 7 \
+         && chmod 0755 /usr/local/sbin/usb4stream-describe /usr/local/sbin/setup-usb4stream-lab \
+         && ! grep -q '^install thunderbolt ' /etc/modprobe.d/90-darkbloom.conf \
+         && grep -qx 'install firewire-core /bin/false' /etc/modprobe.d/90-darkbloom.conf \
+         && python3 -I -c 'import ast, importlib, sys; [importlib.import_module(m) for p in sys.argv[1:] for n in ast.walk(ast.parse(open(p).read())) if isinstance(n, (ast.Import, ast.ImportFrom)) for m in ([a.name for a in n.names] if isinstance(n, ast.Import) else [n.module])]' \
+              /usr/local/sbin/usb4stream-describe /usr/local/sbin/setup-usb4stream-lab \
+         && /usr/local/sbin/usb4stream-describe --help >/dev/null \
+         && release="$(ls /usr/lib/modules)" && test "$(printf '%s\n' "$release" | wc -l)" = 1 \
+         && test -n "$(find "/usr/lib/modules/$release/kernel/drivers/thunderbolt" -name 'thunderbolt_stream.ko*')" \
+         && test -s "/usr/lib/modules/$release/modules.dep" \
+         && rm /etc/systemd/system/dbnode-llama.service \
+         && systemctl enable usb4stream-lab.service ;; \
+      *) exit 1 ;; \
+    esac \
+ && case "$COORDINATOR_SESSION" in \
+      1) test -s /usr/share/darkbloom/agent.env && test -s /usr/share/darkbloom/coordinator-ca.pem ;; \
+      0) test "$PAIR_IMAGE" = 1 && test "$WIFI_MODE" = none && test ! -e /usr/share/darkbloom/agent.env \
+         && test ! -e /usr/share/darkbloom/coordinator-ca.pem && test ! -e /usr/share/darkbloom/pairing-token ;; \
+      *) exit 1 ;; \
+    esac
+
 RUN chmod -R go-w /usr/share/darkbloom /usr/lib/darkbloom /etc/systemd /etc/sysctl.d /etc/modprobe.d \
       /etc/modules-load.d /etc/udev/rules.d /etc/tmpfiles.d /etc/NetworkManager /etc/nftables.conf /etc/hostname \
  && chmod 0755 /usr/lib/darkbloom/dbnode /usr/lib/darkbloom/engine/run-engine.sh /usr/lib/darkbloom/boot-health-save.sh \
  && test -x /usr/bin/python3 \
  && test -x /usr/bin/systemd-notify \
  && test -r /usr/lib/darkbloom/engine/check-network.py \
- && chown root:dbnode /usr/share/darkbloom/pairing-token && chmod 0640 /usr/share/darkbloom/pairing-token \
+ && if test "$COORDINATOR_SESSION" = 1; then \
+      chown root:dbnode /usr/share/darkbloom/pairing-token && chmod 0640 /usr/share/darkbloom/pairing-token; \
+    fi \
  && if test "$WIFI_MODE" = embedded; then \
       chmod 0600 /etc/NetworkManager/system-connections/*.nmconnection; \
+    elif test "$WIFI_MODE" = none; then \
+      test -z "$(find /etc/NetworkManager/system-connections /usr/lib/NetworkManager/system-connections -type f -name '*.nmconnection' -print -quit 2>/dev/null)" \
+      && test ! -e /usr/lib/darkbloom/sealed-wifi-unseal.py; \
     else \
       test -z "$(find /etc/NetworkManager/system-connections /usr/lib/NetworkManager/system-connections -type f -name '*.nmconnection' -print -quit 2>/dev/null)" \
       && test -r /usr/lib/darkbloom/sealed-wifi-start.py \
@@ -372,8 +423,9 @@ RUN chmod -R go-w /usr/share/darkbloom /usr/lib/darkbloom /etc/systemd /etc/sysc
            test ! -e "$path" || exit 1; done; \
     fi \
  && mkdir -p /usr/share/darkbloom/models \
- && systemctl enable dbnode.service dbnode-engine.service NetworkManager.service NetworkManager-wait-online.service \
+ && systemctl enable dbnode-engine.service NetworkManager.service NetworkManager-wait-online.service \
       nftables.service \
+ && if test "$COORDINATOR_SESSION" = 1; then systemctl enable dbnode.service; fi \
  && case "$RETURN_TIMER" in \
       1) systemctl enable nodeos-return.timer ;; \
       0) test "$(readlink /etc/systemd/system/nodeos-return.timer)" = /dev/null ;; \

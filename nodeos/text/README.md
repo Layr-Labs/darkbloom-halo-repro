@@ -235,177 +235,319 @@ to sign and install. The signer produces `signed.efi`, `signed.efi.sha256` and
 `signer-environment.txt`. Transfer the signed EFI image and its checksum
 to the Halo. Keep the private key on the signer.
 
-## Pair images (scaffold)
+## Pair images
 
-A pair image runs DeepSeek V4.1 Flash on two Halos that USB4 cables join,
-with the pair setup of strix-halo-engine-lab ("shel"). This branch has only
-the engine build, the GPU memory limit and the models image. A pair image
-built from this branch cannot serve yet.
+A pair image runs DeepSeek V4.1 Flash on two Halos that two USB4 cables
+join. The two boxes are one provider. The lead runs rank 0 of the engine and
+the coordinator session. The secondary runs rank 1 and has no coordinator
+session. The engine is strix-halo-engine-lab ("shel") with its own USB4
+stream driver, unchanged.
+
+This branch builds the parts of a pair image that do not depend on how the
+two boxes protect their link. It has no pairing, link encryption, peer
+attestation, network or address code. A pair image from this branch does not
+serve jobs yet (see "Not in this branch").
 
 Every option below is off by default. Without `PAIR_ROLE`, the builder makes
-the same image as before. The command line is the same. No shel file enters
-the image. `build-inputs.json` has the same fields. All images, pair images
-included, keep the module block of `nodeos/rootfs` unchanged.
+the same image as before: the same kernel, units, files, command line and
+`build-inputs.json` fields.
 
 ### Options
 
 - `PAIR_ROLE=lead` or `PAIR_ROLE=secondary` at `prepare` makes a pair image.
-  Both roles make the same image in this branch. `build-inputs.json` records
-  the role and the shel source pin. `prepare` refuses any other value.
-- `SHEL_SOURCES` names a directory with the two source tarballs that
-  [`shel-source.json`](shel-source.json) pins. `prepare` needs it with
-  `PAIR_ROLE` and refuses it without `PAIR_ROLE`. To download and check the
-  tarballs, run
-  `python3 -I nodeos/text/scripts/pair-image.py fetch nodeos/text/shel-source.json "$SHEL_SOURCES"`.
-  The script keeps a tarball only if its size and SHA-256 match the pin.
-- `MODELS_MANIFEST` and `MODELS_DIR` are the inputs of `build.sh models-set`.
-  This step makes the models image from many files. Use it in place of
-  `build.sh models`.
+  [`pair/roles.json`](pair/roles.json) is the one definition of what differs
+  between the two roles. `scripts/pair-image.py role-inputs` checks the
+  inputs against it before `prepare` does anything else. `build.sh` and the
+  Containerfile hold no role value.
+- Both roles need these inputs, and `prepare` refuses each of them without
+  `PAIR_ROLE`:
+  - `SHEL_SOURCES`, the directory with the source tarballs that
+    [`shel-source.json`](shel-source.json) and
+    [`pair/kernel-source.json`](pair/kernel-source.json) pin. To download and
+    check them, run `pair-image.py fetch` once for each pin file (see below).
+  - `MODELS_MANIFEST`, the model file list, for example
+    [`pair/deepseek41-models.json`](pair/deepseek41-models.json).
+  - `PAIR_KERNEL_DEB`, the kernel package that shel's kernel route builds
+    (see "The kernel").
+  - `PAIR_ENGINE_START_TIMEOUT`, in seconds (60 to 7200). The supervisor
+    waits this long for the engine to become ready, and systemd waits this
+    long for the supervisor. It has no default: the load time of the 389 GB
+    set from a verity device on a Halo is not measured yet.
+- The lead takes the inputs of today's text image: `COORDINATOR`, `CA_CERT`,
+  `PAIRING_TOKEN_FILE` and a Wi-Fi mode (`embedded` or `tpm-sealed`).
+- The secondary refuses `COORDINATOR`, `CA_CERT`, `PAIRING_TOKEN_FILE` and
+  `WIFI_PROFILE`. Its Wi-Fi mode is `none`: no Wi-Fi profile and no sealed
+  Wi-Fi code enter the image. It needs `PAIR_RANK1_READY_AFTER` (see "The
+  engine").
+- Pair images refuse `TEXT_MODEL`, `TEXT_MODEL_SHA256`, `TEXT_CONTEXT_SIZE`,
+  `TEXT_GPU_LAYERS` and `TEXT_THREADS`. These are inputs of the llama.cpp
+  engine. Both roles still need `AGENT` and `TEXT_MODEL_ID`.
 
-### What a pair image adds
+```bash
+python3 -I nodeos/text/scripts/pair-image.py fetch nodeos/text/shel-source.json "$SHEL_SOURCES"
+python3 -I nodeos/text/scripts/pair-image.py fetch nodeos/text/pair/kernel-source.json "$SHEL_SOURCES"
+```
 
-- **The shel engine.** The Containerfile stage `shel-build` compiles
-  strix-halo-engine-lab ("shel") at `697e0a929634` and its strix-trellis
-  library at `a34516bf91b9`. The stage checks the SHA-256 of both tarballs.
-  The compile has no network. It uses the ROCm packages of the llama.cpp
-  stage, the target gfx1151 and shel's own pair build options. OpenSSL is
-  off. The host code gets the same Debian hardening as llama.cpp. The stage
-  checks RELRO, bind-now and an empty RPATH on each file that it ships. It
-  ships only `strix-deepseek41-serve` and `strix-tokenize` in `/usr/bin`, with
-  their SHA-256 in `/usr/share/darkbloom/shel-files.sha256`. The image
-  stage refuses a library that no installed package owns.
-- **The GPU memory limit.** The signed command line gets
-  `ttm.pages_limit=30720000 kho=off`. The limit is 30,720,000 pages of 4 KiB,
-  about 117 GiB of GTT. These are shel's pair settings. The limit is a
-  ceiling, not a reservation.
+The script keeps a tarball only if its size and SHA-256 match the pin.
 
 Build pair images with `RETURN_AFTER=never`.
 
-### The models set
+### What each role gets
+
+| | Lead | Secondary |
+| --- | --- | --- |
+| shel rank | 0 | 1 |
+| Engine HTTP | `127.0.0.1:8080` | none |
+| Coordinator session (`dbnode.service` enabled) | yes | no |
+| `agent.env`, coordinator CA, pairing token | yes | no |
+| Wi-Fi modes | `embedded`, `tpm-sealed` | `none` |
+| Engine network check (`check-network.py`) | yes | no (it reads the coordinator address) |
+| Supervisor readiness | `GET /health` on the engine | unit still running after `PAIR_RANK1_READY_AFTER` seconds |
+
+Both roles get the same kernel, the same USB4 stream files, the same models
+image and the same GPU memory settings.
+
+### The engine
+
+The Containerfile stage `shel-build` compiles shel at `697e0a929634` and its
+strix-trellis library at `a34516bf91b9`. The stage checks the SHA-256 of both
+tarballs, compiles with no network, and uses shel's own pair build options
+with OpenSSL off. The host code gets the Debian hardening of the llama.cpp
+stage. The stage ships only `strix-deepseek41-serve` and `strix-tokenize`.
+
+`pair-image.py` writes the engine unit `dbnode-shel.service` from
+[`pair/dbnode-shel.service.in`](pair/dbnode-shel.service.in) and
+`roles.json`. The unit runs shel's documented production command unchanged
+(shel `docs/pair-setup.md` and `scripts/pair/ds41-pair-launch` at
+`697e0a929634`):
+
+```text
+STRIX_DS41_PACKS=/usr/share/darkbloom/models/deepseek41
+strix-deepseek41-serve /usr/share/darkbloom/models/deepseek41/DeepSeek-V4.1-Flash-1017-Q2.gguf \
+  --rank R --transport usb4auto --profile default [rank 0 only: --http-bind 127.0.0.1 --http-port 8080]
+```
+
+shel's launcher gives the HTTP arguments to rank 0 only. Rank 1 parses them
+but never opens a listener.
+
+The unit keeps every confinement setting of `dbnode-llama.service`. It adds
+`DeviceAllow=` for `/dev/tbstream0` to `/dev/tbstream3`, the four stream
+nodes that shel's `setup-usb4stream-lab` makes (two services, two streams
+each). It starts after `usb4stream-lab.service`, so these nodes exist when
+systemd builds the device allow list.
+
+`dbnode-engine.service` and `run-engine.sh` still own the engine process. A
+pair image adds the drop-in `dbnode-engine.service.d/30-pair.conf`. It names
+the shel unit, the start timeout and the readiness check. Without the
+drop-in, `run-engine.sh` uses the llama.cpp unit and its `/health` check as
+before. A pair image has no `dbnode-llama.service`.
+
+`PAIR_RANK1_READY_AFTER` is a placeholder. Rank 1 prints `READY` only on
+standard output, and the unit discards standard output. Until that signal is
+connected, the supervisor counts rank 1 as ready when its unit still runs
+after this many seconds. The value must be less than
+`PAIR_ENGINE_START_TIMEOUT`.
+
+By default shel keeps a host prefix cache of 512 MiB per rank across
+requests (`--cache-profile agent`, shel's production default). The llama.cpp
+engine of the single-box image runs with its prompt cache off.
+
+### The kernel
+
+shel's own pair route needs the USB4 stream driver at
+`4668b95451cddd613c1268a0c85eedf0c7ae2898`. Its DKMS route refuses the
+vendor kernel `7.2.7+rex-amd64`: 14 vendor modules (`typec` and others)
+depend on the stock `thunderbolt` core. The documented fallback is
+`ds41-pair driver --kernel`, which builds a whole patched kernel. A pair
+image carries that kernel.
+
+[`pair/kernel-source.json`](pair/kernel-source.json) pins the kernel package:
+
+| Field | Value |
+| --- | --- |
+| Release | `7.3.0-rc5-strix-gpu-bosgame-pair4668b954` |
+| Package SHA-256 | `08862d0aeaadf0be8a67cddd39ef20a5a45557543a9bd9a152bf6b182eb50030` |
+| Linux tree | torvalds/linux `72d3fcf802c45d00b300f25b848a93c3a2bd7c7e` (7.3-rc5) |
+| Driver series | strix-halo-usb4-driver `4668b95451cddd613c1268a0c85eedf0c7ae2898` (48 patches) |
+| Recipe | shel `537533da6f019ee5878a3d9f054d4df4d81bc738`, `scripts/pair/ds41-pair driver --kernel` |
+
+`prepare` refuses a package with another SHA-256. It reads the package with
+Python, without `dpkg`, and takes out only `boot/vmlinuz-RELEASE`,
+`boot/config-RELEASE` and the regular files under `lib/modules/RELEASE`. It
+refuses a link, a device or a hard link in the modules directory. It checks
+that the configuration has `CONFIG_EFI_STUB=y`, `CONFIG_MODULE_SIG=y`,
+`CONFIG_MODULE_SIG_ALL=y`, `CONFIG_SECURITY_LOCKDOWN_LSM=y`, `CONFIG_USB4=m`
+and `CONFIG_USB4_STREAM=m`, and that `thunderbolt` and `thunderbolt_stream`
+are in the package. Then `depmod` indexes the modules. The `initrd` and `uki`
+steps use this kernel in place of the host's `/boot/vmlinuz-$KVER` and
+`/usr/lib/modules/$KVER`.
+
+The UKI carries this kernel. The Node OS boot key signs the UKI on the Mac,
+as for every text image. No key is added or moved. The kernel build signed
+its modules with its own temporary key, and the kernel trusts only that key
+for modules. The command line keeps `module.sig_enforce=1`,
+`lockdown=confidentiality` and `iommu.strict=1`.
+
+To make the package again, run shel's recipe on a Halo with the vendor
+kernel:
+
+1. Check out shel at `537533da6` and run `scripts/pair/ds41-pair init` for
+   the node.
+2. Run `scripts/pair/ds41-pair driver --kernel --dry-run` to see the plan.
+   Then run `scripts/pair/ds41-pair driver --kernel`. It needs no root to
+   build. It takes the vendor `/boot/config-7.2.7+rex-amd64`, adds the
+   driver's `config/usb4-gpu.fragment`, and runs `make bindeb-pkg`.
+3. Take `linux-image-7.3.0-rc5-strix-gpu-bosgame-pair4668b954_*.deb` from the
+   parent directory of the kernel tree.
+
+The kernel build is not reproducible bit for bit. Each build makes a new
+module signing key, so the signatures on the modules and the key inside
+`vmlinuz` differ. The build time stamp and the package revision also change.
+A new build therefore has a new SHA-256. To use it, put its release and
+SHA-256 in `pair/kernel-source.json` in a reviewed commit. Delete the
+build's `certs/signing_key.pem` after the build, so that nobody can sign more
+modules for that kernel.
+
+### The USB4 stream files
+
+A pair image installs exactly the files that shel's kernel route installs.
+Each one comes from a pinned source tarball and is checked by SHA-256:
+
+| File in the image | Source |
+| --- | --- |
+| `/etc/modprobe.d/usb4stream-dedicated.conf` | driver `tools/lab/usb4stream-dedicated.conf` |
+| `/etc/systemd/system/usb4stream-lab.service` (enabled) | driver `tools/lab/usb4stream-lab.service` |
+| `/usr/local/sbin/usb4stream-describe` | driver `tools/lab/usb4stream_describe.py` |
+| `/usr/local/sbin/setup-usb4stream-lab` | shel `537533da6` `scripts/pair/setup-usb4stream-lab` |
+| `/etc/udev/rules.d/70-strix-tbstream.rules` | the rule that shel's `ds41-pair` writes |
+
+shel's recipe writes the udev rule for the group of the user that builds.
+Here the group is `render`, the GPU group of the engine user `dbengine`. The
+engine's primary group, `dbjobs`, also holds `dbnode`, so it would open the
+stream nodes to the agent. The build checks that the rule text is in the
+pinned recipe. The image lists all these files, the engine unit and the
+supervisor drop-in with their SHA-256 in
+`/usr/share/darkbloom/pair-files.sha256`, and the Containerfile checks them.
+
+The pair image installs Debian's full `python3`, because these scripts are
+written for it. The build imports every module that the two scripts import.
+
+Every Node OS image blocks the `thunderbolt` module with
+`install thunderbolt /bin/false` in `nodeos/rootfs/etc/modprobe.d/90-darkbloom.conf`.
+`prepare` removes only that line from the pair image's staged copy. The
+repository file and every other image keep it. The FireWire block stays in
+all images.
+
+The command line of a pair image adds `ttm.pages_limit=30720000 kho=off`,
+shel's GPU memory settings. The limit is 30,720,000 pages of 4 KiB, about
+117 GiB of GTT. It is a ceiling, not a reservation.
+
+### The models image
 
 [`pair/deepseek41-models.json`](pair/deepseek41-models.json) lists the 150
-files of the pair set: 389,329,133,899 bytes (389.33 GB). Both boxes use the
-same set. `scripts/pair-models-manifest.py` writes the list from the mirrors'
+files of the pair set: 389,329,133,899 bytes (389.33 GB).
+`scripts/pair-models-manifest.py` writes the list from the mirrors'
 `SHA256SUMS` and file listings at the revisions that shel pins. It reads no
-model file. The list is the directory that shel's `ds41-pair fetch` makes:
-the selected files of each mirror, and `vocab/` copies of `aux/vocab/*.bin`.
+model file. The list is the directory that shel's `ds41-pair fetch` makes.
 
-`build.sh models-set` reads the manifest. It refuses an unsafe path, a
-duplicate path and a path that is also a directory. It checks that each file
-is a regular file with the listed size, reached without a symbolic link. It
-does this for all files before it hashes any file. Then it places each file
-in the stage and hashes the staged bytes. Other files in `MODELS_DIR` stay out
-of the image. In Node OS the files are in `/usr/share/darkbloom/models/deepseek41/`.
+`prepare` checks `MODELS_MANIFEST` and keeps a copy as
+`out/models-manifest.json`. Run `build.sh models-set` with `MODELS_DIR` set
+to the directory that holds the files. A pair image refuses `build.sh models`.
 
-The stage uses no new disk space when it can:
+`models-set` checks each path and that each file is a regular file with the
+listed size, reached without a symbolic link. It does this for all files
+before it hashes any file. Then it places each file in the stage and hashes
+the staged bytes. Other files in `MODELS_DIR` stay out of the image. The
+stage uses no new disk space when it can:
 
-- If `MODELS_DIR` and the build directory are on the same file system device,
-  the stage uses hard links. The source files must have mode 0644, because a
-  link shares the mode.
-- Otherwise the stage uses reflinks, as `cp --reflink` does. Btrfs makes
-  reflinks across subvolumes of the same file system.
-- A full copy needs `MODELS_ALLOW_COPY=1`. Without it, the step stops before
-  it copies.
+- If `MODELS_DIR` and the build directory are on the same file system, the
+  stage uses hard links. The source files must have mode 0644.
+- Otherwise the stage uses reflinks, as `cp --reflink` does.
+- A full copy needs `MODELS_ALLOW_COPY=1`.
 
-Before `mkfs.erofs`, the step checks the free space for the image and its
-verity tree. The image is not compressed.
+The stage also gets the exact manifest bytes as `models-set.json`. In Node OS
+the files are in `/usr/share/darkbloom/models/deepseek41/`, and the manifest
+is `/usr/share/darkbloom/models/models-set.json`. The verity root hash on the
+signed command line covers both. The SHA-256 of the manifest is the model
+identity: the lead's `agent.env` gives it as `DB_TEXT_MODEL_SHA256`. Nothing
+has to hash the 389 GB at run time to name the model.
 
-### Disk space for the models image
+The two roles use one models image. `mkfs.erofs` gets the options that
+`scripts/stage-models.py --mkfs-options` prints. They make the image bytes
+depend only on the staged names, sizes, modes and bytes:
 
-| Part | GB |
-| --- | ---: |
-| The model files in `MODELS_DIR` | 389.33 |
-| The stage (hard links or reflinks) | 0 |
-| `models.erofs`: the files, not compressed, plus a small metadata area | 389.33 |
-| `models.verity`: 1/127 of the image (SHA-256, 4 KiB blocks) | 3.07 |
-| Compression scratch | 0 |
-| **Total at the end of `models-set`** | **781.7** |
-| A full copy as the stage (`MODELS_ALLOW_COPY=1`) | +389.33 |
-| **Total with a full copy** | **1,171.1** |
+| Option | Effect |
+| --- | --- |
+| `--all-root` | Owner and group 0 |
+| `-T0` | Every time stamp, and the build time, is 0 |
+| `-Uclear` | The null file system UUID |
+| `-x-1` | No extended attributes |
+| `--hard-dereference` | Each path is its own inode, also where source files are hard links |
 
-The root image, its tar file and the Podman storage come on top. A box with
-1,012 GB free before the download has about 230 GB left after `models-set`.
-It cannot hold the full-copy case. A box with 1.2 TB free has about 418 GB
-left, or about 29 GB in the full-copy case. After the image is built and
-checked, you can delete the files in `MODELS_DIR`. That gives back 389 GB.
+`mkfs.erofs` sorts each directory by name. The same erofs-utils version
+therefore makes the same bytes; `out/models-set.json` records the version,
+the options and the root hash. The builder image installs erofs-utils from
+Debian trixie (1.8.6). Build the models image on one box and copy
+`models.erofs`, `models.verity` and `models.roothash` to the other work
+directory, or build it on both and compare the root hashes.
 
-The install path is not ready for a pair models image. `tools/halo-e2e`
-refuses a payload file larger than 100 GiB, and it copies each payload file
-into the bundle directory. That copy needs another 392 GB.
+### Install path
 
-### Link: what shel's own pair setup needs in the image
+`tools/halo-e2e` installs a pair bundle as any other bundle, with three
+changes:
 
-This is a list, not a build. Nothing in it is built in this branch. It comes
-after Phase 1 reproduces shel's numbers on the factory OS. The paths are in
-strix-halo-engine-lab at `697e0a929634`; `ds41-pair` is
-`scripts/pair/ds41-pair`.
+- The signed manifest may list a `models.erofs` up to 512 GiB. Every other
+  file keeps the 100 GiB limit.
+- The root controller places each accepted file once. Where the file system
+  supports reflinks (btrfs, XFS), the accepted file is a copy-on-write clone
+  of the staging file, which uses no new space. Otherwise it is one streamed
+  copy. Either way the controller reads the hash from the accepted file, so
+  a later write to the owner's staging file cannot change it.
+- `install.sh` hard-links the accepted files into
+  `/var/lib/darkbloom-text-nodeos/ID/` and checks their hashes there. It
+  falls back to a copy only across file systems.
 
-- **The USB4 stream driver.** shel's link is host USB4 streams through the
-  `thunderbolt_stream` module of
-  [strix-halo-usb4-driver](https://github.com/hyukudan/strix-halo-usb4-driver)
-  at `DRIVER_COMMIT` `4668b95451cddd613c1268a0c85eedf0c7ae2898`
-  (`ds41-pair` line 53). The series is a set of patches to `thunderbolt` and
-  a new `thunderbolt_stream`, for Linux `7.3-rc5` at
-  `72d3fcf802c45d00b300f25b848a93c3a2bd7c7e` (line 54;
-  `docs/pair-setup.md` lines 100-102). `ds41-pair driver` (lines 692-724)
-  builds `thunderbolt.ko`, `thunderbolt_stream.ko` and `thunderbolt_net.ko`
-  only if the running kernel is the series' version (lines 727-785). For any
-  other kernel, or with `CONFIG_USB4=y`, it builds a whole patched kernel
-  next to the current one (lines 788-834; `docs/pair-setup.md` lines
-  113-116). The image uses the vendor kernel `7.2.7+rex-amd64`, so this is the
-  route that applies. A `thunderbolt_stream` that the vendor kernel may carry
-  is not enough: shel wants the configfs attributes of the pinned series
-  (`ds41-pair` lines 636-639). An image build would compile the pinned tree in a
-  no-network stage like `shel-build`, from the running kernel's configuration
-  plus the driver's `config/usb4-gpu.fragment`, and put that kernel in the
-  UKI in place of the vendor kernel.
-- **Module signing.** `module.sig_enforce=1` and `lockdown=confidentiality`
-  stay. `ds41-pair` warns that Secure Boot refuses unsigned modules (lines
-  845-849). Modules for the vendor kernel need a key that the kernel
-  trusts: our own module key enrolled as a MOK, with a person at each box.
-  A whole kernel from the patched tree can sign its modules with the build's
-  own key; our boot key signs that kernel in the UKI, as today. Either way
-  this needs a security review before it is built.
-- **`thunderbolt_net` absent.** The stream driver needs every ring pair of a
-  controller, and `thunderbolt_net` takes one (`docs/pair-setup.md` lines
-  118-120). shel's route installs `strix-usb4.conf` with
-  `blacklist thunderbolt_net` (`ds41-pair` lines 767-769). `ds41-pair check`
-  warns when it is loaded (lines 493-494).
-- **The IOMMU.** shel's check fails on `amd_iommu=off` or `iommu=off`, warns
-  on `iommu=pt`, and wants each USB4 controller in a translated domain, `DMA`
-  or `DMA-FQ` (`ds41-pair` lines 466-484; `docs/pair-setup.md` lines 49-50
-  and 92). It reports `iommu_dma_protection` and warns when it is 0. Our
-  command line has `iommu.strict=1` and no `amd_iommu=off`. Strict mode gives
-  `DMA` domains, so the check should pass. Phase 3 reads it in Node OS.
-- **The udev rule.** `70-strix-tbstream.rules` makes `/dev/tbstream*` mode
-  0660 for the group that runs the engine (`ds41-pair` lines 764-766 and
-  814-816; installed by lines 837-842).
-- **The boot service.** `usb4stream-pair.service` (lines 770-775) is a
-  oneshot after `systemd-modules-load.service` that runs
-  `setup-usb4stream-lab` from the driver repository. It makes two streams per
-  cable and writes `/run/usb4stream-layout.json` (line 514). The route also
-  installs `usb4stream-describe` (lines 837-842). The whole-kernel route uses
-  the driver's `usb4stream-dedicated.conf` and `usb4stream-lab.service`
-  instead (lines 826-829). These driver files were not read for this list.
-- **`kho=off`** on the command line (lines 456-457 and 652-660). This branch
-  has it with the GPU memory limit.
-- **Two cables.** `ds41-pair check` expects two cables at Gen3 x2. One cable
-  works at about half the bandwidth (lines 495-503).
+The signed manifest, the size and SHA-256 checks and the regular-file and
+no-link rules stay the same. Place `models.erofs` and `models.verity` in the
+staging directory with `ln` (both are the owner's files on one file system);
+`cp --reflink=auto` also uses no space on btrfs.
+
+Disk use on one Halo that builds and installs a pair image, in GB:
+
+| Part | btrfs or XFS | ext4 |
+| --- | ---: | ---: |
+| Model files in `MODELS_DIR` | 389.33 | 389.33 |
+| Stage (hard links) | 0 | 0 |
+| `models.erofs` (not compressed) | 389.33 | 389.33 |
+| `models.verity` (1/127 of the image) | 3.07 | 3.07 |
+| Staging directory (`ln`) | 0 | 0 |
+| Accepted bundle (reflink or one copy) | 0 | 392.39 |
+| Installed files (hard links) | 0 | 0 |
+| **Total** | **781.7** | **1,174.1** |
+| Before this change | 1,174.1 | 1,958.9 |
+
+The root image, its tar file and the Podman storage come on top. After
+`models-set` you can delete the files in `MODELS_DIR` (389.33 GB). After the
+install you can delete the work directory and the staging directory; the
+installed files keep the data. A box with 1,012 GB free before the download
+fits the btrfs or XFS case with about 230 GB left. On ext4 it fits only if
+you delete `MODELS_DIR` before the install (784.8 GB at the peak).
+
+The controller reads the 392 GB once to hash it. `install.sh` reads it two
+more times, before and after the link.
 
 ### Not in this branch
 
-These wait for the security ruling:
+These wait for the encryption and attestation ruling:
 
-- Pairing, the binding between the two boxes, and peer attestation.
-- The secondary role.
-- Coordinator changes.
-- Statement and receipt version 2.
+- The binding between the two boxes, link protection and peer attestation.
+- Any network, address or firewall change for the pair.
+- Coordinator changes, and statement and receipt version 2.
 
 Also not here:
 
-- Everything in "Link" above.
-- The shel adapter in `dbnode`. A pair image still runs the llama.cpp engine.
-- OOM and unit changes.
-- Persistent crash evidence (pstore, decision D14).
-- The BIOS check for PCIe tunnelling over USB4 (decision D6).
-- The install path for a models image larger than 100 GiB.
+- The shel adapter in `dbnode`. The lead's `dbnode.service` still names the
+  llama.cpp engine; the adapter branch changes it.
+- A real readiness signal for rank 1 (see `PAIR_RANK1_READY_AFTER`).
+- A measured value for `PAIR_ENGINE_START_TIMEOUT`.
+- A pair image still contains `llama-server`, which nothing starts.
