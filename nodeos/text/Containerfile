@@ -1,5 +1,13 @@
 # Text-only sealed Node OS.
-ARG BASE=docker.io/library/debian:trixie
+# The base image by digest: Debian trixie, the 2026-11-23 build. The same
+# reference is in Containerfile.builder and the systemd patch scripts; the
+# package locks (packages/*.lock) are resolved against its dpkg status.
+ARG BASE=docker.io/library/debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
+
+# Every stage that installs Debian packages holds them to its lock file
+# (packages/<stage>.lock, scripts/apt-lock.sh): "pin" before the first
+# apt-get install, "check" after the last. build.sh prepare stages the locks
+# in build/packages and records them in build-inputs.json.
 
 # Optional GridLive display kiosk (DARKBLOOM_DISPLAY_ASSETS): the kiosk root
 # tree. A throwaway builder unpacks exactly the pinned packages listed in
@@ -16,6 +24,8 @@ ARG DISPLAY_PROOF=0
 # throwaway builder installs python3, not the minimal package. It never enters
 # the image.
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
+COPY build/packages/apt-lock.sh build/packages/kiosk-root.lock /var/lib/darkbloom-lock/
+RUN sh /var/lib/darkbloom-lock/apt-lock.sh pin /var/lib/darkbloom-lock/kiosk-root.lock
 RUN case "$DISPLAY_KIOSK" in \
       0) ;; \
       1) apt-get update && apt-get install -y --no-install-recommends ca-certificates python3 ;; \
@@ -32,7 +42,8 @@ RUN mkdir -m 0755 /out \
          && test -x /usr/sbin/getcap && test -z "$(getcap -r /out)" \
          && test -z "$(find /out -xdev \( -perm -4000 -o -perm -2000 \) -print -quit)" ;; \
       *) exit 1 ;; \
-    esac
+    esac \
+ && sh /var/lib/darkbloom-lock/apt-lock.sh check /var/lib/darkbloom-lock/kiosk-root.lock
 
 # The text engine: llama.cpp built from a pinned upstream source release
 # (llama-source.json; build.sh prepare checks the tarball's SHA-256 and the
@@ -53,6 +64,8 @@ ARG LLAMA_SOURCE_SHA256
 ARG LLAMA_BUILD_NUMBER
 ARG LLAMA_COMMIT
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
+COPY build/packages/apt-lock.sh build/packages/llama-build.lock /var/lib/darkbloom-lock/
+RUN sh /var/lib/darkbloom-lock/apt-lock.sh pin /var/lib/darkbloom-lock/llama-build.lock
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY build/apt/ /etc/apt/sources.list.d/
 COPY build/keyrings/ /usr/share/keyrings/
@@ -60,7 +73,8 @@ RUN test -n "$ROCM_VERSION" && test -n "$THEROCK_VERSION" \
  && apt-get update \
  && apt-get install -y --no-install-recommends cmake ninja-build g++ dpkg-dev \
       "therock-gfx1151=$THEROCK_VERSION" "amdrocm-core-sdk10.0-gfx1151=$ROCM_VERSION" \
- && apt-get clean && rm -rf /var/lib/apt/lists/*
+ && apt-get clean && rm -rf /var/lib/apt/lists/* \
+ && sh /var/lib/darkbloom-lock/apt-lock.sh check /var/lib/darkbloom-lock/llama-build.lock
 COPY build/llama/llama.cpp.tar.gz /llama/llama.cpp.tar.gz
 RUN --network=none test -n "$LLAMA_SOURCE_SHA256" && test -n "$LLAMA_BUILD_NUMBER" && test -n "$LLAMA_COMMIT" \
  && printf '%s  /llama/llama.cpp.tar.gz\n' "$LLAMA_SOURCE_SHA256" | sha256sum -c - \
@@ -103,6 +117,8 @@ ARG DISPLAY_PROOF=0
 # timer is masked by build/generated and stays disabled.
 ARG RETURN_TIMER=1
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
+COPY build/packages/apt-lock.sh build/packages/rootfs.lock /var/lib/darkbloom-lock/
+RUN sh /var/lib/darkbloom-lock/apt-lock.sh pin /var/lib/darkbloom-lock/rootfs.lock
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY build/apt/ /etc/apt/sources.list.d/
 COPY build/keyrings/ /usr/share/keyrings/
@@ -150,6 +166,11 @@ RUN case "$WIFI_MODE" in \
         && apt-get clean && rm -rf /var/lib/apt/lists/* ;; \
       *) exit 1 ;; \
     esac
+
+# The last apt-get install is above: every Debian package in the image is
+# its locked version. The lock and the apt pins do not stay in the image.
+RUN sh /var/lib/darkbloom-lock/apt-lock.sh check /var/lib/darkbloom-lock/rootfs.lock \
+ && rm -r /var/lib/darkbloom-lock /etc/apt/preferences.d/darkbloom-lock
 
 # Optional GridLive display kiosk (DARKBLOOM_DISPLAY_ASSETS). cage, cog and
 # their libraries live only in the kiosk root tree from the kiosk-root stage:

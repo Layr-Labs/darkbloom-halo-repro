@@ -390,7 +390,10 @@ bash nodeos/text/build.sh uki
 
 `ID` and the bundle sequence must be new and monotonic. The builder requires
 an explicit, reviewed device configuration and pins the factory kernel, the
-ROCm and microcode package versions and the llama.cpp source; do not transplant a prior image. Review `$NODEOS_TEXT_WORK/out/options`, the root and
+ROCm and microcode package versions and the llama.cpp source; do not
+transplant a prior image. Every Debian package of the image stages is held
+to its lock in `nodeos/text/packages/`; `build-inputs.json` records the locks
+as `apt_packages` and the base image digest as `base_image`. Review `$NODEOS_TEXT_WORK/out/options`, the root and
 model hashes, image contents, `build-inputs.json`, and the unsigned UKI
 sections before signing. The initrd checker must find the signed SHA-384
 module and narrow early loader. Debug, external journal export, and free-form

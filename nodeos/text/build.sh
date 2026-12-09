@@ -22,6 +22,9 @@ mkdir -p "$WORK" "$OUT"
 chmod 700 "$WORK"
 
 ensure_builder() {
+    # The tools image is tagged by its inputs, so a changed lock or base
+    # digest builds a new image instead of reusing a cached one.
+    BUILDER=localhost/darkbloom-nodeos-text-builder:$(cat "$PROFILE/Containerfile.builder" "$PROFILE/packages/tools.lock" "$PROFILE/scripts/apt-lock.sh" | sha256sum | cut -c1-16)
     podman image exists "$BUILDER" || podman build -q -t "$BUILDER" -f "$PROFILE/Containerfile.builder" "$PROFILE" >/dev/null
 }
 builder() { podman run --rm --network=none -v "$WORK:/work" -v "$PROJECT/nodeos:/src:ro" -w /work "$BUILDER" "$@"; }
@@ -126,6 +129,9 @@ PY
     if [[ -d /usr/lib/firmware/amd-ucode ]]; then cp -a /usr/lib/firmware/amd-ucode "$B/amd-ucode"; fi
     install -m 0755 "$AGENT" "$B/dbnode"
     install -m 0644 "$LLAMA_SOURCE" "$B/llama/llama.cpp.tar.gz"
+    # The Debian package locks of the image stages and their checker.
+    install -d -m 0755 "$B/packages"
+    install -m 0644 "$PROFILE/packages/rootfs.lock" "$PROFILE/packages/llama-build.lock" "$PROFILE/packages/kiosk-root.lock" "$PROFILE/scripts/apt-lock.sh" "$B/packages/"
     install -m 0644 "$CA_CERT" "$B/generated/usr/share/darkbloom/coordinator-ca.pem"
     install -m 0644 "$TEXT_WORKFLOW" "$B/generated/usr/share/darkbloom/text/workflow.json"
     python3 - "$B/generated/usr/share/darkbloom" <<'PY'
@@ -225,6 +231,7 @@ import json, pathlib, sys
 out, model, digest, model_id, llama_pin, rocm, kernel, return_after, microcode, firmware, systemd_core, systemd_package, systemd_executor, device_config, wifi_mode, display_kiosk, display_assets, display_proof = sys.argv[1:]
 pathlib.Path(out).write_text(json.dumps(dict(profile='text-uki',model_source=str(pathlib.Path(model).resolve()),model_sha256=digest,model_id=model_id,llama_source=json.loads(pathlib.Path(llama_pin).read_text()),rocm_version=rocm.split('|')[0],therock_version=rocm.split('|')[1],kernel=kernel,return_after=return_after,microcode_version=microcode,amdtee_firmware=json.loads(pathlib.Path(firmware).read_text()),systemd_core_sha256=systemd_core,systemd_package_version=systemd_package,systemd_executor_sha256=systemd_executor,device_config_sha256=device_config,wifi_mode=wifi_mode,display_kiosk=int(display_kiosk),display_assets=json.loads(pathlib.Path(display_assets).read_text()),**({'display_proof':1} if display_proof=='1' else {})),indent=2)+'\n')
 PY
+    python3 -I "$PROFILE/scripts/package-locks.py" record "$OUT/build-inputs.json" "$B/packages" "$PROFILE/Containerfile" "$ROCM_VERSION" "$THEROCK_VERSION" "$MICROCODE_VERSION" "$SYSTEMD_PACKAGE_VERSION" || die 'Package locks do not match the host'
     printf 'out/\nmodels-stage/\n*.log\n' >"$WORK/.containerignore"
     echo 'Text inputs staged privately; no Tailscale identity or external debug channel included'
     ;;
@@ -234,6 +241,7 @@ rootfs)
     THEROCK_VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["therock_version"])' "$OUT/build-inputs.json")
     read -r LLAMA_SOURCE_SHA256 LLAMA_BUILD_NUMBER LLAMA_COMMIT < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["llama_source"]; print(d["sha256"], d["build_number"], d["commit"])' "$OUT/build-inputs.json")
     [[ $(sha256sum "$WORK/build/llama/llama.cpp.tar.gz" | cut -d' ' -f1) == "$LLAMA_SOURCE_SHA256" ]] || die 'Staged llama.cpp source changed after prepare'
+    python3 -I "$PROFILE/scripts/package-locks.py" verify "$OUT/build-inputs.json" "$WORK/build/packages" || die 'Staged package locks changed after prepare'
     MICROCODE_VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["microcode_version"])' "$OUT/build-inputs.json")
     SYSTEMD_CORE_SHA256=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["systemd_core_sha256"])' "$OUT/build-inputs.json")
     SYSTEMD_EXECUTOR_SHA256=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["systemd_executor_sha256"])' "$OUT/build-inputs.json")
