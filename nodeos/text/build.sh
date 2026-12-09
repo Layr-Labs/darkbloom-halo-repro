@@ -88,8 +88,8 @@ prepare)
     # The engine is built from the pinned llama.cpp source (Containerfile,
     # llama-build stage) against the host's AMD ROCm version.
     LLAMA_PIN=$PROFILE/llama-source.json
-    LLAMA_SOURCE_SHA256=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$LLAMA_PIN")
-    [[ $(sha256sum "$LLAMA_SOURCE" | cut -d' ' -f1) == "$LLAMA_SOURCE_SHA256" ]] || die 'llama.cpp source differs from llama-source.json'
+    # The tarball's SHA-256, then the commit that its pax header records.
+    python3 -I "$PROFILE/scripts/check-llama-source.py" "$LLAMA_PIN" "$LLAMA_SOURCE" >/dev/null || die 'llama.cpp source check failed'
     ROCM_VERSION=$(dpkg-query -W -f='${Version}' amdrocm-core-sdk10.0-gfx1151)
     THEROCK_VERSION=$(dpkg-query -W -f='${Version}' therock-gfx1151)
     MICROCODE_VERSION=$(dpkg-query -W -f='${Version}' amd64-microcode)

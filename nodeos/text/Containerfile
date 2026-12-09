@@ -35,7 +35,8 @@ RUN mkdir -m 0755 /out \
     esac
 
 # The text engine: llama.cpp built from a pinned upstream source release
-# (llama-source.json; build.sh prepare checks the tarball's SHA-256) with HIP
+# (llama-source.json; build.sh prepare checks the tarball's SHA-256 and the
+# commit that the tarball records) with HIP
 # for the Halo GPU (gfx1151). The compiler and the ROCm SDK come from AMD's
 # repository: the same pinned ROCm metapackages (therock-gfx1151 and
 # amdrocm-core-sdk10.0-gfx1151, which also own /etc/ld.so.conf.d/rocm.conf and

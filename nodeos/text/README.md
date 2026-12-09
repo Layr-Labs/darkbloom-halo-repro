@@ -12,11 +12,14 @@ Required inputs:
   (`therock-gfx1151`, `amdrocm-core-sdk10.0-gfx1151`) and AMD microcode
   package. The systemd patch requires `257.13-1~deb13u1`.
 - The llama.cpp source tarball that [`llama-source.json`](llama-source.json)
-  names, as `LLAMA_SOURCE`. `prepare` checks its SHA-256. The Containerfile's
-  `llama-build` stage compiles it with HIP for gfx1151 against AMD's ROCm
-  development packages at the host's ROCm version, with no network during the
-  compile. The image gets only `llama-server` and the libraries it loads, and
-  no llama or ggml package.
+  names, as `LLAMA_SOURCE`. `prepare` checks its SHA-256 and then the commit
+  that its pax header records
+  ([`scripts/check-llama-source.py`](scripts/check-llama-source.py)), so the
+  commit that the build stamps into `llama-server` names the compiled source.
+  The Containerfile's `llama-build` stage compiles it with HIP for gfx1151
+  against AMD's ROCm development packages at the host's ROCm version, with no
+  network during the compile. The image gets only `llama-server` and the
+  libraries it loads, and no llama or ggml package.
 - Rootless Podman, Python 3, OpenSSL, curl and space for the selected model,
   root images and staging copies.
 - A generated per-device `device.json`, a private pairing-token file, the
