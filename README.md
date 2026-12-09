@@ -32,15 +32,15 @@ Measured EFI files from the demo's sealed boot:
 
 | EFI component | Bytes | MB (decimal) |
 | --- | ---: | ---: |
-| Signed UKI, including kernel and initramfs | 23,625,712 | 23.626 |
+| Signed UKI, including kernel and initramfs | 23,628,776 | 23.629 |
 | Factory shim | 1,036,152 | 1.036 |
 | MokManager enrollment utility | 873,904 | 0.874 |
-| **Total per installed demo version** | **25,535,768** | **25.536** |
+| **Total per installed demo version** | **25,538,832** | **25.539** |
 
 With **110 MB (110,000,000 bytes)** available for Darkbloom's boot files,
 this leaves approximately **84.46 MB**.
 The installer also requires a **16 MiB free-space margin**; the
-payload plus that margin needs approximately **42.31 MB**, within the budget.
+payload plus that margin needs approximately **42.32 MB**, within the budget.
 These figures cover one demo version in addition to the existing factory boot
 files. Retaining multiple versions consumes additional ESP space.
 
