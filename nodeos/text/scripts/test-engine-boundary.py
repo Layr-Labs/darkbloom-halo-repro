@@ -43,6 +43,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -162,9 +163,9 @@ class Server:
         else:
             subprocess.run(["podman", "rm", "--force", "--time=0", self.name], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
-        for name in os.listdir(self.dir):
-            os.unlink(os.path.join(self.dir, name))
-        os.rmdir(self.dir)
+        # llama-server writes into its HOME (the runtime directory in the
+        # image; this private directory here), for example .cache/.
+        shutil.rmtree(self.dir)
 
 
 def request(contract, prompt, max_tokens, extra=None):
