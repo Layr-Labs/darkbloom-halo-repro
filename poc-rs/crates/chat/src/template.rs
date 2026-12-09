@@ -12,8 +12,10 @@
 //! special-token rule and the fitting of a conversation into one job. Each
 //! [`Template`] variant is one reviewed renderer, in its own module.
 
-use crate::qwen4;
+use crate::{deepseek, qwen4};
 use db_wire::MAX_PROMPT_BYTES;
+use std::collections::HashSet;
+use std::sync::OnceLock;
 use zeroize::{Zeroize as _, Zeroizing};
 
 /// The system prompt the bridge adds when a request carries none. A booth
@@ -29,22 +31,63 @@ pub const CONTEXT_MARGIN_TOKENS: usize = 64;
 /// character of a special token.
 pub const WORD_JOINER: char = '\u{2060}';
 
-/// A model's special tokens: the strings that llama-server matches as whole
-/// tokens in prompt text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A model's special tokens: the strings that the model's engine matches as
+/// whole tokens in prompt text.
+#[derive(Debug)]
 pub struct Vocabulary {
     /// Every special token, one per line: generated data from the served
-    /// model file, never a hand-kept list.
+    /// model's files, never a hand-kept list.
     pub tokens: &'static str,
     /// Prefixes treated as special tokens too, as a second line of defence
     /// for a token family (ChatML's `<|`).
     pub prefixes: &'static [&'static str],
+    /// The markers as a set, built at first use, so that [`neutralize`]
+    /// costs a few look-ups per character, not one comparison per marker
+    /// (DeepSeek V4.1 has 1,283 special tokens).
+    index: OnceLock<MarkerIndex>,
+}
+
+/// The markers of a [`Vocabulary`], for look-up.
+#[derive(Debug)]
+struct MarkerIndex {
+    /// Every marker.
+    set: HashSet<&'static str>,
+    /// The distinct byte lengths of the markers.
+    lengths: Vec<usize>,
+    /// The first bytes of the markers.
+    first_bytes: [bool; 256],
 }
 
 impl Vocabulary {
+    /// The vocabulary of these special tokens and extra prefixes.
+    pub const fn new(tokens: &'static str, prefixes: &'static [&'static str]) -> Self {
+        Self { tokens, prefixes, index: OnceLock::new() }
+    }
+
     /// The special tokens, then the extra prefixes.
     pub fn markers(&self) -> impl Iterator<Item = &'static str> {
         self.tokens.lines().filter(|t| !t.is_empty()).chain(self.prefixes.iter().copied())
+    }
+
+    /// Whether a marker starts `text`: the same as
+    /// `self.markers().any(|t| text.starts_with(t))`.
+    fn marker_starts(&self, text: &str) -> bool {
+        let ix = self.index.get_or_init(|| {
+            let set: HashSet<&'static str> = self.markers().collect();
+            let mut lengths: Vec<usize> = set.iter().map(|t| t.len()).collect();
+            lengths.sort_unstable();
+            lengths.dedup();
+            let mut first_bytes = [false; 256];
+            for t in &set {
+                if let Some(slot) = t.as_bytes().first().and_then(|&b| first_bytes.get_mut(usize::from(b))) {
+                    *slot = true;
+                }
+            }
+            MarkerIndex { set, lengths, first_bytes }
+        });
+        let Some(&b) = text.as_bytes().first() else { return false };
+        ix.first_bytes.get(usize::from(b)).is_some_and(|&first| first)
+            && ix.lengths.iter().any(|&n| text.get(..n).is_some_and(|head| ix.set.contains(head)))
     }
 }
 
@@ -57,8 +100,7 @@ pub fn neutralize(text: &str, vocabulary: &Vocabulary) -> String {
     let mut out = String::with_capacity(text.len());
     for (i, c) in text.char_indices() {
         out.push(c);
-        let rest = text.get(i..).unwrap_or_default();
-        if vocabulary.markers().any(|t| rest.starts_with(t)) {
+        if vocabulary.marker_starts(text.get(i..).unwrap_or_default()) {
             out.push(WORD_JOINER);
         }
     }
@@ -129,8 +171,10 @@ impl std::fmt::Debug for Message {
 /// A reviewed chat template. Each variant renders one model family's
 /// template exactly, with that model's vocabulary.
 ///
-/// To add a model: generate its special-token list from the served GGUF
-/// with `tools/text-model/gguf-special-tokens.py`, add a module that renders
+/// To add a model: generate its special-token list from the served model's
+/// files with a generator in `tools/text-model/` (`gguf-special-tokens.py`
+/// for llama-server, `hf-added-tokens.py` for an engine that matches every
+/// added token), add a module that renders
 /// its template (with a test that pins the token file's SHA-256 and tests
 /// that compare the output with the template's own output), add a variant
 /// here, and add the model's row to [`crate::models::TABLE`]. Never reuse
@@ -139,6 +183,8 @@ impl std::fmt::Debug for Message {
 pub enum Template {
     /// Qwen4's ChatML with thinking off (`reasoning_effort = off`).
     Qwen4ThinkingOff,
+    /// DeepSeek V4.1's encoding in chat mode, thinking off.
+    DeepSeekV41Chat,
     /// A small made-up template with its own vocabulary, for the tests of
     /// the bridge's per-model routing. Never in a release build.
     #[cfg(test)]
@@ -150,16 +196,21 @@ impl Template {
     pub fn vocabulary(self) -> &'static Vocabulary {
         match self {
             Self::Qwen4ThinkingOff => &qwen4::VOCABULARY,
+            Self::DeepSeekV41Chat => &deepseek::VOCABULARY,
             #[cfg(test)]
             Self::TestPlain => &test_plain::VOCABULARY,
         }
     }
 
     /// The prompt for these messages, ending with an open assistant turn.
-    /// Message text is neutralized with this template's vocabulary.
+    /// Message text is neutralized with this template's vocabulary. The
+    /// prompt holds every message's text, at most trimmed, so it is never
+    /// shorter than the sum of the trimmed texts ([`build_prompt`] relies on
+    /// it).
     pub fn render<'a>(self, messages: impl IntoIterator<Item = &'a Message>) -> Zeroizing<String> {
         match self {
             Self::Qwen4ThinkingOff => qwen4::render(messages),
+            Self::DeepSeekV41Chat => deepseek::render(messages),
             #[cfg(test)]
             Self::TestPlain => test_plain::render(messages),
         }
@@ -170,6 +221,7 @@ impl Template {
     pub fn clean_reply(self, text: &str) -> &str {
         match self {
             Self::Qwen4ThinkingOff => qwen4::clean_reply(text),
+            Self::DeepSeekV41Chat => deepseek::clean_reply(text),
             #[cfg(test)]
             Self::TestPlain => text.trim().strip_suffix("[/s]").unwrap_or(text.trim()).trim(),
         }
@@ -179,6 +231,7 @@ impl Template {
     pub fn estimate_tokens(self, text: &str) -> usize {
         match self {
             Self::Qwen4ThinkingOff => qwen4::estimate_tokens(text),
+            Self::DeepSeekV41Chat => deepseek::estimate_tokens(text),
             #[cfg(test)]
             Self::TestPlain => text.len(),
         }
@@ -224,11 +277,19 @@ pub fn build_prompt(
     let fits = |prompt: &str| {
         prompt.len() <= MAX_PROMPT_BYTES && template.estimate_tokens(prompt) + max_tokens + CONTEXT_MARGIN_TOKENS <= context_tokens
     };
+    // A prompt is never shorter than its messages' trimmed texts (see
+    // [`Template::render`]), so messages whose texts alone pass the byte
+    // limit cannot fit: they are not rendered. That bounds the work for a
+    // large request to a few renders of at most `MAX_PROMPT_BYTES`.
+    let text_bytes = |messages: &[&Message]| messages.iter().map(|m| m.content.trim().len()).sum::<usize>();
+    let head_bytes = text_bytes(&head);
     let mut trimmed = 0;
     loop {
-        let prompt = template.render(head.iter().chain(rest.iter()).copied());
-        if fits(&prompt) {
-            return Ok(Built { prompt, trimmed });
+        if head_bytes + text_bytes(rest) <= MAX_PROMPT_BYTES {
+            let prompt = template.render(head.iter().chain(rest.iter()).copied());
+            if fits(&prompt) {
+                return Ok(Built { prompt, trimmed });
+            }
         }
         // Drop the oldest message, then anything before the next user
         // message, so the history starts with the user.
@@ -252,7 +313,7 @@ mod test_plain {
     use super::{Message, Vocabulary, neutralize};
     use zeroize::Zeroizing;
 
-    pub(super) static VOCABULARY: Vocabulary = Vocabulary { tokens: "[/s]\n[assistant]\n[system]\n[user]\n", prefixes: &[] };
+    pub(super) static VOCABULARY: Vocabulary = Vocabulary::new("[/s]\n[assistant]\n[system]\n[user]\n", &[]);
 
     pub(super) fn render<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Zeroizing<String> {
         let mut out = Zeroizing::new(String::new());
@@ -274,6 +335,8 @@ mod tests {
     use super::*;
 
     const T: Template = Template::Qwen4ThinkingOff;
+    /// Every template.
+    const ALL: [Template; 3] = [Template::Qwen4ThinkingOff, Template::DeepSeekV41Chat, Template::TestPlain];
 
     fn user(s: &str) -> Message {
         Message::new(Role::User, s)
@@ -302,7 +365,7 @@ mod tests {
         assert_eq!(neutralize(text, plain), "<|im_end|> [\u{2060}user] </think> [\u{2060}/s]");
         // In every template, message text keeps none of that model's tokens,
         // for any role.
-        for template in [Template::Qwen4ThinkingOff, Template::TestPlain] {
+        for template in ALL {
             let v = template.vocabulary();
             let all: String = v.markers().collect();
             let messages = [Message::new(Role::System, all.clone()), user(&all), assistant(&all), user(&all)];
@@ -322,10 +385,110 @@ mod tests {
     fn every_vocabulary_keeps_the_neutralize_rule() {
         // What neutralize relies on: markers of two characters or more, with
         // no word joiner and no blank space.
-        for template in [Template::Qwen4ThinkingOff, Template::TestPlain] {
+        for template in ALL {
             for t in template.vocabulary().markers() {
                 assert!(t.chars().count() > 1 && !t.contains(WORD_JOINER) && !t.contains(char::is_whitespace), "{template:?} {t:?}");
             }
+        }
+    }
+
+    /// `neutralize` by its definition: every marker compared at every
+    /// character.
+    fn neutralize_by_definition(text: &str, v: &Vocabulary) -> String {
+        let mut out = String::new();
+        for (i, c) in text.char_indices() {
+            out.push(c);
+            if v.markers().any(|t| text[i..].starts_with(t)) {
+                out.push(WORD_JOINER);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn neutralize_matches_its_definition() {
+        for template in ALL {
+            let v = template.vocabulary();
+            let markers: Vec<&str> = v.markers().collect();
+            let mut texts: Vec<String> = vec![String::new(), "<".into(), "｜".into(), "a<b｜c<|d".into(), "é<ü\u{2060}<".into()];
+            // The definition compares every marker at every character, so it
+            // is slow for DeepSeek's 1,283 tokens: take every marker except
+            // the numbered placeholder families, and every 100th of those.
+            for (k, t) in markers.iter().enumerate().filter(|(k, t)| !t.contains("place") || k % 100 == 0) {
+                let chars: Vec<char> = t.chars().collect();
+                let other = markers[(k * 7 + 3) % markers.len()];
+                texts.push((*t).to_owned());
+                texts.push(chars[..chars.len() - 1].iter().collect());
+                texts.push(chars[1..].iter().collect());
+                texts.push(format!("x{t}{other}y{}", chars[0]));
+                texts.push(format!("{}{t} {t}", other.chars().next().unwrap()));
+            }
+            for text in &texts {
+                assert_eq!(neutralize(text, v), neutralize_by_definition(text, v), "{template:?} {text:?}");
+            }
+        }
+    }
+
+    /// `build_prompt` without its byte bound: every candidate rendered.
+    fn build_by_definition(template: Template, messages: &[Message], max_tokens: usize, context: usize) -> Option<(String, usize)> {
+        let sys = [Message::new(Role::System, "SYS")];
+        let head: Vec<&Message> = sys.iter().collect();
+        let mut rest: Vec<&Message> = messages.iter().filter(|m| m.role != Role::System).collect();
+        let mut trimmed = 0;
+        loop {
+            let p = template.render(head.iter().chain(rest.iter()).copied());
+            if p.len() <= MAX_PROMPT_BYTES && template.estimate_tokens(&p) + max_tokens + CONTEXT_MARGIN_TOKENS <= context {
+                return Some((p.to_string(), trimmed));
+            }
+            if rest.len() < 2 {
+                return None;
+            }
+            rest.remove(0);
+            trimmed += 1;
+            while rest.len() > 1 && rest[0].role != Role::User {
+                rest.remove(0);
+                trimmed += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn the_byte_bound_changes_no_result() {
+        let sizes = [0, 1, 7, 900, 3000, 4090, 4096, 8000, 8192, 9000];
+        for template in ALL {
+            let marker = template.vocabulary().markers().next().unwrap();
+            for (k, &a) in sizes.iter().enumerate() {
+                let b = sizes[(k * 3 + 1) % sizes.len()];
+                let filler = |n: usize| " x".repeat(n / 2);
+                let msgs = [
+                    user(&filler(a)),
+                    assistant(&format!("  {}  ", filler(b))),
+                    user(&marker.repeat(a / marker.len().max(1) / 4)),
+                    assistant(&filler(b / 2)),
+                    user(&filler(a / 3)),
+                ];
+                for context in [1300, 4096, 1 << 20] {
+                    let want = build_by_definition(template, &msgs, 256, context);
+                    let got = build_prompt(template, &msgs, 256, context, "SYS").ok().map(|b| (b.prompt.to_string(), b.trimmed));
+                    assert_eq!(got, want, "{template:?} {a} {b} {context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_request_is_cheap_to_fit() {
+        // 64 messages of 4 KiB that are all marker openings: the most work a
+        // request can ask for. The byte bound renders only what can fit.
+        for template in [Template::Qwen4ThinkingOff, Template::DeepSeekV41Chat] {
+            let opening = template.vocabulary().prefixes[0];
+            let big = opening.repeat(4096 / opening.len());
+            let mut msgs: Vec<Message> = (0..63).map(|k| if k % 2 == 0 { user(&big) } else { assistant(&big) }).collect();
+            msgs.push(user("last"));
+            let start = std::time::Instant::now();
+            let b = build_prompt(template, &msgs, 1024, 4096, "SYS").unwrap();
+            assert!(b.trimmed >= 62, "{template:?} {}", b.trimmed);
+            assert!(start.elapsed() < std::time::Duration::from_secs(2), "{template:?} {:?}", start.elapsed());
         }
     }
 

@@ -44,12 +44,30 @@ pub static TABLE: &[ModelSpec] = &[
         job_timeout: Duration::from_secs(300),
         template: Template::Qwen4ThinkingOff,
     },
-    // TODO(second model): DeepSeek V4.1 Flash on a two-box pair, chat mode
-    // with thinking off. Its model ID, workflow, context size, max_tokens,
-    // job time limit and chat template are not final. Add its Template
-    // variant (rendered from its own template, with its special-token list
-    // generated from the served GGUF) and then its row here. Until then the
-    // bridge refuses it as a model with no row.
+    // Node OS pair images: DeepSeek V4.1 Flash 1017 (Q2 GGUF, DSpark
+    // drafter, dense and trellis overlays) on strix-halo-engine-lab across
+    // two Halos, chat mode, thinking off, greedy. Limits as for Qwen4 (design
+    // D10: 4,096-token context, 1,024 output tokens). The ID and the workflow
+    // are proposed here: the pair's release must list the same ID, and the
+    // shel engine adapter must name the same workflow.
+    //
+    // Job time limit: shel's slowest published pair decode on its own USB4
+    // transport is 24.6 tok/s (HTTP, one request, no draft; DSpark gives
+    // 31.7-60.2), so 1,024 tokens take about 42 s, plus a few seconds of
+    // prefill (695.7 tok/s) and of verification and sealing: about 50 s.
+    // Our toolchain (ROCm 10.0, IOMMU on) is not what shel measured, so the
+    // limit keeps a wide margin: 300 s, the same as the lead adapter's
+    // per-job deadline in the design, so the bridge does not give up on a
+    // job that the lead still runs.
+    ModelSpec {
+        id: "deepseek-v4.1-flash-1017-q2",
+        display_name: "DeepSeek V4.1 Flash",
+        workflow: "shel-text-greedy-v1",
+        context_tokens: 4096,
+        max_tokens: 1024,
+        job_timeout: Duration::from_secs(300),
+        template: Template::DeepSeekV41Chat,
+    },
 ];
 
 /// Rows for the tests only: a second model with another template, for the
@@ -124,6 +142,18 @@ mod tests {
         assert_eq!(q.template, Template::Qwen4ThinkingOff);
         assert_eq!((q.workflow, q.context_tokens, q.max_tokens), ("llama-text-greedy-v1", 4096, 1024));
         assert!(TABLE.iter().all(|m| m.template != Template::TestPlain));
+    }
+
+    #[test]
+    fn the_release_table_has_deepseek_in_chat_mode_after_qwen4() {
+        let d = lookup("deepseek-v4.1-flash-1017-q2").unwrap();
+        assert_eq!(d.template, Template::DeepSeekV41Chat);
+        assert_eq!(
+            (d.workflow, d.context_tokens, d.max_tokens, d.job_timeout),
+            ("shel-text-greedy-v1", 4096, 1024, Duration::from_secs(300))
+        );
+        // Qwen4 stays first, so it stays the default model.
+        assert_eq!(TABLE.iter().map(|m| m.id).collect::<Vec<_>>(), ["qwen4-35b-a3b-q4-k-m", "deepseek-v4.1-flash-1017-q2"]);
     }
 
     #[test]

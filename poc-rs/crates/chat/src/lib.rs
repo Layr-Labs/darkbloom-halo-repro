@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub mod api;
+pub mod deepseek;
 pub mod grid;
 pub mod http;
 pub mod models;

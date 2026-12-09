@@ -38,7 +38,7 @@ const SPECIAL_TOKENS: &str = include_str!("qwen4-special-tokens.txt");
 
 /// Qwen4's special tokens, and `<|`, so any ChatML-style marker is broken
 /// as well.
-pub(crate) static VOCABULARY: Vocabulary = Vocabulary { tokens: SPECIAL_TOKENS, prefixes: &["<|"] };
+pub(crate) static VOCABULARY: Vocabulary = Vocabulary::new(SPECIAL_TOKENS, &["<|"]);
 
 /// The ChatML prompt for these messages with thinking off, ending with an
 /// open assistant turn. As the template does, an assistant turn starts with

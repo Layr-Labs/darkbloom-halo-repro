@@ -229,15 +229,21 @@ Text jobs accept only the `attested` and `attested+encrypted-memory` tiers.
 
 The bridge serves the models of a fixed, reviewed table, `crates/chat/src/models.rs`. Each row has the model ID, the
 name the app shows, the approved workflow, the engine's context size, the largest `max_tokens`, the default job time
-limit and the model's chat template. The table has one row today:
+limit and the model's chat template:
 
 | Model ID | Name | Workflow | Context | `max_tokens` | Job time limit | Template |
 | --- | --- | --- | --- | --- | --- | --- |
 | `qwen4-35b-a3b-q4-k-m` | Qwen4 35B A3B | `llama-text-greedy-v1` | 4096 | 1024 | 300 s | Qwen4 ChatML, thinking off |
+| `deepseek-v4.1-flash-1017-q2` | DeepSeek V4.1 Flash | `shel-text-greedy-v1` | 4096 | 1024 | 300 s | DeepSeek V4.1 encoding, chat mode (thinking off) |
+
+The DeepSeek row is for the two-Halo pair that runs strix-halo-engine-lab. No release serves it yet. Its model ID and
+workflow are proposals: the pair's release must list the same model ID, and the pair's engine adapter must name the
+same workflow. Without `-model`, the bridge serves both rows, and the app shows DeepSeek as offline until a pair
+provider lists it.
 
 To add a model, add its template to `crates/chat/src/template.rs` (one `Template` variant, rendered in its own module
-with its own special-token list from `tools/text-model/gguf-special-tokens.py`), then its row to the table. A model
-never uses another model's template.
+with its own special-token list from a generator in `tools/text-model/`), then its row to the table. A model never
+uses another model's template.
 
 ### API
 
@@ -262,9 +268,22 @@ puts a word joiner (U+2060) after each `<` that starts `<|` or a special token o
 `</think>` or `<tool_call>`. So a visitor cannot open or close a turn or a thinking block. The token list is
 `crates/chat/src/qwen4-special-tokens.txt`, the output of `tools/text-model/gguf-special-tokens.py` for the served
 GGUF. When a request has no system message, the bridge adds its own. From the reply, the bridge removes end-of-turn
-tokens at the end, and a thinking block or a stray `</think>` at the start. The bridge
+tokens at the end, and a thinking block or a stray `</think>` at the start.
+
+For DeepSeek V4.1, the prompt is what DeepSeek's reference encoder (`encoding/encoding.py` in the model repository)
+renders with `thinking_mode="chat"`: `<｜begin▁of▁sentence｜>`, each system message after `<｜System｜>`, each user
+turn after `<｜User｜>`, then `<｜Assistant｜></think>` to open a reply with thinking closed. An earlier reply is its
+text, not trimmed, then `<｜end▁of▁sentence｜>`. As in the encoder, user messages that follow each other become one
+turn, joined by a blank line. The tests compare the prompt with the encoder's own test output and with cases that the
+pinned encoder rendered (`crates/chat/src/testdata/deepseek-v4.1/`). The token list is
+`crates/chat/src/deepseek-v4.1-special-tokens.txt`: all 1,283 added tokens of the model's `tokenizer.json`, the
+output of `tools/text-model/hf-added-tokens.py`. The served GGUF types only 1,229 of them as special, but the engine
+matches all of them, special or not. The bridge also breaks `<｜` and `<|`.
+
+The bridge
 drops the oldest messages until the prompt fits. The prompt must be at most 8 KiB. Its estimated tokens plus
-`max_tokens` plus 64 must fit the model's context size. For Qwen4 the estimate is one token per 3 bytes.
+`max_tokens` plus 64 must fit the model's context size. For Qwen4 and DeepSeek the estimate is one token per 3
+bytes.
 
 The bridge refuses a request before any job starts when:
 
