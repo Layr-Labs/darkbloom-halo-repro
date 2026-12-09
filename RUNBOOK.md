@@ -307,14 +307,27 @@ esac
 For the Wi-Fi wizard, leave `WIFI_PROFILE` unset throughout the build. For the
 direct shim path, keep the exported keyfile in the private Halo directory.
 
+The image's text engine is llama.cpp built from source. Fetch the release
+tarball that `nodeos/text/llama-source.json` names first: the model merge
+below uses a tool built from it. The check compares the tarball's SHA-256
+with the pin, then the commit that the tarball's header records, and prints
+the commit. `prepare` runs the same check.
+
+```bash
+export LLAMA_SOURCE="$PRIVATE_HALO_STAGE/llama.cpp-v1.1.1.tar.gz"
+curl --fail --location --output "$LLAMA_SOURCE" \
+  "$(python3 -c 'import json; print(json.load(open("nodeos/text/llama-source.json"))["url"])')"
+python3 -I nodeos/text/scripts/check-llama-source.py nodeos/text/llama-source.json "$LLAMA_SOURCE"
+```
+
 For the recorded model, obtain the public
 [ggml-org Qwen4-35B-A3B GGUF revision](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11)
 (Q4_K_M, three split files) on the Halo as an ordinary user; no weights are
 bundled here. Review the model's terms. Check each split against its Hugging
 Face SHA-256, merge the splits into the one `model.gguf` that the image pins,
-and check the merged file before `prepare`. Fetch and check the llama.cpp
-source tarball first (the next block) and build `llama-gguf-split` from it on
-the host: unpack it, then `cmake -S . -B build -DGGML_NATIVE=OFF` and
+and check the merged file before `prepare`. `llama-gguf-split` comes from the
+checked llama.cpp source above, built on the host: unpack the tarball, then
+`cmake -S . -B build -DGGML_NATIVE=OFF` and
 `cmake --build build --target llama-gguf-split`. The merge copies tensors and
 does not use the GPU.
 
@@ -339,18 +352,6 @@ printf '%s  %s\n' "$TEXT_MODEL_SHA256" "$PRIVATE_HALO_MODEL/model.gguf" | sha256
 The merged file is 32,897,838,240 bytes. If a `curl` try stops part way, run it
 again: `--continue-at -` resumes from the bytes on disk. Do not use `--retry`
 with `--continue-at`; a retried transfer starts again from byte 0.
-
-The image's text engine is llama.cpp built from source. Fetch the release
-tarball that `nodeos/text/llama-source.json` names and check it:
-
-```bash
-export LLAMA_SOURCE="$PRIVATE_HALO_STAGE/llama.cpp-v1.1.1.tar.gz"
-curl --fail --location --output "$LLAMA_SOURCE" \
-  "$(python3 -c 'import json; print(json.load(open("nodeos/text/llama-source.json"))["url"])')"
-printf '%s  %s\n' \
-  "$(python3 -c 'import json; print(json.load(open("nodeos/text/llama-source.json"))["sha256"])')" \
-  "$LLAMA_SOURCE" | sha256sum --check
-```
 
 On the Halo, the text builder computes the model hash, pins installed package
 versions, builds the root and model verity trees, and constructs the unsigned
@@ -395,7 +396,10 @@ bash nodeos/text/build.sh uki
 
 `ID` and the bundle sequence must be new and monotonic. The builder requires
 an explicit, reviewed device configuration and pins the factory kernel, the
-ROCm and microcode package versions and the llama.cpp source; do not transplant a prior image. Review `$NODEOS_TEXT_WORK/out/options`, the root and
+ROCm and microcode package versions and the llama.cpp source; do not
+transplant a prior image. Every Debian package of the image stages is held
+to its lock in `nodeos/text/packages/`; `build-inputs.json` records the locks
+as `apt_packages` and the base image digest as `base_image`. Review `$NODEOS_TEXT_WORK/out/options`, the root and
 model hashes, image contents, `build-inputs.json`, and the unsigned UKI
 sections before signing. The initrd checker must find the signed SHA-384
 module and narrow early loader. Debug, external journal export, and free-form
