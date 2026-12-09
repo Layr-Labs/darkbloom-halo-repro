@@ -19,6 +19,7 @@
 
 pub mod api;
 pub mod deepseek;
+pub mod gemma4;
 pub mod grid;
 pub mod http;
 pub mod models;

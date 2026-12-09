@@ -4,8 +4,9 @@ USER_DEFINED (4) or UNKNOWN (2). These are the types that llama.cpp's tokenizer 
 text (llama-vocab.cpp, cache_special_tokens). Tokens of type UNUSED (5), such as padding tokens, are not matched
 and are not printed.
 
-The output is the data file poc-rs/crates/chat/src/qwen4-special-tokens.txt, from which the chat bridge
-neutralizes message text. A summary (architecture, tokenizer, counts by type) goes to standard error.
+The output is the data file of a model that llama-server serves, such as
+poc-rs/crates/chat/src/qwen4-special-tokens.txt or gemma4-special-tokens.txt, from which the chat bridge neutralizes
+message text. A summary (architecture, tokenizer, counts by type) goes to standard error.
 
 Usage: python3 -I gguf-special-tokens.py FILE.gguf > qwen4-special-tokens.txt
 For a split GGUF, give the first split: it holds the vocabulary."""

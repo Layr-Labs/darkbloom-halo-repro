@@ -1,0 +1,331 @@
+{
+ "source": "Rendered by the chat template of ggml-org/gemma-4-26B-A4B-it-GGUF revision 1ca99aae748b4b01f609fa51eb23682ee5f00b85, gemma-4-26B-A4B-it-Q4_0.gguf (tokenizer.chat_template, \"Google Gemma 4 Canonical Chat Template\", published 2026-07-09; Apache-2.0), with jinja2 3.1.6 ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True), add_generation_prompt=True, enable_thinking=False. \"prompt\" is the output without the leading <bos>, which llama-server adds itself.",
+ "template": {
+  "sha256": "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4",
+  "enable_thinking": false
+ },
+ "cases": [
+  {
+   "name": "one_turn",
+   "messages": [
+    {
+     "role": "system",
+     "content": "SYS"
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "prompt": "<|turn>system\nSYS<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "two_turns",
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "U1"
+    },
+    {
+     "role": "assistant",
+     "content": "A1"
+    },
+    {
+     "role": "user",
+     "content": "U2"
+    }
+   ],
+   "prompt": "<|turn>system\nS<turn|>\n<|turn>user\nU1<turn|>\n<|turn>model\nA1<turn|>\n<|turn>user\nU2<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "no_system",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "prompt": "<|turn>user\nHi<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "no_system_two_turns",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ],
+   "prompt": "<|turn>user\na<turn|>\n<|turn>model\nb<turn|>\n<|turn>user\nc<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "two_system_messages",
+   "messages": [
+    {
+     "role": "system",
+     "content": "A"
+    },
+    {
+     "role": "system",
+     "content": "B"
+    },
+    {
+     "role": "user",
+     "content": "Q"
+    }
+   ],
+   "prompt": "<|turn>system\nA<turn|>\n<|turn>system\nB<turn|>\n<|turn>user\nQ<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "a_later_system_message",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "system",
+     "content": "b"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ],
+   "prompt": "<|turn>user\na<turn|>\n<|turn>system\nb<turn|>\n<|turn>user\nc<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "every_text_is_trimmed",
+   "messages": [
+    {
+     "role": "system",
+     "content": "  S \n"
+    },
+    {
+     "role": "user",
+     "content": " Hi \n"
+    },
+    {
+     "role": "assistant",
+     "content": "\n  Yo.\n\n"
+    },
+    {
+     "role": "user",
+     "content": "\tQ  "
+    }
+   ],
+   "prompt": "<|turn>system\nS<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\nYo.<turn|>\n<|turn>user\nQ<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "python_blank_space",
+   "messages": [
+    {
+     "role": "system",
+     "content": "\u001fS\u001c"
+    },
+    {
+     "role": "user",
+     "content": "　x \u001d"
+    },
+    {
+     "role": "assistant",
+     "content": "\u001ey "
+    },
+    {
+     "role": "user",
+     "content": "​z​"
+    }
+   ],
+   "prompt": "<|turn>system\nS<turn|>\n<|turn>user\nx<turn|>\n<|turn>model\ny<turn|>\n<|turn>user\n​z​<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "empty_texts",
+   "messages": [
+    {
+     "role": "system",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": ""
+    },
+    {
+     "role": "assistant",
+     "content": " \n"
+    },
+    {
+     "role": "user",
+     "content": ""
+    }
+   ],
+   "prompt": "<|turn>system\n<turn|>\n<|turn>user\n<turn|>\n<|turn>model\n<turn|>\n<|turn>user\n<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "a_leading_thought_block_is_stripped",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "<|channel>thought\nplan\n<channel|>Answer."
+    },
+    {
+     "role": "user",
+     "content": "b"
+    }
+   ],
+   "prompt": "<|turn>user\na<turn|>\n<|turn>model\nAnswer.<turn|>\n<|turn>user\nb<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "blocks_anywhere_and_a_stray_end_are_stripped",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": " one <|channel>x<channel|> two<channel|>three <|channel>y<|channel>z<channel|>four "
+    },
+    {
+     "role": "user",
+     "content": "b"
+    }
+   ],
+   "prompt": "<|turn>user\na<turn|>\n<|turn>model\none  twothree four<turn|>\n<|turn>user\nb<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "an_unclosed_block_is_dropped_from_an_earlier_reply",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "Answer. <|channel>unfinished"
+    },
+    {
+     "role": "user",
+     "content": "b"
+    }
+   ],
+   "prompt": "<|turn>user\na<turn|>\n<|turn>model\nAnswer.<turn|>\n<|turn>user\nb<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "a_reply_of_only_thinking",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "<|channel>thought\nall\n<channel|>\n"
+    },
+    {
+     "role": "user",
+     "content": "b"
+    }
+   ],
+   "prompt": "<|turn>user\na<turn|>\n<|turn>model\n<turn|>\n<|turn>user\nb<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "consecutive_assistant_messages_are_one_turn",
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": " b "
+    },
+    {
+     "role": "assistant",
+     "content": "<|channel>t<channel|> c"
+    },
+    {
+     "role": "assistant",
+     "content": "d"
+    },
+    {
+     "role": "user",
+     "content": "e"
+    }
+   ],
+   "prompt": "<|turn>system\nS<turn|>\n<|turn>user\na<turn|>\n<|turn>model\nbcd<turn|>\n<|turn>user\ne<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "consecutive_user_messages_are_separate_turns",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "user",
+     "content": "b"
+    }
+   ],
+   "prompt": "<|turn>user\na<turn|>\n<|turn>user\nb<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "a_reply_first",
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "assistant",
+     "content": "a"
+    },
+    {
+     "role": "user",
+     "content": "b"
+    }
+   ],
+   "prompt": "<|turn>system\nS<turn|>\n<|turn>model\na<turn|>\n<|turn>user\nb<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  },
+  {
+   "name": "markdown_and_code",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Use Markdown."
+    },
+    {
+     "role": "user",
+     "content": "Show a loop in Rust.\n"
+    },
+    {
+     "role": "assistant",
+     "content": "Here:\n\n```rust\nfor i in 0..3 {\n    println!(\"{i}\");\n}\n```\n"
+    },
+    {
+     "role": "user",
+     "content": "And in C: `for (;;) {}`? <div>a < b</div>"
+    }
+   ],
+   "prompt": "<|turn>system\nUse Markdown.<turn|>\n<|turn>user\nShow a loop in Rust.<turn|>\n<|turn>model\nHere:\n\n```rust\nfor i in 0..3 {\n    println!(\"{i}\");\n}\n```<turn|>\n<|turn>user\nAnd in C: `for (;;) {}`? <div>a < b</div><turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+  }
+ ]
+}

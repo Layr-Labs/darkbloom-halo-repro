@@ -12,7 +12,7 @@
 //! special-token rule and the fitting of a conversation into one job. Each
 //! [`Template`] variant is one reviewed renderer, in its own module.
 
-use crate::{deepseek, qwen4};
+use crate::{deepseek, gemma4, qwen4};
 use db_wire::MAX_PROMPT_BYTES;
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -185,6 +185,8 @@ pub enum Template {
     Qwen4ThinkingOff,
     /// DeepSeek V4.1's encoding in chat mode, thinking off.
     DeepSeekV41Chat,
+    /// Gemma 4's own template with thinking off (`enable_thinking = false`).
+    Gemma4ThinkingOff,
     /// A small made-up template with its own vocabulary, for the tests of
     /// the bridge's per-model routing. Never in a release build.
     #[cfg(test)]
@@ -197,6 +199,7 @@ impl Template {
         match self {
             Self::Qwen4ThinkingOff => &qwen4::VOCABULARY,
             Self::DeepSeekV41Chat => &deepseek::VOCABULARY,
+            Self::Gemma4ThinkingOff => &gemma4::VOCABULARY,
             #[cfg(test)]
             Self::TestPlain => &test_plain::VOCABULARY,
         }
@@ -204,15 +207,28 @@ impl Template {
 
     /// The prompt for these messages, ending with an open assistant turn.
     /// Message text is neutralized with this template's vocabulary. The
-    /// prompt holds every message's text, at most trimmed, so it is never
-    /// shorter than the sum of the trimmed texts ([`build_prompt`] relies on
-    /// it).
+    /// prompt holds every message's kept text, so it is never shorter than
+    /// the sum of [`Template::kept_len`] over the messages ([`build_prompt`]
+    /// relies on it).
     pub fn render<'a>(self, messages: impl IntoIterator<Item = &'a Message>) -> Zeroizing<String> {
         match self {
             Self::Qwen4ThinkingOff => qwen4::render(messages),
             Self::DeepSeekV41Chat => deepseek::render(messages),
+            Self::Gemma4ThinkingOff => gemma4::render(messages),
             #[cfg(test)]
             Self::TestPlain => test_plain::render(messages),
+        }
+    }
+
+    /// The bytes of a message's text that [`Template::render`] keeps at
+    /// least: the text trimmed, and for Gemma 4, also without the thinking
+    /// blocks of an earlier reply. Neutralizing only adds bytes.
+    pub fn kept_len(self, m: &Message) -> usize {
+        match self {
+            Self::Qwen4ThinkingOff | Self::DeepSeekV41Chat => m.content.trim().len(),
+            Self::Gemma4ThinkingOff => gemma4::kept_text(m).len(),
+            #[cfg(test)]
+            Self::TestPlain => m.content.trim().len(),
         }
     }
 
@@ -222,6 +238,7 @@ impl Template {
         match self {
             Self::Qwen4ThinkingOff => qwen4::clean_reply(text),
             Self::DeepSeekV41Chat => deepseek::clean_reply(text),
+            Self::Gemma4ThinkingOff => gemma4::clean_reply(text),
             #[cfg(test)]
             Self::TestPlain => text.trim().strip_suffix("[/s]").unwrap_or(text.trim()).trim(),
         }
@@ -232,6 +249,7 @@ impl Template {
         match self {
             Self::Qwen4ThinkingOff => qwen4::estimate_tokens(text),
             Self::DeepSeekV41Chat => deepseek::estimate_tokens(text),
+            Self::Gemma4ThinkingOff => gemma4::estimate_tokens(text),
             #[cfg(test)]
             Self::TestPlain => text.len(),
         }
@@ -273,20 +291,21 @@ pub fn build_prompt(
     let default_system = [Message::new(Role::System, system_prompt)];
     let system: Vec<&Message> = messages.iter().filter(|m| m.role == Role::System).collect();
     let head: Vec<&Message> = if system.is_empty() { default_system.iter().collect() } else { system };
-    let mut rest: &[&Message] = &messages.iter().filter(|m| m.role != Role::System).collect::<Vec<_>>();
+    // Each message other than a system message, with its kept length.
+    let mut rest: &[(&Message, usize)] =
+        &messages.iter().filter(|m| m.role != Role::System).map(|m| (m, template.kept_len(m))).collect::<Vec<_>>();
     let fits = |prompt: &str| {
         prompt.len() <= MAX_PROMPT_BYTES && template.estimate_tokens(prompt) + max_tokens + CONTEXT_MARGIN_TOKENS <= context_tokens
     };
-    // A prompt is never shorter than its messages' trimmed texts (see
-    // [`Template::render`]), so messages whose texts alone pass the byte
-    // limit cannot fit: they are not rendered. That bounds the work for a
-    // large request to a few renders of at most `MAX_PROMPT_BYTES`.
-    let text_bytes = |messages: &[&Message]| messages.iter().map(|m| m.content.trim().len()).sum::<usize>();
-    let head_bytes = text_bytes(&head);
+    // A prompt is never shorter than its messages' kept texts (see
+    // [`Template::render`]), so messages whose kept texts alone pass the
+    // byte limit cannot fit: they are not rendered. That bounds the work for
+    // a large request to a few renders of at most `MAX_PROMPT_BYTES`.
+    let head_bytes = head.iter().map(|m| template.kept_len(m)).sum::<usize>();
     let mut trimmed = 0;
     loop {
-        if head_bytes + text_bytes(rest) <= MAX_PROMPT_BYTES {
-            let prompt = template.render(head.iter().chain(rest.iter()).copied());
+        if head_bytes + rest.iter().map(|&(_, n)| n).sum::<usize>() <= MAX_PROMPT_BYTES {
+            let prompt = template.render(head.iter().copied().chain(rest.iter().map(|&(m, _)| m)));
             if fits(&prompt) {
                 return Ok(Built { prompt, trimmed });
             }
@@ -296,7 +315,7 @@ pub fn build_prompt(
         let Some((_, tail)) = rest.split_first().filter(|_| rest.len() > 1) else { return Err(TooLong) };
         rest = tail;
         trimmed += 1;
-        while let [first, tail @ ..] = rest
+        while let [(first, _), tail @ ..] = rest
             && !tail.is_empty()
             && first.role != Role::User
         {
@@ -336,7 +355,7 @@ mod tests {
 
     const T: Template = Template::Qwen4ThinkingOff;
     /// Every template.
-    const ALL: [Template; 3] = [Template::Qwen4ThinkingOff, Template::DeepSeekV41Chat, Template::TestPlain];
+    const ALL: [Template; 4] = [Template::Qwen4ThinkingOff, Template::DeepSeekV41Chat, Template::Gemma4ThinkingOff, Template::TestPlain];
 
     fn user(s: &str) -> Message {
         Message::new(Role::User, s)
@@ -480,7 +499,7 @@ mod tests {
     fn a_large_request_is_cheap_to_fit() {
         // 64 messages of 4 KiB that are all marker openings: the most work a
         // request can ask for. The byte bound renders only what can fit.
-        for template in [Template::Qwen4ThinkingOff, Template::DeepSeekV41Chat] {
+        for template in [Template::Qwen4ThinkingOff, Template::DeepSeekV41Chat, Template::Gemma4ThinkingOff] {
             let opening = template.vocabulary().prefixes[0];
             let big = opening.repeat(4096 / opening.len());
             let mut msgs: Vec<Message> = (0..63).map(|k| if k % 2 == 0 { user(&big) } else { assistant(&big) }).collect();
@@ -490,6 +509,24 @@ mod tests {
             assert!(b.trimmed >= 62, "{template:?} {}", b.trimmed);
             assert!(start.elapsed() < std::time::Duration::from_secs(2), "{template:?} {:?}", start.elapsed());
         }
+    }
+
+    #[test]
+    fn the_byte_bound_uses_the_kept_text() {
+        // Gemma 4 drops the thinking blocks of earlier replies, so a reply
+        // whose raw text alone passes the byte limit can still fit. The
+        // other templates keep such a reply's text and trim it.
+        let thought = format!("<|channel>thought\n{}<channel|>", "x".repeat(MAX_PROMPT_BYTES));
+        let msgs = [user("a"), assistant(&format!("{thought}Yo.")), user("b")];
+        for template in ALL {
+            let want = build_by_definition(template, &msgs, 256, 4096);
+            let got = build_prompt(template, &msgs, 256, 4096, "SYS").ok().map(|b| (b.prompt.to_string(), b.trimmed));
+            assert_eq!(got, want, "{template:?}");
+        }
+        let b = build_prompt(Template::Gemma4ThinkingOff, &msgs, 256, 4096, "SYS").unwrap();
+        assert_eq!(b.trimmed, 0);
+        assert!(b.prompt.contains("<|turn>model\nYo.<turn|>\n"), "{:?}", b.prompt);
+        assert_eq!(build_prompt(T, &msgs, 256, 4096, "SYS").unwrap().trimmed, 2);
     }
 
     #[test]

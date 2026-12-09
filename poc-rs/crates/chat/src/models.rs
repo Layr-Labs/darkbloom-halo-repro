@@ -68,6 +68,21 @@ pub static TABLE: &[ModelSpec] = &[
         job_timeout: Duration::from_secs(300),
         template: Template::DeepSeekV41Chat,
     },
+    // Node OS text build, as for Qwen4: llama-server, 4096-token context,
+    // thinking off. The file is Google's QAT Q4_0 of Gemma 4 26B A4B:
+    // `ggml-org/gemma-4-26B-A4B-it-GGUF` revision
+    // `1ca99aae748b4b01f609fa51eb23682ee5f00b85`,
+    // `gemma-4-26B-A4B-it-Q4_0.gguf`, 14,618,145,824 bytes, SHA-256
+    // `d208665ab1cd3a69f7a9a4bc59430e8448c8093d9b06334f566ac59d6d504a03`.
+    ModelSpec {
+        id: "gemma4-26b-a4b-it-q4-0",
+        display_name: "Gemma 4 26B A4B",
+        workflow: "llama-text-greedy-v1",
+        context_tokens: 4096,
+        max_tokens: 1024,
+        job_timeout: Duration::from_secs(300),
+        template: Template::Gemma4ThinkingOff,
+    },
 ];
 
 /// Rows for the tests only: a second model with another template, for the
@@ -145,20 +160,45 @@ mod tests {
     }
 
     #[test]
-    fn the_release_table_has_deepseek_in_chat_mode_after_qwen4() {
+    fn the_release_table_has_deepseek_in_chat_mode() {
         let d = lookup("deepseek-v4.1-flash-1017-q2").unwrap();
         assert_eq!(d.template, Template::DeepSeekV41Chat);
         assert_eq!(
             (d.workflow, d.context_tokens, d.max_tokens, d.job_timeout),
             ("shel-text-greedy-v1", 4096, 1024, Duration::from_secs(300))
         );
+    }
+
+    #[test]
+    fn the_release_table_has_gemma4_with_thinking_off_on_the_text_engine() {
+        let g = lookup("gemma4-26b-a4b-it-q4-0").unwrap();
+        assert_eq!(g.template, Template::Gemma4ThinkingOff);
+        assert_eq!(
+            (g.display_name, g.workflow, g.context_tokens, g.max_tokens, g.job_timeout),
+            ("Gemma 4 26B A4B", "llama-text-greedy-v1", 4096, 1024, Duration::from_secs(300))
+        );
+    }
+
+    #[test]
+    fn the_release_table_order_starts_with_qwen4() {
         // Qwen4 stays first, so it stays the default model.
-        assert_eq!(TABLE.iter().map(|m| m.id).collect::<Vec<_>>(), ["qwen4-35b-a3b-q4-k-m", "deepseek-v4.1-flash-1017-q2"]);
+        assert_eq!(
+            TABLE.iter().map(|m| m.id).collect::<Vec<_>>(),
+            ["qwen4-35b-a3b-q4-k-m", "deepseek-v4.1-flash-1017-q2", "gemma4-26b-a4b-it-q4-0"]
+        );
     }
 
     #[test]
     fn a_model_without_a_row_is_refused() {
-        for id in ["", "qwen4-35b-a3b", "QWEN4-35B-A3B-Q4-K-M", "deepseek-v4.1", "qwen4-35b-a3b-q4-k-m "] {
+        for id in [
+            "",
+            "qwen4-35b-a3b",
+            "QWEN4-35B-A3B-Q4-K-M",
+            "deepseek-v4.1",
+            "qwen4-35b-a3b-q4-k-m ",
+            "gemma4-26b-a4b-it",
+            "gemma-4-26b-a4b-it-q4_0",
+        ] {
             assert!(lookup(id).is_none(), "{id:?}");
             assert!(Served::new(id, 4).is_none(), "{id:?}");
         }

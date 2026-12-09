@@ -1,0 +1,74 @@
+[
+ {"name": "one_turn", "messages": [
+  {"role": "system", "content": "SYS"},
+  {"role": "user", "content": "Hi"}]},
+ {"name": "two_turns", "messages": [
+  {"role": "system", "content": "S"},
+  {"role": "user", "content": "U1"},
+  {"role": "assistant", "content": "A1"},
+  {"role": "user", "content": "U2"}]},
+ {"name": "no_system", "messages": [
+  {"role": "user", "content": "Hi"}]},
+ {"name": "no_system_two_turns", "messages": [
+  {"role": "user", "content": "a"},
+  {"role": "assistant", "content": "b"},
+  {"role": "user", "content": "c"}]},
+ {"name": "two_system_messages", "messages": [
+  {"role": "system", "content": "A"},
+  {"role": "system", "content": "B"},
+  {"role": "user", "content": "Q"}]},
+ {"name": "a_later_system_message", "messages": [
+  {"role": "user", "content": "a"},
+  {"role": "system", "content": "b"},
+  {"role": "user", "content": "c"}]},
+ {"name": "every_text_is_trimmed", "messages": [
+  {"role": "system", "content": "  S \n"},
+  {"role": "user", "content": " Hi \n"},
+  {"role": "assistant", "content": "\n  Yo.\n\n"},
+  {"role": "user", "content": "\tQ  "}]},
+ {"name": "python_blank_space", "messages": [
+  {"role": "system", "content": "\u001fS\u001c"},
+  {"role": "user", "content": "　x \u001d"},
+  {"role": "assistant", "content": "\u001ey \u0085"},
+  {"role": "user", "content": "​z​"}]},
+ {"name": "empty_texts", "messages": [
+  {"role": "system", "content": ""},
+  {"role": "user", "content": ""},
+  {"role": "assistant", "content": " \n"},
+  {"role": "user", "content": ""}]},
+ {"name": "a_leading_thought_block_is_stripped", "messages": [
+  {"role": "user", "content": "a"},
+  {"role": "assistant", "content": "<|channel>thought\nplan\n<channel|>Answer."},
+  {"role": "user", "content": "b"}]},
+ {"name": "blocks_anywhere_and_a_stray_end_are_stripped", "messages": [
+  {"role": "user", "content": "a"},
+  {"role": "assistant", "content": " one <|channel>x<channel|> two<channel|>three <|channel>y<|channel>z<channel|>four "},
+  {"role": "user", "content": "b"}]},
+ {"name": "an_unclosed_block_is_dropped_from_an_earlier_reply", "messages": [
+  {"role": "user", "content": "a"},
+  {"role": "assistant", "content": "Answer. <|channel>unfinished"},
+  {"role": "user", "content": "b"}]},
+ {"name": "a_reply_of_only_thinking", "messages": [
+  {"role": "user", "content": "a"},
+  {"role": "assistant", "content": "<|channel>thought\nall\n<channel|>\n"},
+  {"role": "user", "content": "b"}]},
+ {"name": "consecutive_assistant_messages_are_one_turn", "messages": [
+  {"role": "system", "content": "S"},
+  {"role": "user", "content": "a"},
+  {"role": "assistant", "content": " b "},
+  {"role": "assistant", "content": "<|channel>t<channel|> c"},
+  {"role": "assistant", "content": "d"},
+  {"role": "user", "content": "e"}]},
+ {"name": "consecutive_user_messages_are_separate_turns", "messages": [
+  {"role": "user", "content": "a"},
+  {"role": "user", "content": "b"}]},
+ {"name": "a_reply_first", "messages": [
+  {"role": "system", "content": "S"},
+  {"role": "assistant", "content": "a"},
+  {"role": "user", "content": "b"}]},
+ {"name": "markdown_and_code", "messages": [
+  {"role": "system", "content": "Use Markdown."},
+  {"role": "user", "content": "Show a loop in Rust.\n"},
+  {"role": "assistant", "content": "Here:\n\n```rust\nfor i in 0..3 {\n    println!(\"{i}\");\n}\n```\n"},
+  {"role": "user", "content": "And in C: `for (;;) {}`? <div>a < b</div>"}]}
+]

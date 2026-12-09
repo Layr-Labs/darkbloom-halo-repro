@@ -235,11 +235,17 @@ limit and the model's chat template:
 | --- | --- | --- | --- | --- | --- | --- |
 | `qwen4-35b-a3b-q4-k-m` | Qwen4 35B A3B | `llama-text-greedy-v1` | 4096 | 1024 | 300 s | Qwen4 ChatML, thinking off |
 | `deepseek-v4.1-flash-1017-q2` | DeepSeek V4.1 Flash | `shel-text-greedy-v1` | 4096 | 1024 | 300 s | DeepSeek V4.1 encoding, chat mode (thinking off) |
+| `gemma4-26b-a4b-it-q4-0` | Gemma 4 26B A4B | `llama-text-greedy-v1` | 4096 | 1024 | 300 s | Gemma 4 template, thinking off |
 
 The DeepSeek row is for the two-Halo pair that runs strix-halo-engine-lab. No release serves it yet. Its model ID and
 workflow are proposals: the pair's release must list the same model ID, and the pair's engine adapter must name the
-same workflow. Without `-model`, the bridge serves both rows, and the app shows DeepSeek as offline until a pair
-provider lists it.
+same workflow. Without `-model`, the bridge serves every row, and the app shows a model as offline until a provider
+lists it.
+
+The Gemma 4 row runs on the same text engine as Qwen4 (llama-server in the text Node OS) with Google's QAT Q4_0 file:
+`gemma-4-26B-A4B-it-Q4_0.gguf` from `ggml-org/gemma-4-26B-A4B-it-GGUF` at revision
+`1ca99aae748b4b01f609fa51eb23682ee5f00b85` (SHA-256
+`d208665ab1cd3a69f7a9a4bc59430e8448c8093d9b06334f566ac59d6d504a03`).
 
 To add a model, add its template to `crates/chat/src/template.rs` (one `Template` variant, rendered in its own module
 with its own special-token list from a generator in `tools/text-model/`), then its row to the table. A model never
@@ -280,10 +286,23 @@ pinned encoder rendered (`crates/chat/src/testdata/deepseek-v4.1/`). The token l
 output of `tools/text-model/hf-added-tokens.py`. The served GGUF types only 1,229 of them as special, but the engine
 matches all of them, special or not. The bridge also breaks `<｜` and `<|`.
 
+For Gemma 4, the prompt is what the model's own chat template (the GGUF's `tokenizer.chat_template`, "Google Gemma 4
+Canonical Chat Template", published 2026-07-09) renders with `enable_thinking = false`, without the template's
+`<bos>`: llama-server adds BOS itself. A system message first is the turn `<|turn>system\n{text}<turn|>\n`, each user
+message is `<|turn>user\n{text}<turn|>\n`, and each earlier reply is `<|turn>model\n{text}<turn|>\n`. The prompt
+ends with the open turn `<|turn>model\n<|channel>thought\n<channel|>`, an empty thought channel. As in the template,
+every text is trimmed, consecutive replies are one model turn, and an earlier reply loses its thinking blocks
+(`<|channel>...<channel|>`). The bridge removes the blocks from the reply as the client sent it, then neutralizes the
+text, so text that the removal joins into a token is broken too. The tests compare the prompt with cases that the
+template rendered (`crates/chat/src/testdata/gemma4/`, from `tools/text-model/gemma4-template-cases.py`). The token
+list is `crates/chat/src/gemma4-special-tokens.txt`, the output of `tools/text-model/gguf-special-tokens.py` for the
+served GGUF: 24 tokens. Several of them do not start with `<|`, such as `<turn|>`, `<channel|>` and `<eos>`. From the
+reply, the bridge removes `<turn|>` and `<eos>` at the end, and a thought block or a stray `<channel|>` at the start.
+
 The bridge
 drops the oldest messages until the prompt fits. The prompt must be at most 8 KiB. Its estimated tokens plus
-`max_tokens` plus 64 must fit the model's context size. For Qwen4 and DeepSeek the estimate is one token per 3
-bytes.
+`max_tokens` plus 64 must fit the model's context size. For Qwen4, DeepSeek and Gemma 4 the estimate is one token per
+3 bytes.
 
 The bridge refuses a request before any job starts when:
 
