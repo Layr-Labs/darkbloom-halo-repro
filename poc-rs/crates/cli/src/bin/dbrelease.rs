@@ -7,6 +7,7 @@
 //! dbrelease predict -shim F -uki signed.efi -pcr9 LIVE_SHA256 [-live]
 //! dbrelease build   -name N -version V -svn N -channel dev|production ... -out manifest.json
 //! dbrelease build   ... -text-model-id ID -text-model model.gguf -text-workflow workflow.json
+//! dbrelease build   ... -text-model-id ID -text-models-manifest models.json -text-workflow workflow.json   (shel pair)
 //! dbrelease build   ... -runtime-from reviewed-dev-manifest.json
 //! dbrelease build   ... -display-manifest out/display-assets.sha256   (booth kiosk images only)
 //! dbrelease sign    -key keys/release.key -in manifest.json -out release.dsse.json
@@ -340,7 +341,12 @@ fn build(args: &[String]) {
         .string("hash-cache", "", "model hash cache")
         .string("text-model-id", "", "text model ID published to consumers")
         .string("text-model", "", "GGUF text model file to stream-hash and pin")
-        .string("text-workflow", "", "reviewed llama.cpp text workflow JSON to hash and pin")
+        .string("text-workflow", "", "reviewed text workflow JSON (llama.cpp, or shel with -text-models-manifest) to hash and pin")
+        .string(
+            "text-models-manifest",
+            "",
+            "shel pair: the models-set manifest the image build wrote; its file list is pinned (the files are not read)",
+        )
         .string("runtime-from", "", "operator-reviewed dev UKI manifest supplying only its pinned runtime")
         .string("display-manifest", "", "kiosk images only: the build's display-assets.sha256, pinned as runtime.display")
         .boolean("require-boot-health", false, "require a clean bounded pre-admission boot health report")
@@ -362,8 +368,8 @@ fn build(args: &[String]) {
             fail("-runtime-from requires -uki so the target boot is independently measured");
         }
         if let Some(flag) =
-            ["agent", "engine", "models-dir", "hash-cache", "text-model-id", "text-model", "text-workflow", "display-manifest"]
-            .into_iter()
+            ["agent", "engine", "models-dir", "hash-cache", "text-model-id", "text-model", "text-workflow", "text-models-manifest", "display-manifest"]
+                .into_iter()
             .find(|name| explicit_flag(args, name))
         {
             fail(format!("-runtime-from cannot be combined with -{flag}"));
@@ -451,21 +457,27 @@ fn build(args: &[String]) {
     let text_model_id = fs.str("text-model-id");
     let text_model = fs.str("text-model");
     let text_workflow = fs.str("text-workflow");
-    let text_requested = !text_model_id.is_empty() || !text_model.is_empty() || !text_workflow.is_empty();
+    let text_manifest = fs.str("text-models-manifest");
+    let text_requested = !text_model_id.is_empty() || !text_model.is_empty() || !text_workflow.is_empty() || !text_manifest.is_empty();
     if text_requested {
-        if text_model_id.is_empty() || text_model.is_empty() || text_workflow.is_empty() {
-            fail("-text-model-id, -text-model and -text-workflow must be supplied together");
+        if text_model_id.is_empty() || text_workflow.is_empty() || text_model.is_empty() == text_manifest.is_empty() {
+            fail("-text-model-id, -text-workflow and one of -text-model (llama.cpp) or -text-models-manifest (shel) must be supplied together");
         }
         if !models_dir.is_empty() {
             fail("-models-dir cannot be combined with text model flags");
         }
-        if !m.runtime.engine.name.is_empty() && m.runtime.engine.name != "llama.cpp" {
-            fail("-engine must be llama.cpp for a text model release");
+        let engine = if text_manifest.is_empty() { "llama.cpp" } else { db_engine::SHEL_ENGINE };
+        if !m.runtime.engine.name.is_empty() && m.runtime.engine.name != engine {
+            fail(format!("-engine must be {engine} for this text model release"));
         }
-        eprintln!("hashing approved GGUF text model and workflow...");
-        let (workflows, models) =
-            db_engine::llama_release(&text_model_id, Path::new(&text_model), Path::new(&text_workflow)).unwrap_or_else(|e| fail(e));
-        m.runtime.engine = Artifact { name: "llama.cpp".to_owned(), ..Artifact::default() };
+        let (workflows, models) = if text_manifest.is_empty() {
+            eprintln!("hashing approved GGUF text model and workflow...");
+            db_engine::llama_release(&text_model_id, Path::new(&text_model), Path::new(&text_workflow))
+        } else {
+            db_engine::shel_release(&text_model_id, Path::new(&text_manifest), Path::new(&text_workflow))
+        }
+        .unwrap_or_else(|e| fail(e));
+        m.runtime.engine = Artifact { name: engine.to_owned(), ..Artifact::default() };
         m.runtime.workflows = Some(workflows);
         m.runtime.models = Some(models);
     }

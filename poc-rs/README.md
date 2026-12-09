@@ -81,6 +81,7 @@ checks from this directory:
 ```bash
 cargo check --locked -p db-cli --bins
 cargo test --locked -p db-engine --test llama
+cargo test --locked -p db-engine --test shel
 cargo test --locked -p db-coord --test http
 cargo test --locked -p db-cli --test runtime_from
 ```
@@ -99,7 +100,13 @@ approved release described in the runbook.
 - `crates/wire`, `crates/sealbox`, `crates/tls`: protocol, end-to-end sealing
   and TLS.
 - `crates/engine`, `crates/node`: local Llama inference adapter and provider
-  agent.
+  agent. `engine/src/text` holds what the text adapters share (loopback HTTP
+  client, request bounds, workflow check, per-job restart). `engine/src/shel.rs`
+  is the lead-side skeleton for DeepSeek V4.1 Flash on two Halos
+  (`dbnode run -engine shel`): it attests the models-set manifest instead of
+  hashing the files, needs an explicit `-shel-restart-timeout`, and its
+  workflow is `engine/workflows/shel-text-greedy-v1.json`. The secondary role
+  is not written yet.
 - `crates/coord`, `crates/client`, `crates/cli`: coordinator, consumer and
   command-line entrypoints.
 

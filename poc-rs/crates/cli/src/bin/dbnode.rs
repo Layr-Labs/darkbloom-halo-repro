@@ -3,6 +3,8 @@
 //! ```text
 //! dbnode run       -tpm /dev/tpmrm0 -coordinator wss://… [-ca-cert ca.pem] -token T -engine comfy \
 //!                  [-engine-recycle /run/dbnode-engine/control [-engine-warmup=false]] …
+//! dbnode run       … -engine shel -engine-recycle DIR -shel-restart-timeout D -text-model-id ID \
+//!                  -text-models-manifest FILE -text-workflow FILE   (pair lead only)
 //! dbnode identity  -tpm /dev/tpmrm0          (needs root or the tss group on a real TPM)
 //! ```
 //!
@@ -164,6 +166,32 @@ fn identity(args: &[String]) {
     dev.flush(&end.ek);
 }
 
+/// The pair lead's shel engine settings. Refused before the TPM is opened
+/// when one is missing: the restart timeout has no default, because the
+/// pair's cold start is not measured.
+fn shel_config(fs: &FlagSet, recycle: &str) -> db_engine::ShelConfig {
+    let (manifest, workflow, timeout) =
+        (fs.str("text-models-manifest"), fs.str("text-workflow"), fs.duration_value("shel-restart-timeout"));
+    if recycle.is_empty() {
+        fail("-engine shel needs -engine-recycle (a fresh engine process for every job)");
+    }
+    if timeout.is_zero() {
+        fail("-engine shel needs -shel-restart-timeout (no default)");
+    }
+    if manifest.is_empty() || workflow.is_empty() {
+        fail("-engine shel needs -text-models-manifest and -text-workflow");
+    }
+    db_engine::ShelConfig {
+        url: fs.str("shel-url"),
+        model_id: fs.str("text-model-id"),
+        models_manifest: PathBuf::from(manifest),
+        workflow_path: PathBuf::from(workflow),
+        max_tokens: fs.int_value("text-max-tokens"),
+        recycle: PathBuf::from(recycle),
+        restart_timeout: timeout,
+    }
+}
+
 fn run(args: &[String]) {
     let mut fs = FlagSet::new("run");
     fs.string("tpm", "/dev/tpmrm0", "TPM")
@@ -172,7 +200,7 @@ fn run(args: &[String]) {
         .string("ca-cert", "", "PEM bundle: the only trust anchors for a wss:// coordinator (default: Mozilla's roots)")
         .string("token", "", "account pairing token")
         .string("token-file", "", "file holding the pairing token (Node OS: written once at pairing)")
-        .string("engine", "comfy", "comfy, llama or fake")
+        .string("engine", "comfy", "comfy, llama, shel or fake")
         .string("boot-profile", "type1", "type1 or uki (must match coordinator PCR policy)")
         .string("llama-url", "http://127.0.0.1:8080", "llama-server loopback URL")
         .string("text-model-id", "qwen4-35b-a3b-q4-k-m", "approved text model ID")
@@ -180,6 +208,13 @@ fn run(args: &[String]) {
         .string("text-model-sha256", "", "expected GGUF SHA-256")
         .string("text-workflow", "", "approved fixed text workflow JSON")
         .int("text-max-tokens", 1024, "maximum generated text tokens")
+        .string("shel-url", "http://127.0.0.1:8080", "shel rank 0 loopback URL (pair lead)")
+        .string("text-models-manifest", "", "with -engine shel: the models-set manifest the image build wrote (file list and SHA-256s)")
+        .duration(
+            "shel-restart-timeout",
+            std::time::Duration::ZERO,
+            "with -engine shel: how long a restart of the pair may take (required, no default)",
+        )
         .string("comfy-url", "http://127.0.0.1:8190", "ComfyUI (loopback)")
         .string("comfy-out", "/dev/shm/dbpoc-engine/out", "ComfyUI output directory (tmpfs)")
         .string("models-dir", "/var/cache/models/comfyui", "model roots, comma separated (searched in order)")
@@ -238,9 +273,10 @@ fn run(args: &[String]) {
         Some(Arc::new(db_tls::client_config_for(Some(Path::new(&ca))).unwrap_or_else(|e| fail(e))))
     };
     let recycle = fs.str("engine-recycle");
-    if !recycle.is_empty() && !matches!(fs.str("engine").as_str(), "comfy" | "llama") {
-        fail("-engine-recycle needs -engine comfy or llama");
+    if !recycle.is_empty() && !matches!(fs.str("engine").as_str(), "comfy" | "llama" | "shel") {
+        fail("-engine-recycle needs -engine comfy, llama or shel");
     }
+    let shel = (fs.str("engine") == "shel").then(|| shel_config(&fs, &recycle));
     let logger = Logger::stderr("dbnode ");
     let dev = open(&fs.str("tpm"));
     let event_log = fs.str("event-log");
@@ -258,6 +294,10 @@ fn run(args: &[String]) {
         let shutdown = CancellationToken::new();
         let engine: Arc<dyn Engine> = match fs.str("engine").as_str() {
             "fake" => Arc::new(db_engine::Fake { delay: std::time::Duration::ZERO }),
+            "shel" => {
+                let cfg = shel.clone().unwrap_or_else(|| fail("-engine shel configuration is missing"));
+                Arc::new(db_engine::Shel::connect(cfg).await.unwrap_or_else(|e| fail(e)))
+            }
             "llama" => Arc::new(
                 db_engine::Llama::connect(db_engine::LlamaConfig {
                     url: fs.str("llama-url"),

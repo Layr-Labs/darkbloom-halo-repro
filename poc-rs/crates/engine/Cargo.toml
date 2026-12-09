@@ -1,6 +1,6 @@
 [package]
 name = "db-engine"
-description = "Generation engines: ComfyUI adapter (Z-Image-Turbo, Wan 2.1 workflows compiled in; loopback only) and a fake engine"
+description = "Generation engines: ComfyUI adapter (Z-Image-Turbo, Wan 2.1 workflows compiled in), llama.cpp and shel text adapters (loopback only) and a fake engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

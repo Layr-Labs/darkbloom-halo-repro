@@ -17,11 +17,14 @@ mod comfy;
 mod fake;
 mod llama;
 mod sanitize;
+mod shel;
+mod text;
 
 pub use comfy::{Comfy, ComfyConfig, comfy_release};
 pub use fake::Fake;
 pub use llama::{Llama, LlamaConfig, llama_release};
 pub use sanitize::{MAX_INPUT_PIXELS, MAX_INPUT_SIDE, sanitize_image};
+pub use shel::{SHEL_ENGINE, Shel, ShelConfig, shel_release};
 
 /// A finished generation. The content is zeroized on drop.
 pub struct Output {
