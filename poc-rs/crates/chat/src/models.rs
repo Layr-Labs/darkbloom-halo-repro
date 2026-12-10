@@ -83,6 +83,26 @@ pub static TABLE: &[ModelSpec] = &[
         job_timeout: Duration::from_secs(300),
         template: Template::Gemma4ThinkingOff,
     },
+    // Node OS text build with strix-halo-engine-lab ("shel") at 697e0a929634,
+    // single Halo, HIP: `strix-serve --model inkling2-mini --profile fast`,
+    // 8192-token context, one slot, the model's own MTP head
+    // (`mtp.safetensors`) on, DFlash 2 off. Checkpoint
+    // `thinkingmachines/Inkling-2-Mini` revision
+    // `ed40e7da625f594fc9c4990f5f66be24873c22d7`,
+    // `model-00001-of-00001.safetensors`, 19,526,019,168 bytes, SHA-256
+    // `65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1`.
+    // The engine reports its model as `inkling2-mini`, so the ID is that name.
+    // The agent drives it through the llama text adapter's request
+    // (`llama-text-greedy-v1`, /v1/completions, greedy).
+    ModelSpec {
+        id: "inkling2-mini",
+        display_name: "Inkling 2 Mini",
+        workflow: "llama-text-greedy-v1",
+        context_tokens: 8192,
+        max_tokens: 1024,
+        job_timeout: Duration::from_secs(300),
+        template: Template::Inkling2EffortNone,
+    },
 ];
 
 /// Rows for the tests only: a second model with another template, for the
@@ -180,11 +200,21 @@ mod tests {
     }
 
     #[test]
+    fn the_release_table_has_inkling2_with_effort_none_on_shel() {
+        let i = lookup("inkling2-mini").unwrap();
+        assert_eq!(i.template, Template::Inkling2EffortNone);
+        assert_eq!(
+            (i.display_name, i.workflow, i.context_tokens, i.max_tokens, i.job_timeout),
+            ("Inkling 2 Mini", "llama-text-greedy-v1", 8192, 1024, Duration::from_secs(300))
+        );
+    }
+
+    #[test]
     fn the_release_table_order_starts_with_qwen4() {
         // Qwen4 stays first, so it stays the default model.
         assert_eq!(
             TABLE.iter().map(|m| m.id).collect::<Vec<_>>(),
-            ["qwen4-35b-a3b-q4-k-m", "deepseek-v4.1-flash-1017-q2", "gemma4-26b-a4b-it-q4-0"]
+            ["qwen4-35b-a3b-q4-k-m", "deepseek-v4.1-flash-1017-q2", "gemma4-26b-a4b-it-q4-0", "inkling2-mini"]
         );
     }
 

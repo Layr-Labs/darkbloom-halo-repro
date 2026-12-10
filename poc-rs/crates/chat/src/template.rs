@@ -12,7 +12,7 @@
 //! special-token rule and the fitting of a conversation into one job. Each
 //! [`Template`] variant is one reviewed renderer, in its own module.
 
-use crate::{deepseek, gemma4, qwen4};
+use crate::{deepseek, gemma4, inkling2, qwen4};
 use db_wire::MAX_PROMPT_BYTES;
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -187,6 +187,9 @@ pub enum Template {
     DeepSeekV41Chat,
     /// Gemma 4's own template with thinking off (`enable_thinking = false`).
     Gemma4ThinkingOff,
+    /// Inkling 2 Mini's template with `reasoning_effort = "none"`, as
+    /// strix-halo-engine-lab renders it.
+    Inkling2EffortNone,
     /// A small made-up template with its own vocabulary, for the tests of
     /// the bridge's per-model routing. Never in a release build.
     #[cfg(test)]
@@ -200,6 +203,7 @@ impl Template {
             Self::Qwen4ThinkingOff => &qwen4::VOCABULARY,
             Self::DeepSeekV41Chat => &deepseek::VOCABULARY,
             Self::Gemma4ThinkingOff => &gemma4::VOCABULARY,
+            Self::Inkling2EffortNone => &inkling2::VOCABULARY,
             #[cfg(test)]
             Self::TestPlain => &test_plain::VOCABULARY,
         }
@@ -215,6 +219,7 @@ impl Template {
             Self::Qwen4ThinkingOff => qwen4::render(messages),
             Self::DeepSeekV41Chat => deepseek::render(messages),
             Self::Gemma4ThinkingOff => gemma4::render(messages),
+            Self::Inkling2EffortNone => inkling2::render(messages),
             #[cfg(test)]
             Self::TestPlain => test_plain::render(messages),
         }
@@ -225,7 +230,7 @@ impl Template {
     /// blocks of an earlier reply. Neutralizing only adds bytes.
     pub fn kept_len(self, m: &Message) -> usize {
         match self {
-            Self::Qwen4ThinkingOff | Self::DeepSeekV41Chat => m.content.trim().len(),
+            Self::Qwen4ThinkingOff | Self::DeepSeekV41Chat | Self::Inkling2EffortNone => m.content.trim().len(),
             Self::Gemma4ThinkingOff => gemma4::kept_text(m).len(),
             #[cfg(test)]
             Self::TestPlain => m.content.trim().len(),
@@ -239,6 +244,7 @@ impl Template {
             Self::Qwen4ThinkingOff => qwen4::clean_reply(text),
             Self::DeepSeekV41Chat => deepseek::clean_reply(text),
             Self::Gemma4ThinkingOff => gemma4::clean_reply(text),
+            Self::Inkling2EffortNone => inkling2::clean_reply(text),
             #[cfg(test)]
             Self::TestPlain => text.trim().strip_suffix("[/s]").unwrap_or(text.trim()).trim(),
         }
@@ -250,6 +256,7 @@ impl Template {
             Self::Qwen4ThinkingOff => qwen4::estimate_tokens(text),
             Self::DeepSeekV41Chat => deepseek::estimate_tokens(text),
             Self::Gemma4ThinkingOff => gemma4::estimate_tokens(text),
+            Self::Inkling2EffortNone => inkling2::estimate_tokens(text),
             #[cfg(test)]
             Self::TestPlain => text.len(),
         }
@@ -355,7 +362,13 @@ mod tests {
 
     const T: Template = Template::Qwen4ThinkingOff;
     /// Every template.
-    const ALL: [Template; 4] = [Template::Qwen4ThinkingOff, Template::DeepSeekV41Chat, Template::Gemma4ThinkingOff, Template::TestPlain];
+    const ALL: [Template; 5] = [
+        Template::Qwen4ThinkingOff,
+        Template::DeepSeekV41Chat,
+        Template::Gemma4ThinkingOff,
+        Template::Inkling2EffortNone,
+        Template::TestPlain,
+    ];
 
     fn user(s: &str) -> Message {
         Message::new(Role::User, s)
@@ -499,7 +512,7 @@ mod tests {
     fn a_large_request_is_cheap_to_fit() {
         // 64 messages of 4 KiB that are all marker openings: the most work a
         // request can ask for. The byte bound renders only what can fit.
-        for template in [Template::Qwen4ThinkingOff, Template::DeepSeekV41Chat, Template::Gemma4ThinkingOff] {
+        for template in [Template::Qwen4ThinkingOff, Template::DeepSeekV41Chat, Template::Gemma4ThinkingOff, Template::Inkling2EffortNone] {
             let opening = template.vocabulary().prefixes[0];
             let big = opening.repeat(4096 / opening.len());
             let mut msgs: Vec<Message> = (0..63).map(|k| if k % 2 == 0 { user(&big) } else { assistant(&big) }).collect();
