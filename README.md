@@ -11,6 +11,10 @@ automatic first boot, and verified inference. It adds both OS choices to the
 factory systemd-boot menu with AMD Linux as the default. The runbook also
 provides the direct shim path and a firmware picker test.
 
+For a visual activity indicator on the normal AMD Linux boot, see the
+[Halo inference light bar](tools/halo-inference-led/README.md). You can preview
+and edit the animation on a laptop before trying it on the Halo.
+
 ## Boot layout and the 110 MB EFI budget
 
 The demo keeps a small signed boot payload on the EFI System Partition (ESP).

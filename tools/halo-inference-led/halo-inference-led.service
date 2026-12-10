@@ -1,0 +1,22 @@
+[Unit]
+Description=Halo light bar for active llama.cpp inference
+After=halo-llm.service
+
+[Service]
+DynamicUser=yes
+SupplementaryGroups=halo-lp
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ReadWritePaths=/sys/class/leds/amd_halo:multicolor:status/brightness /sys/class/leds/amd_halo:multicolor:status/multi_intensity
+RuntimeDirectory=halo-inference-led
+WorkingDirectory=%t/halo-inference-led
+ExecStartPre=/usr/bin/cp /sys/class/leds/amd_halo:multicolor:status/brightness /sys/class/leds/amd_halo:multicolor:status/multi_intensity .
+Environment=LLAMA_METRICS_PORT=18562
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/halo-inference-led.py --port ${LLAMA_METRICS_PORT}
+ExecStopPost=/bin/sh -c 'test ! -s multi_intensity || cat multi_intensity > /sys/class/leds/amd_halo:multicolor:status/multi_intensity'
+ExecStopPost=/bin/sh -c 'test ! -s brightness || cat brightness > /sys/class/leds/amd_halo:multicolor:status/brightness'
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
