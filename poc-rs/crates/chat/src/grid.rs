@@ -87,8 +87,10 @@ pub trait Grid: Send + Sync + 'static {
 }
 
 /// The trust tiers that may answer a chat (`crates/tpmattest/src/policy.rs`).
+/// host-os reaches here only for a provider the operator lists
+/// (`dbchat -host-provider`): the client's verifier grants it to no other.
 pub fn text_tier(tier: &Tier) -> bool {
-    matches!(tier, Tier::Attested | Tier::AttestedEncryptedMemory)
+    matches!(tier, Tier::Attested | Tier::AttestedEncryptedMemory | Tier::HostOs)
 }
 
 /// The contract's code for a consumer library error (BRIDGE.md, "Grid
@@ -192,9 +194,10 @@ mod tests {
     }
 
     #[test]
-    fn only_production_tiers_answer() {
+    fn only_production_and_listed_host_tiers_answer() {
         assert!(text_tier(&Tier::Attested));
         assert!(text_tier(&Tier::AttestedEncryptedMemory));
+        assert!(text_tier(&Tier::HostOs));
         for t in [Tier::DevSimulated, Tier::HardwareDevOs, Tier::Rejected, Tier::Other("x".to_owned())] {
             assert!(!text_tier(&t), "{t}");
         }

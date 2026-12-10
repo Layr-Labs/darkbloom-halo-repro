@@ -81,6 +81,10 @@ fn main() {
             "accept the coordinator's signed enrollment record instead of our own credential-activation challenge",
         )
         .uint("min-svn", 1, "release security-version floor")
+        .multi(
+            "host-provider",
+            "provider ID that may answer at tier host-os: its owner's OS with no release (demo only; as dbcoord -host-provider)",
+        )
         .multi("model", "a model to serve, by its ID in the model table; repeat for more, the first is the default (default: every model in the table, in table order)")
         .multi("model-max-jobs", "ID=N: at most N jobs of model ID at once (default: -max-jobs)")
         .multi("model-job-timeout", "ID=DURATION: the time limit of one job of model ID (default: the model table's)")
@@ -186,6 +190,7 @@ fn main() {
         db_release::load_public_key(Path::new(&path)).unwrap_or_else(|e| fail(e))
     };
     cl.release_log_key = Some(load_pub("log-pub"));
+    cl.host_providers = fs.multi_values("host-provider");
     cl.trust_enrollment = fs.bool("trust-enrollment");
     if cl.trust_enrollment {
         cl.enrollment_key = Some(load_pub("enrollment-pub"));

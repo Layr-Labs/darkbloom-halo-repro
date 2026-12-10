@@ -86,6 +86,10 @@ pub struct Client {
     /// Accept the coordinator's signed enrollment record instead of running
     /// the consumer's own credential-activation challenge.
     pub trust_enrollment: bool,
+    /// Provider IDs this consumer accepts at tier host-os: their owner's OS
+    /// with no release (a demo's operator list, like `dbcoord -host-provider`).
+    /// Everything else about them is verified as for any provider.
+    pub host_providers: Vec<String>,
 }
 
 /// A provider the consumer has verified itself.
@@ -290,6 +294,7 @@ impl Client {
             min_svn: 1,
             allow_dev: false,
             trust_enrollment: false,
+            host_providers: Vec::new(),
         })
     }
 
@@ -441,27 +446,40 @@ impl Client {
             self.activate(provider_id, &b.evidence, &ak).await?;
         }
         // 2. Release: logged (pinned log key) and signed (pinned release keys).
-        let inclusion = b.release.as_ref().ok_or_else(|| invalid("bundle carries no release inclusion proof"))?;
-        let log_key = self.release_log_key.as_ref().ok_or_else(|| invalid("no pinned release-log key"))?;
-        inclusion.verify(log_key).map_err(|e| invalid(e.to_string()))?;
-        let env: Envelope = db_gojson::from_slice(&inclusion.envelope).map_err(|e| invalid(format!("release envelope: {e}")))?;
-        let policy = Policy {
-            keys: self.release_keys.clone(),
-            threshold: self.release_threshold.max(1),
-            min_svn: self.min_svn,
-            allow_dev: self.allow_dev,
-            require_logged: true,
-            ..Policy::default()
+        // A provider this consumer lists as a host-OS provider may have none.
+        let host = self.host_providers.iter().any(|id| id == provider_id);
+        let (manifest, releases, release_policy) = match b.release.as_ref() {
+            None if host => (Arc::new(Manifest::default()), Vec::new(), None),
+            inclusion => {
+                let inclusion = inclusion.ok_or_else(|| invalid("bundle carries no release inclusion proof"))?;
+                let log_key = self.release_log_key.as_ref().ok_or_else(|| invalid("no pinned release-log key"))?;
+                inclusion.verify(log_key).map_err(|e| invalid(e.to_string()))?;
+                let env: Envelope =
+                    db_gojson::from_slice(&inclusion.envelope).map_err(|e| invalid(format!("release envelope: {e}")))?;
+                let policy = Policy {
+                    keys: self.release_keys.clone(),
+                    threshold: self.release_threshold.max(1),
+                    min_svn: self.min_svn,
+                    allow_dev: self.allow_dev,
+                    require_logged: true,
+                    ..Policy::default()
+                };
+                let manifest = Arc::new(policy.open(&env).map_err(|e| invalid(e.to_string()))?);
+                let releases = vec![TrustedRelease { manifest: manifest.clone(), envelope: inclusion.envelope.clone(), logged: true }];
+                (manifest, releases, Some(policy))
+            }
         };
-        let manifest = Arc::new(policy.open(&env).map_err(|e| invalid(e.to_string()))?);
-        let required_pcrs = if manifest.boot.path == "uki" { UKI_PCRS.to_vec() } else { DEFAULT_PCRS.to_vec() };
+        // A host-OS provider quotes the UKI set, as the coordinator's uki profile asks.
+        let required_pcrs =
+            if manifest.boot.path == "uki" || releases.is_empty() { UKI_PCRS.to_vec() } else { DEFAULT_PCRS.to_vec() };
         // 3. Everything else, with the same verifier the coordinator runs.
         let vf = Verifier {
             bundle: self.bundle.clone(),
-            releases: vec![TrustedRelease { manifest: manifest.clone(), envelope: inclusion.envelope.clone(), logged: true }],
-            release_policy: Some(policy),
+            releases,
+            release_policy,
             allow_dev_roots: self.allow_dev,
             required_pcrs: required_pcrs.clone(),
+            host_providers: if host { vec![provider_id.to_owned()] } else { Vec::new() },
             ..Verifier::default()
         };
         let ex = Expect { session_id: b.session_id.clone(), pcrs: required_pcrs, ak_activated: true, ..Expect::default() };
@@ -535,7 +553,8 @@ impl Client {
         let start = Instant::now();
         let ver = self.verify(provider_id).await?;
         if kind == "text" {
-            if !matches!(ver.verdict.tier, Tier::Attested | Tier::AttestedEncryptedMemory) || ver.verdict.bound_key.is_none() {
+            // host-os: only for a provider this consumer lists (verify grants it to no other).
+            if !matches!(ver.verdict.tier, Tier::Attested | Tier::AttestedEncryptedMemory | Tier::HostOs) || ver.verdict.bound_key.is_none() {
                 return Err(invalid("private text requires an approved boot and a TPM-bound job key"));
             }
             if !ver.statement.runtime.models.iter().any(|m| m.id == r.model)
