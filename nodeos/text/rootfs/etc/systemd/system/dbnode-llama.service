@@ -1,5 +1,5 @@
 [Unit]
-Description=Darkbloom unprivileged text engine (llama-server, UNIX socket only, no network)
+Description=Darkbloom unprivileged text engine (strix-serve behind the UNIX socket, loopback only in a private network namespace)
 Requires=dbnode-gpu.service
 After=dbnode-gpu.service
 
@@ -18,7 +18,7 @@ RuntimeDirectoryMode=0750
 Environment=HOME=/run/dbnode-llama/run TMPDIR=/tmp
 EnvironmentFile=/usr/share/darkbloom/engine.env
 ExecStartPre=/usr/bin/python3 -I /usr/lib/darkbloom/engine/check-network.py
-ExecStart=/usr/bin/llama-server --host /run/dbnode-llama/run/llama.sock --model /usr/share/darkbloom/models/text/model.gguf --alias ${DB_TEXT_MODEL_ID} --ctx-size ${DB_TEXT_CONTEXT_SIZE} --parallel 1 --n-gpu-layers ${DB_TEXT_GPU_LAYERS} --threads ${DB_TEXT_THREADS} --no-webui --no-slots --no-cache-prompt --no-cache-idle-slots --cache-ram 0 --log-disable
+ExecStart=/usr/bin/python3 -I /usr/lib/darkbloom/engine/shel-engine.py --socket /run/dbnode-llama/run/llama.sock --port 18197 -- /usr/bin/strix-serve --registry-root /usr/share/darkbloom/shel --model ${DB_TEXT_MODEL_ID} --profile fast --bind 127.0.0.1 --port 18197 -- --checkpoint /usr/share/darkbloom/models/text/model-00001-of-00001.safetensors --tokenizer /usr/share/darkbloom/models/text/tokenizer.json --backend hip --context ${DB_TEXT_CONTEXT_SIZE} --slots 1
 # PID 1 kills every descendant before the supervisor acknowledges a new generation.
 KillMode=control-group
 KillSignal=SIGKILL
@@ -27,10 +27,11 @@ TimeoutStopSec=10
 Restart=no
 # A backstop for a restart that the agent asked for and never saw confirmed.
 RuntimeMaxSec=15min
-MemoryMax=16G
+MemoryMax=48G
 MemorySwapMax=0
 PrivateNetwork=yes
 IPAddressDeny=any
+IPAddressAllow=localhost
 LimitCORE=0
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -45,7 +46,7 @@ ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectProc=invisible
-RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET
 # ROCm/HIP (libhsakmt) opens only /dev/kfd and the GPU's render node. The
 # display (card) node is not granted: on kiosk images cage must be its first
 # opener, and no image needs it for compute.

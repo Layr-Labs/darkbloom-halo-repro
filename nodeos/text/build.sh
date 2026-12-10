@@ -45,18 +45,19 @@ prepare)
     esac
     : "${AGENT:?compatible Linux x86_64 dbnode binary}" "${COORDINATOR:?wss coordinator URL}" \
       "${CA_CERT:?coordinator CA PEM}" \
-      "${PAIRING_TOKEN_FILE:?private pairing-token file}" "${TEXT_MODEL:?one GGUF file}" \
+      "${PAIRING_TOKEN_FILE:?private pairing-token file}" "${TEXT_MODEL:?the Inkling 2 Mini checkpoint shard, beside mtp.safetensors, tokenizer.json and config.json}" \
       "${TEXT_MODEL_ID:?model identifier}" "${TEXT_WORKFLOW:?approved text workflow JSON}" \
       "${SYSTEMD_CORE:?reviewed confidentiality-compatible libsystemd-core-257.so}" \
       "${DEVICE_CONFIG:?explicit per-device device.json; see tools/halo-e2e}" \
-      "${LLAMA_SOURCE:?llama.cpp source tarball named in llama-source.json}"
+      "${LLAMA_SOURCE:?llama.cpp source tarball named in llama-source.json}" \
+      "${SHEL_SOURCE:?strix-halo-engine-lab source tarball named in shel-source.json}"
     python3 -I "$DEVICE_TOOL" check "$DEVICE_CONFIG"
     install -m 0600 "$DEVICE_CONFIG" "$OUT/device.json"
     DEVICE_CONFIG_SHA256=$(sha256sum "$OUT/device.json" | cut -d' ' -f1)
     SYSTEMD_EXECUTOR=${SYSTEMD_EXECUTOR:-$(dirname "$SYSTEMD_CORE")/systemd-executor}
     [[ $COORDINATOR =~ ^wss://[A-Za-z0-9.:-]+/v1/provider/ws$ ]] || die 'Only a named/direct-LAN wss:// coordinator is accepted'
     [[ $TEXT_MODEL_ID =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || die 'Invalid text model ID'
-    for file in "$AGENT" "$CA_CERT" "$PAIRING_TOKEN_FILE" "$TEXT_MODEL" "$LLAMA_SOURCE" "$TEXT_WORKFLOW" "$SYSTEMD_CORE" "$SYSTEMD_CORE.sha256" "$SYSTEMD_EXECUTOR" "$SYSTEMD_EXECUTOR.sha256"; do test -s "$file" || die "Missing input: $file"; done
+    for file in "$AGENT" "$CA_CERT" "$PAIRING_TOKEN_FILE" "$TEXT_MODEL" "$LLAMA_SOURCE" "$SHEL_SOURCE" "$TEXT_WORKFLOW" "$SYSTEMD_CORE" "$SYSTEMD_CORE.sha256" "$SYSTEMD_EXECUTOR" "$SYSTEMD_EXECUTOR.sha256"; do test -s "$file" || die "Missing input: $file"; done
     [[ $WIFI_MODE != embedded ]] || test -s "$WIFI_PROFILE" || die 'Missing private Wi-Fi profile'
     # Optional booth time sync: the time CA, the public CA of the NTS
     # certificate of the coordinator's host. Unset: no time daemon (the clock
@@ -98,6 +99,26 @@ prepare)
     LLAMA_PIN=$PROFILE/llama-source.json
     # The tarball's SHA-256, then the commit that its pax header records.
     python3 -I "$PROFILE/scripts/check-llama-source.py" "$LLAMA_PIN" "$LLAMA_SOURCE" >/dev/null || die 'llama.cpp source check failed'
+    # The Inkling 2 Mini engine (strix-halo-engine-lab, Containerfile
+    # shel-build stage) from the pinned tarball: size and SHA-256.
+    SHEL_PIN=$PROFILE/shel-source.json
+    python3 -I - "$SHEL_PIN" "$SHEL_SOURCE" <<'PY2' || die 'strix-halo-engine-lab source check failed'
+import hashlib, json, os, sys
+pin = json.load(open(sys.argv[1]))["shel"]
+h = hashlib.sha256()
+with open(sys.argv[2], "rb") as f:
+    for b in iter(lambda: f.read(1 << 20), b""):
+        h.update(b)
+if os.path.getsize(sys.argv[2]) != pin["bytes"] or h.hexdigest() != pin["sha256"]:
+    raise SystemExit("shel tarball size or SHA-256 differs from shel-source.json")
+PY2
+    # The model files beside the checkpoint that strix-serve reads: the MTP
+    # sidecar (the model's own drafter, on by default), the tokenizer and the
+    # config. No DFlash 2 directory is staged.
+    MODEL_DIR=$(dirname "$TEXT_MODEL")
+    [[ $(basename "$TEXT_MODEL") == model-00001-of-00001.safetensors ]] || die 'TEXT_MODEL must be model-00001-of-00001.safetensors'
+    for f in mtp.safetensors tokenizer.json config.json; do test -s "$MODEL_DIR/$f" || die "Missing $MODEL_DIR/$f"; done
+    MODEL_FILES_SHA256=$(cd "$MODEL_DIR" && sha256sum mtp.safetensors tokenizer.json config.json)
     ROCM_VERSION=$(dpkg-query -W -f='${Version}' amdrocm-core-sdk10.0-gfx1151)
     THEROCK_VERSION=$(dpkg-query -W -f='${Version}' therock-gfx1151)
     MICROCODE_VERSION=$(dpkg-query -W -f='${Version}' amd64-microcode)
@@ -134,6 +155,8 @@ PY
     if [[ -d /usr/lib/firmware/amd-ucode ]]; then cp -a /usr/lib/firmware/amd-ucode "$B/amd-ucode"; fi
     install -m 0755 "$AGENT" "$B/dbnode"
     install -m 0644 "$LLAMA_SOURCE" "$B/llama/llama.cpp.tar.gz"
+    mkdir -p "$B/shel"
+    install -m 0644 "$SHEL_SOURCE" "$B/shel/shel.tar.gz"
     # The Debian package locks of the image stages and their checker.
     install -d -m 0755 "$B/packages"
     install -m 0644 "$PROFILE/packages/rootfs.lock" "$PROFILE/packages/llama-build.lock" "$PROFILE/packages/kiosk-root.lock" "$PROFILE/scripts/apt-lock.sh" "$B/packages/"
@@ -240,10 +263,10 @@ EOF
     find "$B/generated" -type f -exec chmod 0644 {} +
     chmod 0700 "$B/secrets/etc/NetworkManager/system-connections"
     chmod 0755 "$B/modules" "$B/kiosk"
-    python3 - "$OUT/build-inputs.json" "$TEXT_MODEL" "$actual_model" "$TEXT_MODEL_ID" "$LLAMA_PIN" "$ROCM_VERSION|$THEROCK_VERSION" "$KVER" "$RETURN_AFTER" "$MICROCODE_VERSION" "$B/generated/usr/share/darkbloom/amdtee-firmware.json" "$SYSTEMD_CORE_SHA256" "$SYSTEMD_PACKAGE_VERSION" "$SYSTEMD_EXECUTOR_SHA256" "$DEVICE_CONFIG_SHA256" "$WIFI_MODE" "$DISPLAY_KIOSK" "$OUT/display-assets.json" "$DISPLAY_PROOF" "$TIME_SERVER" "$TIME_CA_SHA256" "$TIME_FILES_SHA256" <<'PY'
+    python3 - "$OUT/build-inputs.json" "$TEXT_MODEL" "$actual_model" "$TEXT_MODEL_ID" "$LLAMA_PIN" "$ROCM_VERSION|$THEROCK_VERSION" "$KVER" "$RETURN_AFTER" "$MICROCODE_VERSION" "$B/generated/usr/share/darkbloom/amdtee-firmware.json" "$SYSTEMD_CORE_SHA256" "$SYSTEMD_PACKAGE_VERSION" "$SYSTEMD_EXECUTOR_SHA256" "$DEVICE_CONFIG_SHA256" "$WIFI_MODE" "$DISPLAY_KIOSK" "$OUT/display-assets.json" "$DISPLAY_PROOF" "$TIME_SERVER" "$TIME_CA_SHA256" "$TIME_FILES_SHA256" "$SHEL_PIN" "$MODEL_FILES_SHA256" <<'PY'
 import json, pathlib, sys
-out, model, digest, model_id, llama_pin, rocm, kernel, return_after, microcode, firmware, systemd_core, systemd_package, systemd_executor, device_config, wifi_mode, display_kiosk, display_assets, display_proof, time_server, time_ca_sha256, time_files_sha256 = sys.argv[1:]
-pathlib.Path(out).write_text(json.dumps(dict(profile='text-uki',model_source=str(pathlib.Path(model).resolve()),model_sha256=digest,model_id=model_id,llama_source=json.loads(pathlib.Path(llama_pin).read_text()),rocm_version=rocm.split('|')[0],therock_version=rocm.split('|')[1],kernel=kernel,return_after=return_after,microcode_version=microcode,amdtee_firmware=json.loads(pathlib.Path(firmware).read_text()),systemd_core_sha256=systemd_core,systemd_package_version=systemd_package,systemd_executor_sha256=systemd_executor,device_config_sha256=device_config,wifi_mode=wifi_mode,display_kiosk=int(display_kiosk),display_assets=json.loads(pathlib.Path(display_assets).read_text()),**({'display_proof':1} if display_proof=='1' else {}),time_sync=dict(server=time_server,ca_sha256=time_ca_sha256,files_sha256=time_files_sha256) if time_server else None),indent=2)+'\n')
+out, model, digest, model_id, llama_pin, rocm, kernel, return_after, microcode, firmware, systemd_core, systemd_package, systemd_executor, device_config, wifi_mode, display_kiosk, display_assets, display_proof, time_server, time_ca_sha256, time_files_sha256, shel_pin, model_files = sys.argv[1:]
+pathlib.Path(out).write_text(json.dumps(dict(profile='text-uki',model_source=str(pathlib.Path(model).resolve()),model_sha256=digest,model_id=model_id,llama_source=json.loads(pathlib.Path(llama_pin).read_text()),rocm_version=rocm.split('|')[0],therock_version=rocm.split('|')[1],kernel=kernel,return_after=return_after,microcode_version=microcode,amdtee_firmware=json.loads(pathlib.Path(firmware).read_text()),systemd_core_sha256=systemd_core,systemd_package_version=systemd_package,systemd_executor_sha256=systemd_executor,device_config_sha256=device_config,wifi_mode=wifi_mode,display_kiosk=int(display_kiosk),display_assets=json.loads(pathlib.Path(display_assets).read_text()),**({'display_proof':1} if display_proof=='1' else {}),time_sync=dict(server=time_server,ca_sha256=time_ca_sha256,files_sha256=time_files_sha256) if time_server else None,engine='strix-halo-engine-lab',shel_source=json.loads(pathlib.Path(shel_pin).read_text())['shel'],model_files={l.split()[1]:l.split()[0] for l in model_files.splitlines() if l.strip()}),indent=2)+'\n')
 PY
     python3 -I "$PROFILE/scripts/package-locks.py" record "$OUT/build-inputs.json" "$B/packages" "$PROFILE/Containerfile" "$ROCM_VERSION" "$THEROCK_VERSION" "$MICROCODE_VERSION" "$SYSTEMD_PACKAGE_VERSION" || die 'Package locks do not match the host'
     printf 'out/\nmodels-stage/\n*.log\n' >"$WORK/.containerignore"
@@ -255,6 +278,8 @@ rootfs)
     THEROCK_VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["therock_version"])' "$OUT/build-inputs.json")
     read -r LLAMA_SOURCE_SHA256 LLAMA_BUILD_NUMBER LLAMA_COMMIT < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["llama_source"]; print(d["sha256"], d["build_number"], d["commit"])' "$OUT/build-inputs.json")
     [[ $(sha256sum "$WORK/build/llama/llama.cpp.tar.gz" | cut -d' ' -f1) == "$LLAMA_SOURCE_SHA256" ]] || die 'Staged llama.cpp source changed after prepare'
+    read -r SHEL_SOURCE_SHA256 SHEL_COMMIT < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["shel_source"]; print(d["sha256"], d["commit"])' "$OUT/build-inputs.json")
+    [[ $(sha256sum "$WORK/build/shel/shel.tar.gz" | cut -d' ' -f1) == "$SHEL_SOURCE_SHA256" ]] || die 'Staged shel source changed after prepare'
     python3 -I "$PROFILE/scripts/package-locks.py" verify "$OUT/build-inputs.json" "$WORK/build/packages" || die 'Staged package locks changed after prepare'
     MICROCODE_VERSION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["microcode_version"])' "$OUT/build-inputs.json")
     SYSTEMD_CORE_SHA256=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["systemd_core_sha256"])' "$OUT/build-inputs.json")
@@ -268,7 +293,7 @@ rootfs)
     TIME_SYNC=$(python3 -c 'import json,sys; print(0 if json.load(open(sys.argv[1])).get("time_sync") is None else 1)' "$OUT/build-inputs.json")
     RETURN_TIMER=1
     [[ $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["return_after"])' "$OUT/build-inputs.json") != never ]] || RETURN_TIMER=0
-    podman build -t "$ROOTFS" --build-arg RETURN_TIMER="$RETURN_TIMER" --build-arg ROCM_VERSION="$ROCM_VERSION" --build-arg THEROCK_VERSION="$THEROCK_VERSION" --build-arg LLAMA_SOURCE_SHA256="$LLAMA_SOURCE_SHA256" --build-arg LLAMA_BUILD_NUMBER="$LLAMA_BUILD_NUMBER" --build-arg LLAMA_COMMIT="$LLAMA_COMMIT" --build-arg MICROCODE_VERSION="$MICROCODE_VERSION" --build-arg SYSTEMD_CORE_SHA256="$SYSTEMD_CORE_SHA256" --build-arg SYSTEMD_EXECUTOR_SHA256="$SYSTEMD_EXECUTOR_SHA256" --build-arg WIFI_MODE="$WIFI_MODE" --build-arg DISPLAY_KIOSK="$DISPLAY_KIOSK" --build-arg DISPLAY_PROOF="$DISPLAY_PROOF" --build-arg TIME_SYNC="$TIME_SYNC" -f "$PROFILE/Containerfile" "$WORK"
+    podman build -t "$ROOTFS" --build-arg RETURN_TIMER="$RETURN_TIMER" --build-arg ROCM_VERSION="$ROCM_VERSION" --build-arg THEROCK_VERSION="$THEROCK_VERSION" --build-arg LLAMA_SOURCE_SHA256="$LLAMA_SOURCE_SHA256" --build-arg LLAMA_BUILD_NUMBER="$LLAMA_BUILD_NUMBER" --build-arg LLAMA_COMMIT="$LLAMA_COMMIT" --build-arg SHEL_SOURCE_SHA256="$SHEL_SOURCE_SHA256" --build-arg SHEL_COMMIT="$SHEL_COMMIT" --build-arg MICROCODE_VERSION="$MICROCODE_VERSION" --build-arg SYSTEMD_CORE_SHA256="$SYSTEMD_CORE_SHA256" --build-arg SYSTEMD_EXECUTOR_SHA256="$SYSTEMD_EXECUTOR_SHA256" --build-arg WIFI_MODE="$WIFI_MODE" --build-arg DISPLAY_KIOSK="$DISPLAY_KIOSK" --build-arg DISPLAY_PROOF="$DISPLAY_PROOF" --build-arg TIME_SYNC="$TIME_SYNC" -f "$PROFILE/Containerfile" "$WORK"
     podman run --rm --network=none --user=dbnode "$ROOTFS" /bin/sh -eu -c '
         test -x /usr/lib/darkbloom/dbnode
         test -r /usr/share/darkbloom/coordinator-ca.pem
@@ -278,6 +303,9 @@ rootfs)
     '
     podman run --rm --network=none --user=dbengine "$ROOTFS" /bin/sh -eu -c '
         test -x /usr/bin/llama-server
+        test -x /usr/bin/strix-serve
+        test -r /usr/share/darkbloom/shel/models/inkling2-mini.toml
+        test -r /usr/lib/darkbloom/engine/shel-engine.py
         test -x /usr/share/darkbloom/models
         test -r /usr/share/darkbloom/engine.env
         test -r /usr/share/darkbloom/agent.env
@@ -348,8 +376,15 @@ models)
     rm -rf "$WORK/models-stage"
     mkdir -p "$WORK/models-stage/text"
     chmod 0755 "$WORK/models-stage" "$WORK/models-stage/text"
-    cp --reflink=auto "$model" "$WORK/models-stage/text/model.gguf"
-    chmod 0644 "$WORK/models-stage/text/model.gguf"
+    cp --reflink=auto "$model" "$WORK/models-stage/text/model-00001-of-00001.safetensors"
+    python3 -c 'import json,sys; [print(v + "  " + k) for k, v in json.load(open(sys.argv[1]))["model_files"].items()]' "$OUT/build-inputs.json" >"$WORK/model-files.sha256"
+    model_dir=$(dirname "$model")
+    while read -r sum name; do
+        cp --reflink=auto "$model_dir/$name" "$WORK/models-stage/text/$name"
+    done <"$WORK/model-files.sha256"
+    (cd "$WORK/models-stage/text" && sha256sum --check --quiet "$WORK/model-files.sha256") || die 'Model files changed after prepare'
+    rm -f "$WORK/model-files.sha256"
+    chmod 0644 "$WORK/models-stage/text/"*
     ensure_builder
     rm -f "$OUT/models.erofs"
     builder mkfs.erofs --quiet --all-root out/models.erofs models-stage

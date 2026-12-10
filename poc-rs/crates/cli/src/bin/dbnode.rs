@@ -174,7 +174,7 @@ fn run(args: &[String]) {
         .string("ca-cert", "", "PEM bundle: the only trust anchors for a wss:// coordinator (default: Mozilla's roots)")
         .string("token", "", "account pairing token")
         .string("token-file", "", "file holding the pairing token (Node OS: written once at pairing)")
-        .string("engine", "comfy", "comfy, llama or fake")
+        .string("engine", "comfy", "comfy, llama, shel (strix-serve behind the llama socket) or fake")
         .string("boot-profile", "type1", "type1 or uki (must match coordinator PCR policy)")
         .string("llama-socket", "/run/dbnode-llama/run/llama.sock", "llama-server's UNIX socket (its only listener)")
         .string("text-model-id", "qwen4-35b-a3b-q4-k-m", "approved text model ID")
@@ -250,8 +250,8 @@ fn run(args: &[String]) {
         Some(Arc::new(db_tls::client_config_for(Some(Path::new(&ca))).unwrap_or_else(|e| fail(e))))
     };
     let recycle = fs.str("engine-recycle");
-    if !recycle.is_empty() && !matches!(fs.str("engine").as_str(), "comfy" | "llama") {
-        fail("-engine-recycle needs -engine comfy or llama");
+    if !recycle.is_empty() && !matches!(fs.str("engine").as_str(), "comfy" | "llama" | "shel") {
+        fail("-engine-recycle needs -engine comfy, llama or shel");
     }
     let recycle_jobs = u32::try_from(fs.int_value("engine-recycle-jobs"))
         .ok()
@@ -278,8 +278,9 @@ fn run(args: &[String]) {
         let shutdown = CancellationToken::new();
         let engine: Arc<dyn Engine> = match fs.str("engine").as_str() {
             "fake" => Arc::new(db_engine::Fake { delay: std::time::Duration::ZERO }),
-            "llama" => Arc::new(
+            kind @ ("llama" | "shel") => Arc::new(
                 db_engine::Llama::connect(db_engine::LlamaConfig {
+                    engine_name: (if kind == "shel" { db_engine::SHEL_ENGINE } else { db_engine::LLAMA_ENGINE }).to_owned(),
                     socket: PathBuf::from(fs.str("llama-socket")),
                     model_id: fs.str("text-model-id"),
                     model_path: PathBuf::from(fs.str("text-model")),

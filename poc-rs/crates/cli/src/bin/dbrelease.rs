@@ -459,13 +459,14 @@ fn build(args: &[String]) {
         if !models_dir.is_empty() {
             fail("-models-dir cannot be combined with text model flags");
         }
-        if !m.runtime.engine.name.is_empty() && m.runtime.engine.name != "llama.cpp" {
-            fail("-engine must be llama.cpp for a text model release");
+        let engine = if m.runtime.engine.name.is_empty() { db_engine::LLAMA_ENGINE.to_owned() } else { m.runtime.engine.name.clone() };
+        if engine != db_engine::LLAMA_ENGINE && engine != db_engine::SHEL_ENGINE {
+            fail("-engine must be llama.cpp or strix-halo-engine-lab for a text model release");
         }
         eprintln!("hashing approved GGUF text model and workflow...");
         let (workflows, models) =
             db_engine::llama_release(&text_model_id, Path::new(&text_model), Path::new(&text_workflow)).unwrap_or_else(|e| fail(e));
-        m.runtime.engine = Artifact { name: "llama.cpp".to_owned(), ..Artifact::default() };
+        m.runtime.engine = Artifact { name: engine, ..Artifact::default() };
         m.runtime.workflows = Some(workflows);
         m.runtime.models = Some(models);
     }

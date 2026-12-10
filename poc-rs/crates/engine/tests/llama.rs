@@ -186,6 +186,7 @@ async fn env() -> Env {
         }
     });
     let cfg = LlamaConfig {
+        engine_name: db_engine::LLAMA_ENGINE.to_owned(),
         socket,
         model_id: MODEL.to_owned(),
         model_path,

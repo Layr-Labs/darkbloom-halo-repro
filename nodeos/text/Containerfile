@@ -106,6 +106,47 @@ RUN --network=none test -n "$LLAMA_SOURCE_SHA256" && test -n "$LLAMA_BUILD_NUMBE
  && (cd /stage && find . -type f -print0 | sort -z | xargs -0 sha256sum) >/stage-files.sha256 \
  && cat /stage-files.sha256
 
+# The Inkling 2 Mini engine: strix-halo-engine-lab ("shel") strix-serve,
+# single Halo, HIP for gfx1151, from the GitHub tarball that shel-source.json
+# pins (build.sh prepare checks size and SHA-256; this stage checks the
+# SHA-256 again). It starts from the llama-build stage, the same compiler and
+# ROCm SDK packages, and compiles with no network. The CMake options are
+# shel's documented HIP build (docs/models/inkling2-mini) with OpenSSL off,
+# plus ours: the commit for shel's build identity (a tarball has no Git
+# metadata), no RPATH and no -Werror (Debian's hardening flags can add
+# warnings). Only strix-serve and shel's model descriptions (models/*.toml,
+# read through --registry-root) leave the stage, with the same RELRO,
+# bind-now and RPATH checks as llama-server.
+FROM llama-build AS shel-build
+ARG SHEL_SOURCE_SHA256
+ARG SHEL_COMMIT
+COPY build/shel/shel.tar.gz /shel/shel.tar.gz
+RUN --network=none test -n "$SHEL_SOURCE_SHA256" && test -n "$SHEL_COMMIT" \
+ && printf '%s  /shel/shel.tar.gz\n' "$SHEL_SOURCE_SHA256" | sha256sum -c - \
+ && mkdir /shel/src && tar -xzf /shel/shel.tar.gz -C /shel/src --strip-components=1 --no-same-owner \
+ && export DEB_BUILD_MAINT_OPTIONS=hardening=+all DEB_CFLAGS_MAINT_STRIP=-g DEB_CXXFLAGS_MAINT_STRIP=-g \
+ && eval "$(dpkg-buildflags --export=sh)" \
+ && rocm="$(/opt/rocm/bin/hipconfig -R)" && hipcxx="$(/opt/rocm/bin/hipconfig -l)/clang++" \
+ && cmake -S /shel/src -B /shel/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_HIP_ARCHITECTURES=gfx1151 -DSTRIX_HIP_ARCHS=gfx1151 -DCMAKE_HIP_COMPILER="$hipcxx" \
+      -DCMAKE_HIP_COMPILER_ROCM_ROOT="$rocm" -DCMAKE_PREFIX_PATH="$rocm" -DSTRIX_ENABLE_HIP_RUNTIME=ON \
+      -DSTRIX_USE_OPENSSL_SHA256=OFF -DBUILD_TESTING=OFF \
+      -DSTRIX_SOURCE_GIT_SHA="$SHEL_COMMIT" -DCMAKE_SKIP_RPATH=ON -DSTRIX_WARNINGS_AS_ERRORS=OFF \
+ && cmake --build /shel/build -j"$(nproc)" --target strix-serve \
+ && mkdir -p /shel-stage/usr/bin /shel-stage/usr/share/darkbloom/shel \
+ && cp /shel/build/strix-serve /shel-stage/usr/bin/ && chmod 0755 /shel-stage/usr/bin/strix-serve \
+ && cp -r /shel/src/models /shel-stage/usr/share/darkbloom/shel/models \
+ && test -s /shel-stage/usr/share/darkbloom/shel/models/registry.toml \
+ && test -s /shel-stage/usr/share/darkbloom/shel/models/inkling2-mini.toml \
+ && find /shel-stage/usr/share/darkbloom/shel -type d -exec chmod 0755 {} + \
+ && find /shel-stage/usr/share/darkbloom/shel -type f -exec chmod 0644 {} + \
+ && f=/shel-stage/usr/bin/strix-serve && ldd "$f" >/shel/ldd.txt \
+ && ! grep -q 'not found' /shel/ldd.txt && ! grep -q '/shel/' /shel/ldd.txt && grep -q 'libamdhip64\.so' /shel/ldd.txt \
+ && { readelf -lW "$f" | grep -q GNU_RELRO && readelf -dW "$f" | grep -qE 'BIND_NOW|FLAGS_1.*NOW' \
+      && ! readelf -dW "$f" | grep -qE 'RPATH|RUNPATH' || { echo "not hardened or not self-contained: $f"; exit 1; }; } \
+ && (cd /shel-stage && find . -type f -print0 | sort -z | xargs -0 sha256sum) >/shel-files.sha256 \
+ && cat /shel-files.sha256
+
 FROM ${BASE}
 ARG ROCM_VERSION
 ARG THEROCK_VERSION
@@ -151,6 +192,14 @@ RUN (cd / && sha256sum -c --quiet /usr/share/darkbloom/llama-files.sha256) \
  && rm /tmp/llama-dependencies \
  && test -z "$(dpkg-query -W -f='${Package}\n' 'llama.cpp*' 'libllama*' 'libggml*' 2>/dev/null)" \
  && /usr/bin/llama-server --version
+# The Inkling 2 Mini engine from the shel-build stage (dbnode-llama.service
+# runs it behind the contract socket; llama-server stays installed, unused).
+COPY --from=shel-build /shel-stage/ /
+COPY --from=shel-build /shel-files.sha256 /usr/share/darkbloom/shel-files.sha256
+RUN (cd / && sha256sum -c --quiet /usr/share/darkbloom/shel-files.sha256) \
+ && ldd /usr/bin/strix-serve >/tmp/shel-dependencies \
+ && ! grep -q 'not found' /tmp/shel-dependencies \
+ && rm /tmp/shel-dependencies
 
 # AMD PMF opens signed trusted applications through amdtee. The vendor bundles
 # those TA files in amd64-microcode, separately from the graphics firmware.

@@ -63,11 +63,22 @@ def contract_errors(contract):
     args = contract["args"]
     for arg in args:
         if any(arg == p or arg.startswith(p) for p in contract["denied_arg_prefixes"]):
-            errors.append(f"contract: llama-server argument {arg} is denied")
-    if args[args.index("--host") + 1] != contract["socket"] or not contract["socket"].endswith(".sock"):
-        errors.append("contract: --host must be the contract socket (a .sock path)")
-    if args.count("--parallel") != 1 or args[args.index("--parallel") + 1] != "1":
-        errors.append("contract: llama-server must run one slot")
+            errors.append(f"contract: engine argument {arg} is denied")
+    if contract.get("engine") == "shel":
+        # strix-serve behind shel-engine.py: the socket, loopback only, one slot.
+        def value(flag):
+            return args[args.index(flag) + 1] if flag in args else None
+        if value("--socket") != contract["socket"] or not contract["socket"].endswith(".sock"):
+            errors.append("contract: --socket must be the contract socket (a .sock path)")
+        if value("--bind") != "127.0.0.1":
+            errors.append("contract: strix-serve must bind 127.0.0.1")
+        if args.count("--slots") != 1 or value("--slots") != "1":
+            errors.append("contract: strix-serve must run one slot")
+    else:
+        if args[args.index("--host") + 1] != contract["socket"] or not contract["socket"].endswith(".sock"):
+            errors.append("contract: --host must be the contract socket (a .sock path)")
+        if args.count("--parallel") != 1 or args[args.index("--parallel") + 1] != "1":
+            errors.append("contract: llama-server must run one slot")
     for key in list(contract["environment"]) + contract["environment_file_keys"]:
         if key.startswith(tuple(contract["denied_environment_prefixes"])):
             errors.append(f"contract: environment variable {key} is denied")
@@ -103,6 +114,8 @@ def unit_errors(view, contract, kg):
                 "ReadWritePaths", "BindPaths", "StateDirectory", "CacheDirectory", "LogsDirectory",
                 "ConfigurationDirectory", "WorkingDirectory", "IPAddressAllow", "NetworkNamespacePath",
                 "JoinsNamespaceOf", "IPCNamespacePath", "AmbientCapabilities", "DynamicUser"):
+        if key == "IPAddressAllow" and s.get(key) and s.get(key) == contract.get("ip_address_allow"):
+            continue
         if s.get(key):
             errors.append(f"{name}: {key}= is not allowed by the contract")
     runtime = contract["runtime_directory"]
@@ -112,7 +125,10 @@ def unit_errors(view, contract, kg):
         errors.append(f"{name}: must run as {runtime['user']}:{runtime['group']}")
     if last(s.get("RuntimeDirectoryPreserve", []), "no") != "no":
         errors.append(f"{name}: the runtime directory must be removed at each stop")
-    for key, value in FIXED.items():
+    fixed = dict(FIXED)
+    if contract.get("restrict_address_families"):
+        fixed["RestrictAddressFamilies"] = [contract["restrict_address_families"]]
+    for key, value in fixed.items():
         if s.get(key) != value:
             errors.append(f"{name}: {key}= is {s.get(key)}, the contract needs {value}")
     if s.get("MemoryMax") != [contract["memory_max"]]:

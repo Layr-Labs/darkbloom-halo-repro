@@ -45,9 +45,19 @@ fn request_timeout() -> Duration {
     job_deadline(db_wire::MAX_TEXT_TOKENS)
 }
 
-/// A llama.cpp instance serving one pinned GGUF text model.
+/// The engine name of llama-server in the release and the attestation.
+pub const LLAMA_ENGINE: &str = "llama.cpp";
+/// The engine name of strix-halo-engine-lab's `strix-serve`, which the same
+/// adapter drives through the same socket and request (single Halo).
+pub const SHEL_ENGINE: &str = "strix-halo-engine-lab";
+
+/// A llama.cpp instance serving one pinned GGUF text model, or
+/// strix-halo-engine-lab's `strix-serve` behind the same socket.
 #[derive(Debug, Clone)]
 pub struct LlamaConfig {
+    /// [`LLAMA_ENGINE`] or [`SHEL_ENGINE`]: the engine name the agent
+    /// attests, which the release must pin.
+    pub engine_name: String,
     /// llama-server's UNIX socket (absolute path), e.g.
     /// `/run/dbnode-llama/run/llama.sock`. llama-server has no other listener.
     pub socket: PathBuf,
@@ -139,17 +149,23 @@ fn workflow_artifact(path: &Path) -> Result<Artifact, EngineError> {
 
 fn model_artifact(path: &Path) -> Result<Artifact, EngineError> {
     let mut file = std::fs::File::open(path).map_err(|_| EngineError("llama model file is unavailable".to_owned()))?;
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).map_err(|_| EngineError("llama model header is invalid".to_owned()))?;
-    if &magic != b"GGUF" {
-        return Err(EngineError("llama model is not a GGUF file".to_owned()));
-    }
-    // Always read and hash the full GGUF. An mtime/size hash cache is not a
+    let mut head = [0u8; 9];
+    file.read_exact(&mut head).map_err(|_| EngineError("llama model header is invalid".to_owned()))?;
+    // A GGUF (llama-server) or a safetensors checkpoint (strix-halo-engine-lab:
+    // an 8-byte little-endian header length, then the JSON header).
+    let name = if &head[..4] == b"GGUF" {
+        "model.gguf"
+    } else if head[8] == b'{' && u64::from_le_bytes([head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7]]) < (100 << 20) {
+        "model.safetensors"
+    } else {
+        return Err(EngineError("llama model is not a GGUF or safetensors file".to_owned()));
+    };
+    // Always read and hash the full file. An mtime/size hash cache is not a
     // production integrity check, even when the model is many gigabytes.
     let (digest, bytes) = db_release::file_sha256(path).map_err(|_| EngineError("llama model file cannot be hashed".to_owned()))?;
     let sha256 = hex::encode(digest);
     // Logical deployed artifact name, independent of the source filename.
-    Ok(Artifact { name: "model.gguf".to_owned(), sha256, bytes: i64::try_from(bytes).unwrap_or(i64::MAX) })
+    Ok(Artifact { name: name.to_owned(), sha256, bytes: i64::try_from(bytes).unwrap_or(i64::MAX) })
 }
 
 fn valid_model_id(id: &str) -> bool {
@@ -172,6 +188,9 @@ impl Llama {
     /// Verifies the workflow and every GGUF byte, then requests and waits
     /// for a fresh supervised llama-server before serving consumer jobs.
     pub async fn connect(cfg: LlamaConfig) -> Result<Self, EngineError> {
+        if cfg.engine_name != LLAMA_ENGINE && cfg.engine_name != SHEL_ENGINE {
+            return Err(EngineError("text engine name is not llama.cpp or strix-halo-engine-lab".to_owned()));
+        }
         if !valid_model_id(&cfg.model_id) || !(1..=db_wire::MAX_TEXT_TOKENS).contains(&cfg.max_tokens) {
             return Err(EngineError("llama model ID or token limit is invalid".to_owned()));
         }
@@ -284,7 +303,7 @@ impl Llama {
 
 impl Engine for Llama {
     fn name(&self) -> String {
-        "llama.cpp".to_owned()
+        self.cfg.engine_name.clone()
     }
 
     fn workflows(&self) -> Vec<Artifact> {
