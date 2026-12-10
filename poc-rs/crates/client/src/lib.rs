@@ -454,8 +454,7 @@ impl Client {
                 let inclusion = inclusion.ok_or_else(|| invalid("bundle carries no release inclusion proof"))?;
                 let log_key = self.release_log_key.as_ref().ok_or_else(|| invalid("no pinned release-log key"))?;
                 inclusion.verify(log_key).map_err(|e| invalid(e.to_string()))?;
-                let env: Envelope =
-                    db_gojson::from_slice(&inclusion.envelope).map_err(|e| invalid(format!("release envelope: {e}")))?;
+                let env: Envelope = db_gojson::from_slice(&inclusion.envelope).map_err(|e| invalid(format!("release envelope: {e}")))?;
                 let policy = Policy {
                     keys: self.release_keys.clone(),
                     threshold: self.release_threshold.max(1),
@@ -470,8 +469,7 @@ impl Client {
             }
         };
         // A host-OS provider quotes the UKI set, as the coordinator's uki profile asks.
-        let required_pcrs =
-            if manifest.boot.path == "uki" || releases.is_empty() { UKI_PCRS.to_vec() } else { DEFAULT_PCRS.to_vec() };
+        let required_pcrs = if manifest.boot.path == "uki" || releases.is_empty() { UKI_PCRS.to_vec() } else { DEFAULT_PCRS.to_vec() };
         // 3. Everything else, with the same verifier the coordinator runs.
         let vf = Verifier {
             bundle: self.bundle.clone(),
@@ -554,7 +552,8 @@ impl Client {
         let ver = self.verify(provider_id).await?;
         if kind == "text" {
             // host-os: only for a provider this consumer lists (verify grants it to no other).
-            if !matches!(ver.verdict.tier, Tier::Attested | Tier::AttestedEncryptedMemory | Tier::HostOs) || ver.verdict.bound_key.is_none() {
+            if !matches!(ver.verdict.tier, Tier::Attested | Tier::AttestedEncryptedMemory | Tier::HostOs) || ver.verdict.bound_key.is_none()
+            {
                 return Err(invalid("private text requires an approved boot and a TPM-bound job key"));
             }
             if !ver.statement.runtime.models.iter().any(|m| m.id == r.model)
