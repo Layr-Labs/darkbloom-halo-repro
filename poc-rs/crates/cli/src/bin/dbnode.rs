@@ -429,17 +429,17 @@ async fn demo_phase(label: &str, millis: u64) {
 async fn demo_led(handle: LedHandle, repeat: bool) {
     loop {
         handle.set_leased();
-        demo_phase("Darkbloom Blue (Idle / Ready)", 2500).await;
+        demo_phase("Darkbloom Core — Idle / Ready", 3500).await;
 
-        println!("Processing Ring (Active Inference)");
+        println!("Darkbloom Core — Request Arrival + Active Surge");
         let mut job = handle.job_queued();
         job.mark_running();
-        for _ in 0..15 {
+        for _ in 0..16 {
             tokio::time::sleep(Duration::from_millis(300)).await;
             job.progress();
         }
 
-        println!("Processing Ring (Heavy Load — queued + 90% GPU)");
+        println!("Darkbloom Core — Heavy Load Surge (queued + 90% GPU)");
         let queued = [handle.job_queued(), handle.job_queued(), handle.job_queued()];
         handle.update_gpu_busy(Some(90));
         for _ in 0..15 {
@@ -450,14 +450,14 @@ async fn demo_led(handle: LedHandle, repeat: bool) {
         drop(queued);
         handle.update_gpu_busy(None);
         job.mark_done();
-        demo_phase("Receipt Verified -> Darkbloom Blue", 2000).await;
+        demo_phase("Darkbloom Core — Receipt Verified -> Smooth Exhale -> Ready", 3500).await;
 
         handle.set_connecting();
-        demo_phase("Connecting -> TPM Attesting -> Ready", 1800).await;
+        demo_phase("Darkbloom Core — Connecting -> TPM Attesting -> Ready", 2200).await;
         handle.set_attesting();
-        tokio::time::sleep(Duration::from_millis(2000)).await;
+        tokio::time::sleep(Duration::from_millis(2200)).await;
         handle.set_leased();
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        tokio::time::sleep(Duration::from_millis(1800)).await;
         if !repeat {
             break;
         }
@@ -488,7 +488,10 @@ async fn watch_llama(handle: LedHandle, addr: &str) -> std::io::Result<()> {
         handle.set_phase_active(active);
         let load = 0.25 * metrics.requests_processing.max(0.0) + 0.12 * metrics.requests_deferred.max(0.0);
         handle.set_traffic_intensity(load.min(1.0) as f32);
-        if previous.is_some_and(is_processing) && !active {
+        let was_active = previous.is_some_and(is_processing);
+        if !was_active && active {
+            handle.trigger_burst(BurstKind::Arrival);
+        } else if was_active && !active {
             handle.trigger_burst(BurstKind::Receipt);
         } else if previous.is_some_and(|last| {
             metrics.tokens_predicted_total > last.tokens_predicted_total || metrics.prompt_tokens_total > last.prompt_tokens_total
