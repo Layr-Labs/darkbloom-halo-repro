@@ -200,7 +200,7 @@ impl Llama {
         let Some(dir) = cfg.recycle.clone() else {
             return Err(EngineError("llama process recycling is required for private text".to_owned()));
         };
-        let http = LlamaHttp::new(&cfg.socket)?;
+        let http = LlamaHttp::new(&cfg.socket, cfg.engine_name != SHEL_ENGINE)?;
         let hash_cfg = cfg.clone();
         let (workflow, model_file) = tokio::task::spawn_blocking(move || {
             Ok::<_, EngineError>((workflow_artifact(&hash_cfg.workflow_path)?, model_artifact(&hash_cfg.model_path)?))
@@ -345,6 +345,10 @@ const ORIGIN: &str = "http://localhost";
 #[derive(Clone)]
 struct LlamaHttp {
     client: reqwest::Client,
+    /// strix-serve (strix-halo-engine-lab) refuses any `seed` with HTTP 400
+    /// ("unsupported or invalid request field: seed"), the warm-up included,
+    /// so the shel engine gets no seed; its requests are greedy.
+    send_seed: bool,
 }
 
 #[derive(Serialize)]
@@ -353,7 +357,8 @@ struct CompletionRequest<'a> {
     prompt: &'a str,
     max_tokens: i64,
     temperature: i32,
-    seed: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<i64>,
     cache_prompt: bool,
     stream: bool,
 }
@@ -426,7 +431,7 @@ struct Usage {
 }
 
 impl LlamaHttp {
-    fn new(socket: &Path) -> Result<Self, EngineError> {
+    fn new(socket: &Path, send_seed: bool) -> Result<Self, EngineError> {
         if !socket.is_absolute() || socket.as_os_str().len() > 107 {
             return Err(EngineError("llama socket must be an absolute UNIX socket path".to_owned()));
         }
@@ -443,7 +448,7 @@ impl LlamaHttp {
             .tls_backend_preconfigured(no_tls)
             .build()
             .map_err(|_| EngineError("llama HTTP client configuration failed".to_owned()))?;
-        Ok(Self { client })
+        Ok(Self { client, send_seed })
     }
 
     async fn health(&self) -> bool {
@@ -461,7 +466,7 @@ impl LlamaHttp {
             prompt: &req.prompt,
             max_tokens: req.max_tokens,
             temperature: 0,
-            seed: req.seed,
+            seed: self.send_seed.then_some(req.seed),
             cache_prompt: false,
             stream: false,
         };
