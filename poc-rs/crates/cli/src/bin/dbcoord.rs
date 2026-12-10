@@ -4,7 +4,7 @@
 //! dbcoord -listen 127.0.0.1:8787 -state state/ -pluton-certs ../certs/amd-pluton \
 //!   -releases releases/ -release-pub keys/release.pub -min-svn 1 \
 //!   -provider-token-file FILE=account -consumer-key-file FILE [-dev-root devca/dev-root.pem -allow-dev-releases] \
-//!   [-tls-cert tls/server.pem -tls-key tls/server.key] [-capture-attestation private-dir/] \
+//!   [-tls-cert tls/server.pem -tls-key tls/server.key] [-capture-attestation private-dir/] [-host-provider ID] \
 //!   [-live-assets page/ -live-own-provider ID -live-to-providers -live-screens]
 //! dbcoord devcert -out tls/ -hosts 127.0.0.1,localhost      (development TLS certificate)
 //! ```
@@ -99,6 +99,10 @@ fn main() {
         .uint("min-svn", 1, "release security-version floor")
         .int("release-threshold", 1, "signatures required from distinct trusted release keys")
         .boolean("allow-dev-releases", false, "accept channel=dev releases")
+        .multi(
+            "host-provider",
+            "provider ID admitted at tier host-os when no release matches its boot (its owner's OS, demo traffic only; genuine AMD TPM still required)",
+        )
         .duration("challenge", Duration::from_secs(30), "attestation challenge interval")
         .duration("lease", Duration::ZERO, "serving lease TTL (default 3x challenge)")
         .string("live-assets", "", "directory with the booth page (index.html and assets), served at /live/")
@@ -221,11 +225,15 @@ fn main() {
         }),
         allow_dev_roots: !dev_roots.is_empty(),
         required_pcrs,
+        host_providers: fs.multi_values("host-provider"),
         ..Verifier::default()
     };
     // Development tiers (swtpm roots, or real hardware on a dev-channel OS)
     // are only routable when explicitly allowed; they never carry private data.
     let min_tier = if !dev_roots.is_empty() || allow_dev_releases { Tier::DevSimulated } else { Tier::Attested };
+    for id in &verifier.host_providers {
+        logf!(logger, "WARNING: provider {id} is admitted at tier host-os without a release (-host-provider)");
+    }
     let releases_count = verifier.releases.len();
     write_pub(&state.join("enrollment.pub"), &enrollment_key);
     write_pub(&state.join("release-log.pub"), &log_key);

@@ -12,7 +12,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use db_gojson::GoTime;
 use db_log::logf;
-use db_tpmattest::{Evidence, Expect};
+use db_tpmattest::{Evidence, Expect, Tier};
 use db_wire as wire;
 use ed25519_dalek::Signer as _;
 use futures_util::stream::SplitStream;
@@ -479,7 +479,8 @@ async fn verify_attestation(s: &Arc<Server>, p: &Arc<Provider>, a: wire::Attesta
         let reasons: Vec<String> = v.failed().iter().map(|c| format!("{}: {}", c.name, c.detail)).collect();
         return Err(AttestError::Fatal(format!("attestation rejected: {}", reasons.join("; "))));
     }
-    if v.tier.rank() < s.min_tier.rank() {
+    // host-os: granted by the verifier only to an operator-listed provider.
+    if v.tier.rank() < s.min_tier.rank() && v.tier != Tier::HostOs {
         revoke(s, p, "tier below minimum");
         return Err(AttestError::Fatal(format!("tier {} is below the minimum {}", v.tier, s.min_tier)));
     }

@@ -238,3 +238,34 @@ fn tiers() {
     h.att.flush_bound(&bk);
     t.finish();
 }
+
+/// A provider with no matching release: rejected, unless the operator lists
+/// its ID as a host-OS provider, and then only on a genuine (production)
+/// endorsement root.
+#[test]
+fn host_os_provider() {
+    let Some(mut h) = Harness::new() else { return };
+    h.activate();
+    let ex = expect("session-1", "acct-1", true);
+    h.vf.releases.clear();
+    let ev = h.attest(&h.stmt);
+    let v = h.evaluate(&ev, &ex);
+    assert!(!v.ok && v.tier == Tier::Rejected, "no release: ok={} tier={}", v.ok, v.tier);
+
+    // Listed, but on the dev (swtpm) root: still rejected.
+    h.vf.host_providers = vec![h.att.provider_id()];
+    let v = h.evaluate(&ev, &ex);
+    assert!(!v.ok, "host-os needs a genuine AMD endorsement root");
+
+    // Listed on a production root: host-os, labelled, never attested.
+    h.vf.bundle.roots[0].production = true;
+    let v = h.evaluate(&ev, &ex);
+    assert!(v.ok && v.tier == Tier::HostOs, "listed host provider: ok={} tier={} {:?}", v.ok, v.tier, v.failed());
+    assert_eq!(v.release, db_tpmattest::HOST_OS_RELEASE);
+    assert!(v.manifest.is_none());
+
+    // Another provider ID in the list does not admit this one.
+    h.vf.host_providers = vec!["0".repeat(32)];
+    let v = h.evaluate(&ev, &ex);
+    assert!(!v.ok, "an unlisted provider stays rejected");
+}
