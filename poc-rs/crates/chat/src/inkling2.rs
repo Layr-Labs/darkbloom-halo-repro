@@ -31,6 +31,7 @@ const TEXT: &str = "<|content_text|>";
 const END: &str = "<|end_message|>";
 const MODEL: &str = "<|message_model|>";
 const END_SAMPLING: &str = "<|content_model_end_sampling|>";
+const THINKING: &str = "<|content_thinking|>";
 /// The effort frame for `reasoning_effort = "none"` (effort 0).
 pub(crate) const EFFORT_FRAME: &str = "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>";
 
@@ -85,14 +86,23 @@ pub fn estimate_tokens(text: &str) -> usize {
     text.len().div_ceil(3)
 }
 
-/// The reply text: the model frame's markers that the engine left at the
-/// start or end (it skips special tokens when it decodes, so usually there
-/// are none) and blank space around the reply, removed.
+/// The reply text. strix-halo-engine-lab returns the model's frames as it
+/// wrote them, special tokens included, also with effort none (seen on
+/// halo-2, 2026-12-10):
+/// `<|message_model|><|content_thinking|>...<|end_message|><|message_model|><|content_text|>ANSWER<|end_message|>`.
+/// The reply is the text of the first `<|content_text|>` frame, up to its
+/// `<|end_message|>` (or the end, when the token cap cut it). With no text
+/// frame (the cap cut the thinking), it is the text with the frame markers
+/// removed, so no reply text is lost.
 pub fn clean_reply(text: &str) -> &str {
+    if let Some(i) = text.find(TEXT) {
+        let rest = text.get(i + TEXT.len()..).unwrap_or_default();
+        return rest.get(..rest.find(END).unwrap_or(rest.len())).unwrap_or(rest).trim();
+    }
     let mut s = text.trim();
     loop {
         let before = s;
-        for p in [MODEL, TEXT] {
+        for p in [MODEL, THINKING, TEXT] {
             s = s.strip_prefix(p).unwrap_or(s).trim_start();
         }
         for t in [END_SAMPLING, END] {
@@ -170,10 +180,15 @@ mod tests {
     }
 
     #[test]
-    fn clean_reply_removes_frame_markers_and_blank_space() {
+    fn clean_reply_keeps_the_text_frame_only() {
         assert_eq!(clean_reply("Answer."), "Answer.");
+        assert_eq!(
+            clean_reply("<|message_model|><|content_thinking|>plan<|end_message|><|message_model|><|content_text|> Answer.\n<|end_message|>"),
+            "Answer."
+        );
         assert_eq!(clean_reply("<|message_model|><|content_text|>Answer.<|end_message|><|content_model_end_sampling|>\n"), "Answer.");
-        assert_eq!(clean_reply("  Answer with <|end_message|> inside. "), "Answer with <|end_message|> inside.");
+        assert_eq!(clean_reply("<|message_model|><|content_text|>cut by the cap"), "cut by the cap");
+        assert_eq!(clean_reply("<|message_model|><|content_thinking|>only thinking"), "only thinking");
         assert_eq!(clean_reply("\n"), "");
     }
 }
