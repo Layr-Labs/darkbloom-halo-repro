@@ -210,3 +210,33 @@ Use [runbook step 3](../../RUNBOOK.md#3-sign-install-and-take-a-calibration-capt
 to sign and install. The signer produces `signed.efi`, `signed.efi.sha256` and
 `signer-environment.txt`. Transfer the signed EFI image and its checksum
 to the Halo. Keep the private key on the signer.
+
+### AMD Halo RGB light bar
+
+The AMD Ryzen AI Halo light bar stays lit in Darkbloom blue by default. It holds
+a steady blue when ready, breathes gently while connecting, and shimmers ice blue
+during TPM attestation.
+
+Active traffic drives an orbital processing ring with a quick ice-blue crest
+and a longer fade into deep cobalt. During inference, the ring speeds up as
+queue and GPU load rise. Job arrivals, token progress, and receipts add ice-blue
+flashes. Errors pulse twice in deep cobalt.
+
+`dbnode run -led-theme darkbloom` selects the default palette. The other themes
+are `aurora`, `ocean`, and `ember`. Use `-led-dir PATH` to point at a different
+sysfs directory, or `-led-dir=` to disable the light bar.
+
+- `dbnode led status` shows the available channels, limits, and current settings.
+- `dbnode led set -rgb R,G,B [-brightness N]` writes raw intensities and leaves
+  them set. Brightness defaults to the device maximum.
+- `dbnode led demo [-theme NAME] [-loop]` plays the lifecycle and job cues.
+- `dbnode led watch-llama [-llama-url http://127.0.0.1:18562] [-theme NAME]`
+  uses aggregate loopback llama-server metrics and AMD GPU utilization.
+- `dbnode led watch-net [-iface AUTO] [-threshold-kbps 16] [-peak-kbps 4096]
+  [-theme NAME]` uses aggregate sent and received bytes.
+
+Every subcommand accepts `-led-dir PATH`. The demo and watchers restore the
+prior settings on Ctrl+C. The agent continues serving if the device is absent
+or unwritable. The udev rule allows the `dbnode` group to write the two LED
+attributes, and the service grants optional write access to those same paths
+under its existing kernel and device restrictions.

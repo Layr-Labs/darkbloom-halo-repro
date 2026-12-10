@@ -1,0 +1,2 @@
+# Allow dbnode to drive the AMD Halo multicolor light bar without root privilege.
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="amd_halo:multicolor:status", RUN+="/usr/bin/chgrp dbnode /sys%p/brightness /sys%p/multi_intensity", RUN+="/usr/bin/chmod 0660 /sys%p/brightness /sys%p/multi_intensity"
