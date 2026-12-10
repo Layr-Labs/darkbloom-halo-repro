@@ -236,7 +236,7 @@ limit and the model's chat template:
 | `qwen4-35b-a3b-q4-k-m` | Qwen4 35B A3B | `llama-text-greedy-v1` | 4096 | 1024 | 300 s | Qwen4 ChatML, thinking off |
 | `deepseek-v4.1-flash-1017-q2` | DeepSeek V4.1 Flash | `shel-text-greedy-v1` | 4096 | 1024 | 300 s | DeepSeek V4.1 encoding, chat mode (thinking off) |
 | `gemma4-26b-a4b-it-q4-0` | Gemma 4 26B A4B | `llama-text-greedy-v1` | 4096 | 1024 | 300 s | Gemma 4 template, thinking off |
-| `qwen4-35b-a3b-plasm-ud-q4-k-m` | Qwen4 35B A3B · Plasm | `llama-text-greedy-v1` | 2048 | 1024 | 300 s | Qwen4 ChatML, thinking off |
+| `qwen4-35b-a3b-plasm-ud-q4-k-m` | Qwen4 35B A3B · Plasm | `llama-text-greedy-v1` | 1048572 | 1024 | 300 s | Qwen4 ChatML, thinking off |
 
 The DeepSeek row is for the two-Halo pair that runs strix-halo-engine-lab. No release serves it yet. Its model ID and
 workflow are proposals: the pair's release must list the same model ID, and the pair's engine adapter must name the
@@ -249,8 +249,10 @@ The Gemma 4 row runs on the same text engine as Qwen4 (llama-server in the text 
 `d208665ab1cd3a69f7a9a4bc59430e8448c8093d9b06334f566ac59d6d504a03`).
 
 The Plasm row is the same Qwen4 model on Plasm's engine (MTP=3, greedy) with Unsloth's UD-Q4_K_M file, so it uses the
-Qwen4 template; the file has the same special tokens. Plasm's context is 2,048 tokens, prompt and reply together: with
-`max_tokens` 1024, a prompt has 960 estimated tokens (about 2,880 bytes).
+Qwen4 template; the file has the same special tokens. Plasm's full-context build holds 1,048,572 tokens, prompt and
+reply together, so the bridge's 8 KiB prompt cap bounds a chat on this row, not the context. Its provider may run the
+agent on its owner's OS with no release; the bridge then needs `-host-provider` with that provider's ID (tier
+`host-os`).
 
 To add a model, add its template to `crates/chat/src/template.rs` (one `Template` variant, rendered in its own module
 with its own special-token list from a generator in `tools/text-model/`), then its row to the table. A model never

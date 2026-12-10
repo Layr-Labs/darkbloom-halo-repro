@@ -115,17 +115,16 @@ pub static TABLE: &[ModelSpec] = &[
     // `tools/text-model/gguf-special-tokens.py` gives the same 33 special
     // tokens for it as `qwen4-special-tokens.txt`.
     //
-    // Plasm's context is 2,048 tokens, prompt and reply together. A prompt
-    // fits when its estimate plus `max_tokens` plus the margin fit the
-    // context, so 1,024 reply tokens leave 960 estimated prompt tokens
-    // (about 2,880 bytes, older messages trimmed first). The job time limit
-    // is Qwen4's: Plasm loads its model again when the engine restarts,
-    // which is after a job, not in it.
+    // Plasm's full-context serve build holds 1,048,572 tokens, prompt and
+    // reply together (1,048,576 positions less one MTP=3 verify step of 4).
+    // So the bridge's own 8 KiB prompt cap (`db_wire::MAX_PROMPT_BYTES`), not
+    // the context, bounds a chat here (older messages trimmed first). The
+    // engine is persistent (loaded once); the job time limit is Qwen4's.
     ModelSpec {
         id: "qwen4-35b-a3b-plasm-ud-q4-k-m",
         display_name: "Qwen4 35B A3B · Plasm",
         workflow: "llama-text-greedy-v1",
-        context_tokens: 2048,
+        context_tokens: 1_048_572,
         max_tokens: 1024,
         job_timeout: Duration::from_secs(300),
         template: Template::Qwen4ThinkingOff,
@@ -237,23 +236,24 @@ mod tests {
     }
 
     #[test]
-    fn the_release_table_has_qwen4_on_plasm_with_a_2048_token_context() {
+    fn the_release_table_has_qwen4_on_plasm_with_its_full_context() {
         use crate::template::{DEFAULT_SYSTEM_PROMPT, Message, Role, TooLong, build_prompt};
         let p = lookup("qwen4-35b-a3b-plasm-ud-q4-k-m").unwrap();
         assert_eq!(p.template, lookup("qwen4-35b-a3b-q4-k-m").unwrap().template);
         assert_eq!(
             (p.display_name, p.workflow, p.context_tokens, p.max_tokens, p.job_timeout),
-            ("Qwen4 35B A3B · Plasm", "llama-text-greedy-v1", 2048, 1024, Duration::from_secs(300))
+            ("Qwen4 35B A3B · Plasm", "llama-text-greedy-v1", 1_048_572, 1024, Duration::from_secs(300))
         );
-        // With the bridge's system prompt, a 2 KB question fits with the
-        // whole reply; a 3 KB one does not.
+        // The 8 KiB prompt cap, not the context, bounds a chat here: a 7 KB
+        // question fits with the whole reply; a 9 KB one does not.
         let ask = |n: usize| {
             let m = [Message::new(Role::User, "a".repeat(n))];
             build_prompt(p.template, &m, p.max_tokens, p.context_tokens, DEFAULT_SYSTEM_PROMPT).map(|b| b.trimmed)
         };
-        assert_eq!(ask(2000), Ok(0));
-        assert_eq!(ask(3000), Err(TooLong));
+        assert_eq!(ask(7000), Ok(0));
+        assert_eq!(ask(9000), Err(TooLong));
     }
+
 
     #[test]
     fn the_release_table_order_starts_with_qwen4() {
