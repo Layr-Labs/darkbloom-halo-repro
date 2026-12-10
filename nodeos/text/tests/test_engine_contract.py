@@ -115,7 +115,11 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(CONTRACT["budget"]["kiosk"]["jobs"], 1)
 
     def test_denied_arguments_and_environment_fail(self):
-        for arg in ("--spec-default", "--slots", "--metrics", "--port", "--cache-reuse", "--model-draft", "--mtp"):
+        if CONTRACT.get("engine") == "shel":
+            denied = ("--dflash", "--dspark", "--speculation", "--no-mtp", "--slots", "--metrics", "--cache-reuse", "--api-key")
+        else:
+            denied = ("--spec-default", "--slots", "--metrics", "--port", "--cache-reuse", "--model-draft", "--mtp")
+        for arg in denied:
             bad = copy.deepcopy(CONTRACT)
             bad["args"].append(arg)
             self.assertTrue(EC.contract_errors(bad), arg)
