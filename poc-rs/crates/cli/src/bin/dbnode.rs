@@ -483,11 +483,12 @@ async fn watch_llama(handle: LedHandle, addr: &str) -> std::io::Result<()> {
                 continue;
             }
         };
-        let active = metrics.requests_processing > 0.0;
+        let is_processing = |sample: led::LlamaMetrics| sample.requests_processing > 0.0 || sample.requests_deferred > 0.0;
+        let active = is_processing(metrics);
         handle.set_phase_active(active);
         let load = 0.25 * metrics.requests_processing.max(0.0) + 0.12 * metrics.requests_deferred.max(0.0);
         handle.set_traffic_intensity(load.min(1.0) as f32);
-        if previous.is_some_and(|last| last.requests_processing > 0.0) && !active {
+        if previous.is_some_and(is_processing) && !active {
             handle.trigger_burst(BurstKind::Receipt);
         } else if previous.is_some_and(|last| {
             metrics.tokens_predicted_total > last.tokens_predicted_total || metrics.prompt_tokens_total > last.prompt_tokens_total

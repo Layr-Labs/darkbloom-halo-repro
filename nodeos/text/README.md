@@ -213,14 +213,13 @@ to the Halo. Keep the private key on the signer.
 
 ### AMD Halo RGB light bar
 
-The AMD Ryzen AI Halo light bar stays lit in Darkbloom blue by default. It holds
-a steady blue when ready, breathes gently while connecting, and shimmers ice blue
-during TPM attestation.
+The AMD Ryzen AI Halo light bar holds steady Darkbloom blue (`#0B44FF`) when
+ready and breathes in the same blue while connecting or attesting. While
+processing, it pulses deeply about once a second and speeds up under load.
+Job arrivals and receipts flash at full brightness. Errors blink off twice.
 
-Active traffic drives an orbital processing ring with a quick ice-blue crest
-and a longer fade into deep cobalt. During inference, the ring speeds up as
-queue and GPU load rise. Job arrivals, token progress, and receipts add ice-blue
-flashes. Errors pulse twice in deep cobalt.
+The animator folds brightness into the channel intensities, so each changed
+frame takes one write after the device brightness is set to its maximum.
 
 `dbnode run -led-theme darkbloom` selects the default palette. The other themes
 are `aurora`, `ocean`, and `ember`. Use `-led-dir PATH` to point at a different

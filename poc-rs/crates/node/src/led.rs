@@ -64,6 +64,10 @@ fn ring_envelope(phase: f32) -> f32 {
     unit(primary + echo * (1.0 - primary))
 }
 
+fn processing_envelope(u: f32) -> f32 {
+    if u < 0.18 { (0.5 * PI * u / 0.18).sin().powi(2) } else { (0.5 + 0.5 * (PI * (u - 0.18) / 0.82).cos()).powf(2.2) }
+}
+
 fn mix(from: f32, to: f32, t: f32) -> f32 {
     from + (to - from) * t
 }
@@ -74,6 +78,9 @@ pub struct Rgb {
     pub g: f32,
     pub b: f32,
 }
+
+/// Darkbloom brand blue (#0B44FF) from darkbloom-lockup.svg.
+pub const DARKBLOOM_BLUE: Rgb = Rgb { r: 0.043, g: 0.267, b: 1.0 };
 
 impl Rgb {
     pub fn new(r: f32, g: f32, b: f32) -> Self {
@@ -191,15 +198,14 @@ impl LedHardware {
         self.channels.iter().zip(&self.channel_maxima).map(|(name, max)| level(name, *max)).collect()
     }
 
-    fn write(&mut self, state: SavedState, write_color: bool) -> io::Result<()> {
+    fn write(&mut self, state: SavedState, write_brightness: bool) -> io::Result<()> {
         // A partial write invalidates the cache so the next frame retries both attributes.
         self.applied = None;
-        if write_color {
-            let levels: Vec<String> = state.multi_intensity.iter().map(u32::to_string).collect();
-            self.write_attribute("multi_intensity", &levels.join(" "))?;
+        let levels: Vec<String> = state.multi_intensity.iter().map(u32::to_string).collect();
+        self.write_attribute("multi_intensity", &levels.join(" "))?;
+        if write_brightness {
+            self.write_attribute("brightness", &state.brightness.to_string())?;
         }
-        // Older multicolor drivers commit new channel levels on a brightness write.
-        self.write_attribute("brightness", &state.brightness.to_string())?;
         self.applied = Some(state);
         Ok(())
     }
@@ -209,6 +215,7 @@ impl LedHardware {
     }
 
     pub fn apply(&mut self, frame: Frame) -> io::Result<bool> {
+        let level = unit(frame.brightness);
         let multi_intensity = self.ordered(|name, max| {
             let value = match name {
                 "red" => frame.rgb.r,
@@ -216,14 +223,17 @@ impl LedHardware {
                 "blue" => frame.rgb.b,
                 _ => 0.0,
             };
-            quantize(value, max)
+            quantize(value * level, max)
         });
-        let brightness = quantize(frame.brightness, self.max_brightness);
+        let brightness = self.max_brightness;
         let state = SavedState { multi_intensity, brightness };
         if self.applied.as_ref() == Some(&state) {
             return Ok(false);
         }
-        self.write(state, brightness != 0)?;
+        // led-class-multicolor reapplies the current brightness on a multi_intensity write,
+        // triggering one Halo WMI update. Pin brightness at max and animate the channel levels.
+        let write_brightness = self.applied.as_ref().is_none_or(|previous| previous.brightness != brightness);
+        self.write(state, write_brightness)?;
         Ok(true)
     }
 
@@ -265,9 +275,9 @@ pub enum BurstKind {
 impl BurstKind {
     pub fn duration_secs(self) -> f32 {
         match self {
-            Self::Arrival => 0.28,
+            Self::Arrival => 0.30,
             Self::TokenPulse => 0.20,
-            Self::Receipt | Self::Error => 0.55,
+            Self::Receipt | Self::Error => 0.60,
         }
     }
 }
@@ -310,7 +320,7 @@ impl Choreographer {
     fn idle(&self, elapsed: f32) -> (Rgb, f32) {
         let rgb = Rgb::new;
         match self.theme {
-            Theme::Darkbloom => breathe(elapsed, 8.0, rgb(0.0, 0.34, 1.0), rgb(0.0, 0.38, 1.0), 0.74, 0.78),
+            Theme::Darkbloom => (DARKBLOOM_BLUE, 0.60),
             Theme::Aurora => breathe(elapsed, 6.0, rgb(0.06, 0.16, 0.42), rgb(0.14, 0.08, 0.46), 0.45, 0.60),
             Theme::Ocean => breathe(elapsed, 5.8, rgb(0.0, 0.08, 0.44), rgb(0.0, 0.18, 0.52), 0.45, 0.62),
             Theme::Ember => breathe(elapsed, 5.0, rgb(0.22, 0.06, 0.44), rgb(0.10, 0.12, 0.50), 0.45, 0.62),
@@ -319,7 +329,7 @@ impl Choreographer {
 
     fn active_freq(&self, intensity: f32) -> f32 {
         match self.theme {
-            Theme::Darkbloom => 0.75 + 1.10 * intensity,
+            Theme::Darkbloom => 0.9 + 0.5 * intensity,
             Theme::Aurora => 0.55 + 1.05 * intensity,
             Theme::Ocean => 0.60 + 1.10 * intensity,
             Theme::Ember => 0.80 + 1.25 * intensity,
@@ -328,14 +338,9 @@ impl Choreographer {
 
     fn active(&self, phase: f32, intensity: f32) -> (Rgb, f32) {
         let rgb = Rgb::new;
-        let r = ring_envelope(phase);
+        let r = if self.theme == Theme::Darkbloom { processing_envelope(phase) } else { ring_envelope(phase) };
         let color = match self.theme {
-            Theme::Darkbloom => {
-                let trough = rgb(0.0, 0.20, 1.0);
-                let mid = rgb(0.0, 0.48, 1.0);
-                let crest = rgb(0.28, 0.86, 1.0).lerp(rgb(0.48, 0.94, 1.0), (intensity - 0.5) * 2.0);
-                if r < 0.5 { trough.lerp(mid, r * 2.0) } else { mid.lerp(crest, (r - 0.5) * 2.0) }
-            }
+            Theme::Darkbloom => DARKBLOOM_BLUE,
             Theme::Aurora => {
                 let sapphire = rgb(0.04, 0.32, 1.0);
                 let aqua = rgb(0.0, 0.92, 0.85);
@@ -351,7 +356,8 @@ impl Choreographer {
             Theme::Ocean => rgb(0.0, 0.22, 1.0).lerp(rgb(0.0, 0.86, 0.96), r),
             Theme::Ember => rgb(0.0, 0.30, 1.0).lerp(rgb(0.55, 0.95, 1.0), r * mix(0.25, 1.0, intensity)),
         };
-        (color, mix(mix(0.42, 0.52, intensity), 1.0, r))
+        let trough = if self.theme == Theme::Darkbloom { 0.03 } else { mix(0.42, 0.52, intensity) };
+        (color, mix(trough, 1.0, r))
     }
 
     pub fn target_frame(&self, snap: &Snapshot, elapsed_secs: f32) -> Frame {
@@ -362,14 +368,9 @@ impl Choreographer {
     fn target_frame_with_ring(&self, snap: &Snapshot, elapsed_secs: f32, ring_phase: f32) -> Frame {
         let rgb = Rgb::new;
         let (color, level) = match snap.phase {
-            Phase::Connecting if self.theme == Theme::Darkbloom => {
-                breathe(elapsed_secs, 3.6, rgb(0.0, 0.24, 1.0), rgb(0.0, 0.32, 1.0), 0.48, 0.64)
-            }
+            Phase::Connecting if self.theme == Theme::Darkbloom => (DARKBLOOM_BLUE, mix(0.12, 0.40, wave(elapsed_secs / 3.0))),
             Phase::Connecting => (rgb(1.0, 0.42, 0.0), mix(0.18, 0.58, wave(elapsed_secs / 3.2))),
-            Phase::Attesting if self.theme == Theme::Darkbloom => {
-                let w = wave(elapsed_secs * 1.1);
-                (rgb(0.0, 0.30, 1.0).lerp(rgb(0.20, 0.78, 1.0), w), mix(0.64, 0.92, w))
-            }
+            Phase::Attesting if self.theme == Theme::Darkbloom => (DARKBLOOM_BLUE, mix(0.25, 0.75, wave(elapsed_secs / 1.6))),
             Phase::Attesting => {
                 let w = wave(elapsed_secs * 1.2);
                 (rgb(0.58, 0.12, 1.0).lerp(rgb(0.0, 0.88, 1.0), w), mix(0.80, 1.0, w))
@@ -383,7 +384,7 @@ impl Choreographer {
             }
             _ => (color, level),
         };
-        Frame::new(color, perceptual_brightness(level))
+        Frame::new(color, if self.theme == Theme::Darkbloom { level } else { perceptual_brightness(level) })
     }
 
     fn apply_burst(&self, kind: BurstKind, progress: f32, base_color: Rgb, base_level: f32) -> (Rgb, f32) {
@@ -391,28 +392,24 @@ impl Choreographer {
         let darkbloom = self.theme == Theme::Darkbloom;
         let (color, level, blend) = match kind {
             BurstKind::Arrival => {
-                let color = if darkbloom { rgb(0.42, 0.92, 1.0) } else { rgb(0.35, 0.94, 1.0) };
+                let color = if darkbloom { DARKBLOOM_BLUE } else { rgb(0.35, 0.94, 1.0) };
                 (color, 1.0, attack_decay(progress))
             }
+            BurstKind::TokenPulse if darkbloom => return (base_color, base_level),
             BurstKind::TokenPulse => {
                 let bell = (PI * progress).sin();
-                let (color, weight) = if darkbloom { (rgb(0.48, 0.96, 1.0), 0.42) } else { (rgb(0.18, 0.95, 1.0), 0.40) };
-                return (base_color.lerp(color, weight * bell), mix(base_level, 1.0, bell));
+                return (base_color.lerp(rgb(0.18, 0.95, 1.0), 0.40 * bell), mix(base_level, 1.0, bell));
             }
             BurstKind::Receipt => {
                 let color = match self.theme {
-                    Theme::Darkbloom => rgb(0.32, 0.92, 1.0),
+                    Theme::Darkbloom => DARKBLOOM_BLUE,
                     Theme::Aurora => rgb(0.10, 1.0, 0.72),
                     Theme::Ocean => rgb(0.05, 1.0, 0.78),
                     Theme::Ember => rgb(0.0, 1.0, 0.56),
                 };
                 (color, 1.0, attack_decay(progress))
             }
-            BurstKind::Error if darkbloom => {
-                let level = mix(0.95, 0.25, wave(progress * 2.0));
-                let edge = progress.min(1.0 - progress);
-                (rgb(0.08, 0.14, 1.0), level, wave(0.5 * unit(edge / 0.125)))
-            }
+            BurstKind::Error if darkbloom => (DARKBLOOM_BLUE, 0.0, wave(progress * 2.0)),
             BurstKind::Error => (rgb(1.0, 0.10, 0.06), 0.95, (TAU * progress).sin().abs()),
         };
         (base_color.lerp(color, blend), mix(base_level, level, blend))
@@ -425,7 +422,17 @@ impl Choreographer {
         }
         let target = self.target_frame_with_ring(snap, elapsed_secs, self.ring_phase);
         let frame = self.previous.map_or(target, |prev| {
-            let tau = if snap.phase == Phase::Active || snap.burst.is_some() || target.brightness > prev.brightness { 0.04 } else { 0.20 };
+            let darkbloom = self.theme == Theme::Darkbloom;
+            let visible_burst = snap.burst.is_some_and(|(kind, _)| !darkbloom || kind != BurstKind::TokenPulse);
+            let tau = if darkbloom && snap.phase == Phase::Active {
+                0.02
+            } else if darkbloom && snap.phase == Phase::Idle && !visible_burst {
+                0.25
+            } else if snap.phase == Phase::Active || visible_burst || target.brightness > prev.brightness {
+                0.04
+            } else {
+                0.20
+            };
             prev.lerp(target, 1.0 - (-dt / tau).exp())
         });
         self.previous = Some(frame);
@@ -900,21 +907,27 @@ mod tests {
         let mut hw = LedHardware::open(&dir.0).unwrap();
         let frame = Frame::new(Rgb::new(0.0, 0.48, 1.0), 0.95);
         assert!(hw.apply(frame).unwrap());
-        assert_eq!(fs::read_to_string(dir.0.join("multi_intensity")).unwrap(), "0 48 100\n");
-        assert_eq!(fs::read_to_string(dir.0.join("brightness")).unwrap(), "95\n");
+        assert_eq!(fs::read_to_string(dir.0.join("multi_intensity")).unwrap(), "0 46 95\n");
+        assert_eq!(fs::read_to_string(dir.0.join("brightness")).unwrap(), "100\n");
         let same = Frame::new(Rgb::new(0.001, 0.481, 1.0), 0.949);
         assert!(!hw.apply(same).unwrap());
 
+        // A different spelling of the same value makes an extra brightness write observable.
+        let brightness = dir.0.join("brightness");
+        fs::write(&brightness, "0100\n").unwrap();
         let off = Frame::new(Rgb::new(1.0, 0.0, 0.0), 0.0);
         assert!(hw.apply(off).unwrap());
         assert!(!hw.apply(off).unwrap());
-        assert_eq!(fs::read_to_string(dir.0.join("multi_intensity")).unwrap(), "0 48 100\n");
-        assert_eq!(fs::read_to_string(dir.0.join("brightness")).unwrap(), "0\n");
+        assert_eq!(fs::read_to_string(dir.0.join("multi_intensity")).unwrap(), "0 0 0\n");
+        assert_eq!(fs::read_to_string(&brightness).unwrap(), "0100\n");
 
         hw.restore().unwrap();
         let info = hw.info().unwrap();
         assert_eq!(info.multi_intensity, [7, 8, 9]);
         assert_eq!(info.brightness, 13);
+        assert_eq!(hw.applied.as_ref(), Some(&hw.saved));
+        assert!(hw.apply(off).unwrap());
+        assert_eq!(fs::read_to_string(brightness).unwrap(), "100\n");
     }
 
     #[test]
@@ -925,8 +938,8 @@ mod tests {
         let info = hw.info().unwrap();
         assert_eq!(info.channels, ["blue", "red", "green"]);
         assert_eq!(info.channel_maxima, [200, 100, 255]);
-        assert_eq!(info.multi_intensity, [200, 50, 128]);
-        assert_eq!(info.brightness, 242);
+        assert_eq!(info.multi_intensity, [190, 47, 121]);
+        assert_eq!(info.brightness, 255);
         hw.apply_raw(400, 73, 999, 600).unwrap();
         let info = hw.info().unwrap();
         assert_eq!(info.multi_intensity, [200, 100, 73]);
@@ -958,10 +971,10 @@ mod tests {
         fs::remove_file(&brightness).unwrap();
         let frame = Frame::new(Rgb::new(0.0, 0.48, 1.0), 0.95);
         assert_eq!(hw.apply(frame).unwrap_err().kind(), io::ErrorKind::NotFound);
-        assert_eq!(fs::read_to_string(dir.0.join("multi_intensity")).unwrap(), "0 48 100\n");
+        assert_eq!(fs::read_to_string(dir.0.join("multi_intensity")).unwrap(), "0 46 95\n");
         fs::write(brightness, "13\n").unwrap();
         assert!(hw.apply(frame).unwrap());
-        assert_eq!(hw.info().unwrap().brightness, 95);
+        assert_eq!(hw.info().unwrap().brightness, 100);
     }
 
     fn near(actual: f32, expected: f32) {
@@ -969,104 +982,89 @@ mod tests {
     }
 
     #[test]
-    fn darkbloom_stays_blue_and_lit_through_every_cue() {
+    fn darkbloom_keeps_brand_blue_through_every_cue() {
         let choreo = Choreographer::new(Theme::Darkbloom);
         for phase in [Phase::Connecting, Phase::Attesting, Phase::Idle, Phase::Active] {
             for intensity in [0.0, 1.0] {
-                for i in 0..200 {
+                for i in 0..250 {
                     let elapsed = i as f32 * 0.04;
                     let mut snap = Snapshot { phase, traffic_intensity: intensity, ..Snapshot::default() };
-                    let frame = choreo.target_frame(&snap, elapsed);
-                    assert_strong_blue(frame);
-                    if phase == Phase::Idle {
-                        assert!((0.54..=0.62).contains(&frame.brightness));
-                        assert!((0.34..=0.38).contains(&frame.rgb.g));
-                    }
+                    let base = choreo.target_frame(&snap, elapsed);
+                    assert_eq!(base.rgb, DARKBLOOM_BLUE);
                     for kind in [BurstKind::Arrival, BurstKind::TokenPulse, BurstKind::Receipt, BurstKind::Error] {
-                        snap.burst = Some((kind, kind.duration_secs() * i as f32 / 200.0));
-                        assert_strong_blue(choreo.target_frame(&snap, elapsed));
+                        snap.burst = Some((kind, kind.duration_secs() * i as f32 / 250.0));
+                        let frame = choreo.target_frame(&snap, elapsed);
+                        assert_eq!(frame.rgb, DARKBLOOM_BLUE);
+                        if kind == BurstKind::TokenPulse {
+                            assert_eq!(frame, base);
+                        }
                     }
                 }
             }
         }
     }
 
-    fn assert_strong_blue(frame: Frame) {
-        let Rgb { r, g, b } = frame.rgb;
-        assert!(b > 0.9 && b > r && b > g && frame.brightness > 0.0, "{frame:?}");
+    #[test]
+    fn darkbloom_idle_is_steady_for_ten_seconds() {
+        let mut choreo = Choreographer::new(Theme::Darkbloom);
+        let snap = Snapshot { phase: Phase::Idle, ..Snapshot::default() };
+        for i in 0..=250 {
+            assert_eq!(choreo.step(&snap, i as f32 * 0.04, 0.04), Frame::new(DARKBLOOM_BLUE, 0.60));
+        }
     }
 
     #[test]
-    fn darkbloom_ring_has_an_early_crest_and_a_long_tail() {
-        let choreo = Choreographer::new(Theme::Darkbloom);
-        let mut snap = Snapshot { phase: Phase::Active, ..Snapshot::default() };
-        let frame_at = |phase| choreo.target_frame(&snap, phase / 0.75);
-        let samples: Vec<_> = (0..100).map(|i| frame_at(i as f32 / 100.0).brightness).collect();
-        let (peak, crest) = samples.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
-        assert!((1..30).contains(&peak));
-        assert!(crest > 0.90 && frame_at(0.0).brightness < 0.35);
-        for (index, (&current, &next)) in samples.iter().zip(samples.iter().skip(1)).enumerate() {
-            if index < peak {
-                assert!(current < next);
-            } else {
-                assert!(current > next && current - next < 0.05);
+    fn darkbloom_processing_reaches_a_deep_trough_and_an_early_crest() {
+        for (intensity, frequency) in [(0.0, 0.9), (1.0, 1.4)] {
+            let mut choreo = Choreographer::new(Theme::Darkbloom);
+            let snap = Snapshot { phase: Phase::Active, traffic_intensity: intensity, ..Snapshot::default() };
+            let mut samples = Vec::new();
+            for i in 0..100 {
+                let time = i as f32 * 0.04;
+                let frame = choreo.step(&snap, time, if i == 0 { 0.0 } else { 0.04 });
+                assert_eq!(frame.rgb, DARKBLOOM_BLUE);
+                let phase = time * frequency - 1.0;
+                if (0.0..1.0).contains(&phase) {
+                    samples.push((phase, frame.brightness));
+                }
             }
+            let (peak, crest) = samples.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+            let (_, trough) = samples.iter().copied().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+            assert!(peak < 0.25 && crest > 0.97 && trough < 0.06, "peak at {peak}, crest {crest}, trough {trough}");
         }
-        assert!(frame_at(0.44).brightness > frame_at(0.0).brightness + 0.35);
-        near(frame_at(0.0).brightness, 0.42_f32.powi(2));
-        near(frame_at(0.22).rgb.r, 0.28);
-        snap.traffic_intensity = 1.0;
-        let heavy_crest = choreo.target_frame(&snap, 0.22 / 1.85);
-        near(heavy_crest.rgb.r, 0.48);
-        near(heavy_crest.rgb.g, 0.94);
-        near(heavy_crest.brightness, 1.0);
     }
 
     #[test]
-    fn darkbloom_boot_cues_reach_their_blue_and_brightness_endpoints() {
+    fn darkbloom_boot_cues_reach_their_brightness_endpoints() {
         let choreo = Choreographer::new(Theme::Darkbloom);
-        for (phase, time, red, green, level) in [
-            (Phase::Connecting, 0.0, 0.0, 0.24, 0.48_f32),
-            (Phase::Connecting, 1.8, 0.0, 0.32, 0.64),
-            (Phase::Attesting, 0.0, 0.0, 0.30, 0.64),
-            (Phase::Attesting, 0.5 / 1.1, 0.20, 0.78, 0.92),
-            (Phase::Idle, 0.0, 0.0, 0.34, 0.74),
-            (Phase::Idle, 4.0, 0.0, 0.38, 0.78),
-            (Phase::Idle, 8.0, 0.0, 0.34, 0.74),
+        for (phase, time, level) in [
+            (Phase::Connecting, 0.0, 0.12),
+            (Phase::Connecting, 1.5, 0.40),
+            (Phase::Connecting, 3.0, 0.12),
+            (Phase::Attesting, 0.0, 0.25),
+            (Phase::Attesting, 0.8, 0.75),
+            (Phase::Attesting, 1.6, 0.25),
         ] {
-            let frame = choreo.target_frame(&Snapshot { phase, ..Snapshot::default() }, time);
-            near(frame.rgb.r, red);
-            near(frame.rgb.g, green);
-            near(frame.brightness, level.powi(2));
+            near(choreo.target_frame(&Snapshot { phase, ..Snapshot::default() }, time).brightness, level);
         }
     }
 
     #[test]
-    fn darkbloom_burst_peaks_and_error_double_dip() {
+    fn darkbloom_bursts_flash_at_full_brightness_and_errors_blink_off_twice() {
         let choreo = Choreographer::new(Theme::Darkbloom);
         let mut snap = Snapshot { phase: Phase::Idle, ..Snapshot::default() };
-        for (kind, duration, peak, red, green) in [
-            (BurstKind::Arrival, 0.28, 0.2, 0.42, 0.92),
-            (BurstKind::TokenPulse, 0.20, 0.5, 0.48 * 0.42, 0.34 + (0.96 - 0.34) * 0.42),
-            (BurstKind::Receipt, 0.55, 0.2, 0.32, 0.92),
-        ] {
+        for (kind, duration) in [(BurstKind::Arrival, 0.30), (BurstKind::Receipt, 0.60)] {
             near(kind.duration_secs(), duration);
-            snap.burst = Some((kind, duration * peak));
-            let frame = choreo.target_frame(&snap, 0.0);
-            near(frame.rgb.r, red);
-            near(frame.rgb.g, green);
-            near(frame.brightness, 1.0);
+            for (progress, level) in [(0.0, 0.60), (0.2, 1.0), (0.6, 0.80), (1.0, 0.60)] {
+                snap.burst = Some((kind, duration * progress));
+                near(choreo.target_frame(&snap, 0.0).brightness, level);
+            }
         }
-        near(BurstKind::Error.duration_secs(), 0.55);
-        for (progress, perceptual) in [(0.25, 0.25_f32), (0.5, 0.95), (0.75, 0.25)] {
-            snap.burst = Some((BurstKind::Error, 0.55 * progress));
-            let frame = choreo.target_frame(&snap, 0.0);
-            near(frame.rgb.r, 0.08);
-            near(frame.rgb.g, 0.14);
-            near(frame.brightness, perceptual.powi(2));
+        near(BurstKind::Error.duration_secs(), 0.60);
+        for (progress, level) in [(0.0, 0.60), (0.25, 0.0), (0.5, 0.60), (0.75, 0.0), (1.0, 0.60)] {
+            snap.burst = Some((BurstKind::Error, 0.60 * progress));
+            near(choreo.target_frame(&snap, 0.0).brightness, level);
         }
-        snap.burst = Some((BurstKind::Error, 0.55));
-        near(choreo.target_frame(&snap, 0.0).brightness, 0.74_f32.powi(2));
     }
 
     #[test]
@@ -1074,7 +1072,9 @@ mod tests {
         assert_eq!(Theme::parse(" DARKBLOOM "), Some(Theme::default()));
         assert_eq!(Theme::parse("unknown"), None);
         let mut idle_colors = Vec::new();
-        for (theme, freq) in [(Theme::Darkbloom, 0.75), (Theme::Aurora, 0.55), (Theme::Ocean, 0.60), (Theme::Ember, 0.80)] {
+        for (theme, freq, crest) in
+            [(Theme::Darkbloom, 0.9, 0.18), (Theme::Aurora, 0.55, 0.22), (Theme::Ocean, 0.60, 0.22), (Theme::Ember, 0.80, 0.22)]
+        {
             assert_eq!(Theme::parse(theme.as_str()), Some(theme));
             let choreo = Choreographer::new(theme);
             let idle = choreo.target_frame(&Snapshot { phase: Phase::Idle, ..Snapshot::default() }, 0.0);
@@ -1083,7 +1083,7 @@ mod tests {
             idle_colors.push(idle.rgb);
             let active = Snapshot { phase: Phase::Active, ..Snapshot::default() };
             assert!(choreo.target_frame(&active, 0.0).brightness < 0.35);
-            assert!(choreo.target_frame(&active, 0.22 / freq).brightness > 0.90);
+            assert!(choreo.target_frame(&active, crest / freq).brightness > 0.90);
             for phase in [Phase::Connecting, Phase::Attesting, Phase::Idle, Phase::Active] {
                 for intensity in [-1.0, 0.0, 0.42, 1.0, 2.0, f32::NAN] {
                     for i in 0..150 {
@@ -1107,32 +1107,36 @@ mod tests {
         let mut choreo = Choreographer::new(Theme::Darkbloom);
         let mut snap = Snapshot { phase: Phase::Active, ..Snapshot::default() };
         let reference = Choreographer::new(Theme::Darkbloom);
-        let alpha = 1.0 - (-1.0_f32).exp();
+        let alpha = 1.0 - (-2.0_f32).exp();
         let first = choreo.step(&snap, 20.0, 0.12);
-        near(first.rgb.g, reference.target_frame(&snap, 0.09 / 0.75).rgb.g);
+        near(first.brightness, reference.target_frame(&snap, 0.108 / 0.9).brightness);
         snap.traffic_intensity = 1.0;
         let brighter = choreo.step(&snap, 20.04, 0.04);
-        let heavy = reference.target_frame(&snap, 0.164 / 1.85);
-        near(brighter.rgb.g, mix(first.rgb.g, heavy.rgb.g, alpha));
+        let heavy = reference.target_frame(&snap, 0.164 / 1.4);
+        near(brighter.brightness, mix(first.brightness, heavy.brightness, alpha));
         assert_eq!(choreo.step(&snap, 20.04, -1.0), brighter);
         snap.traffic_intensity = 0.0;
-        let brighter_again = choreo.step(&snap, 20.08, 0.04);
-        let light = reference.target_frame(&snap, 0.194 / 0.75);
-        near(brighter_again.rgb.g, mix(brighter.rgb.g, light.rgb.g, alpha));
-        assert!(first.rgb.g < brighter.rgb.g && brighter.rgb.g < brighter_again.rgb.g);
+        let next = choreo.step(&snap, 20.08, 0.04);
+        let light = reference.target_frame(&snap, 0.20 / 0.9);
+        near(next.brightness, mix(brighter.brightness, light.brightness, alpha));
     }
 
     #[test]
-    fn step_attacks_quickly_and_glides_to_idle() {
+    fn step_attacks_quickly_and_glides_to_idle_even_during_token_pulses() {
         let mut choreo = Choreographer::new(Theme::Darkbloom);
+        let mut with_token = Choreographer::new(Theme::Darkbloom);
         let mut snap = Snapshot { phase: Phase::Idle, ..Snapshot::default() };
         let idle = choreo.step(&snap, 0.0, 0.0);
-        snap.burst = Some((BurstKind::Receipt, 0.11));
+        assert_eq!(with_token.step(&snap, 0.0, 0.0), idle);
+        snap.burst = Some((BurstKind::Receipt, 0.12));
         let bright = choreo.step(&snap, 0.0, 0.04);
         near(bright.brightness, mix(idle.brightness, 1.0, 1.0 - (-1.0_f32).exp()));
+        assert_eq!(with_token.step(&snap, 0.0, 0.04), bright);
         snap.burst = None;
         let settling = choreo.step(&snap, 0.0, 0.04);
-        near(settling.brightness, mix(bright.brightness, idle.brightness, 1.0 - (-0.2_f32).exp()));
+        near(settling.brightness, mix(bright.brightness, idle.brightness, 1.0 - (-0.16_f32).exp()));
+        snap.burst = Some((BurstKind::TokenPulse, 0.1));
+        assert_eq!(with_token.step(&snap, 0.0, 0.04), settling);
         near(choreo.step(&snap, 0.0, 2.0).brightness, idle.brightness);
     }
 
@@ -1283,7 +1287,10 @@ mod tests {
         let animator = tokio::spawn(run_animator(dir.0.clone(), Theme::Darkbloom, led.clone(), true, stop.clone(), Logger::discard()));
         let hw = LedHardware::open(&dir.0).unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while hw.info().unwrap().multi_intensity != [0, 24, 100] {
+            while !hw.info().is_ok_and(|info| {
+                info.brightness == 100
+                    && matches!(info.multi_intensity.as_slice(), [r, g, b] if *r <= 2 && *g <= 11 && (12..=40).contains(b))
+            }) {
                 tokio::time::sleep(FRAME_INTERVAL).await;
             }
             led.set_leased();
@@ -1291,8 +1298,10 @@ mod tests {
             job.mark_running();
             led.set_traffic_intensity(0.20);
             loop {
-                let info = hw.info().unwrap();
-                if matches!(info.multi_intensity.as_slice(), [r, g, b] if *b > 90 && *b > *r && *b > *g) && info.brightness >= 80 {
+                if hw.info().is_ok_and(|info| {
+                    info.brightness == 100
+                        && matches!(info.multi_intensity.as_slice(), [r, g, b] if (3..=4).contains(r) && (24..=27).contains(g) && *b > 90)
+                }) {
                     break;
                 }
                 tokio::time::sleep(FRAME_INTERVAL).await;
