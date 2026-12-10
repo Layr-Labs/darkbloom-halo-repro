@@ -25,6 +25,10 @@ pub enum Tier {
     DevSimulated,
     /// Genuine AMD TPM, but a dev-channel OS: demo traffic only.
     HardwareDevOs,
+    /// Genuine AMD TPM on its owner's host OS with no release, admitted only
+    /// because an operator lists the provider ID ([`Verifier::host_providers`]):
+    /// demo traffic only.
+    HostOs,
     /// Genuine AMD TPM + approved Node OS.
     Attested,
     /// The above + TSME active.
@@ -40,6 +44,7 @@ impl Tier {
             Self::Rejected => "rejected",
             Self::DevSimulated => "dev-simulated",
             Self::HardwareDevOs => "hardware-dev-os",
+            Self::HostOs => "host-os",
             Self::Attested => "attested",
             Self::AttestedEncryptedMemory => "attested+encrypted-memory",
             Self::Other(s) => s,
@@ -52,6 +57,7 @@ impl Tier {
             "rejected" => Self::Rejected,
             "dev-simulated" => Self::DevSimulated,
             "hardware-dev-os" => Self::HardwareDevOs,
+            "host-os" => Self::HostOs,
             "attested" => Self::Attested,
             "attested+encrypted-memory" => Self::AttestedEncryptedMemory,
             other => Self::Other(other.to_owned()),
@@ -61,7 +67,7 @@ impl Tier {
     /// Ordering used for minimum-tier routing decisions.
     pub fn rank(&self) -> u8 {
         match self {
-            Self::DevSimulated | Self::HardwareDevOs => 1,
+            Self::DevSimulated | Self::HardwareDevOs | Self::HostOs => 1,
             Self::Attested => 2,
             Self::AttestedEncryptedMemory => 3,
             _ => 0,
@@ -285,9 +291,17 @@ pub struct Verifier {
     pub allowed_kems: Vec<String>,
     /// Required SHA-256 PCR selection. Empty selects the legacy Type #1 set.
     pub required_pcrs: Vec<u32>,
+    /// Provider IDs admitted at [`Tier::HostOs`] when no release matches
+    /// their boot (an operator's list for a booth demo). Every other check
+    /// still applies: genuine AMD endorsement, quote, event log, Secure Boot,
+    /// statement and TPM-bound key.
+    pub host_providers: Vec<String>,
     /// Clock override.
     pub now: Option<Clock>,
 }
+
+/// The release label of a [`Tier::HostOs`] verdict (no manifest backs it).
+pub const HOST_OS_RELEASE: &str = "host-os";
 
 impl std::fmt::Debug for Verifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -556,11 +570,23 @@ impl Verifier {
         }
 
         // 8. Node OS release: signed, logged, above the floor, and matching
-        // PCR 9/12 (and PCR 4 boot chain).
-        let Some(rel) = self.match_release(&mut v, &pcrs, &now) else {
-            v.statement = Some(st);
-            return v.rejected();
+        // PCR 9/12 (and PCR 4 boot chain). A listed host-OS provider with a
+        // genuine AMD TPM and no matching release gets the host-os tier.
+        let host = chain.production && self.host_providers.iter().any(|id| *id == st.provider_id);
+        let mut probe = v.clone();
+        let Some(rel) = self.match_release(&mut probe, &pcrs, &now) else {
+            if host {
+                v.add("release", true, "info", "no signed release matches; the operator lists this provider as a host-OS provider");
+                v.ok = true;
+                v.tier = Tier::HostOs;
+                v.release = HOST_OS_RELEASE.to_owned();
+                v.statement = Some(st);
+                return v;
+            }
+            probe.statement = Some(st);
+            return probe.rejected();
         };
+        v = probe;
         v.release = rel.id();
         v.release_digest = rel.digest();
         v.manifest = Some(rel.clone());

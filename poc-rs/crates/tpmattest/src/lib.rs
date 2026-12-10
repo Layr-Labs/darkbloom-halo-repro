@@ -31,7 +31,8 @@ pub use eventlog::{
 };
 pub use keys::PublicKey;
 pub use policy::{
-    Check, Clock, DEFAULT_PCRS, Evidence, Expect, PRODUCTION_CMDLINE_FLAGS, Tier, TrustedRelease, UKI_PCRS, Verdict, Verifier,
+    Check, Clock, DEFAULT_PCRS, Evidence, Expect, HOST_OS_RELEASE, PRODUCTION_CMDLINE_FLAGS, Tier, TrustedRelease, UKI_PCRS, Verdict,
+    Verifier,
     compare_firmware_version,
 };
 pub use quote::{

@@ -33,8 +33,13 @@ impl DispatchGuard {
 }
 
 /// Text requests always require the production attested tier, even when a
-/// coordinator also has development roots or releases configured.
+/// coordinator also has development roots or releases configured. The one
+/// exception is the host-os tier, which the verifier grants only to the
+/// provider IDs the operator lists (`dbcoord -host-provider`).
 pub(crate) fn tier_allows(s: &Server, kind: &str, tier: &Tier) -> bool {
+    if *tier == Tier::HostOs {
+        return !s.verifier.host_providers.is_empty();
+    }
     tier.rank() >= s.min_tier.rank() && (kind != "text" || tier.rank() >= Tier::Attested.rank())
 }
 
@@ -192,5 +197,7 @@ mod tests {
         assert!(!authorized(&s, &s.lock(), &g, &GoTime::now_utc()));
         assert!(!tier_allows(&s, "text", &Tier::HardwareDevOs));
         assert!(tier_allows(&s, "image", &Tier::DevSimulated));
+        // host-os only with an operator's host-provider list.
+        assert!(!tier_allows(&s, "text", &Tier::HostOs));
     }
 }
