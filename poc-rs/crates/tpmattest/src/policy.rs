@@ -572,7 +572,7 @@ impl Verifier {
         // 8. Node OS release: signed, logged, above the floor, and matching
         // PCR 9/12 (and PCR 4 boot chain). A listed host-OS provider with a
         // genuine AMD TPM and no matching release gets the host-os tier.
-        let host = chain.production && self.host_providers.iter().any(|id| *id == st.provider_id);
+        let host = chain.production && self.host_providers.contains(&st.provider_id);
         let mut probe = v.clone();
         let Some(rel) = self.match_release(&mut probe, &pcrs, &now) else {
             if host {
