@@ -13,7 +13,6 @@ this script exits with its status, and PID 1 stops the unit's whole control grou
 import asyncio
 import os
 import signal
-import socket
 import subprocess
 import sys
 
@@ -60,7 +59,7 @@ async def main():
         os.unlink(path)
     except FileNotFoundError:
         pass
-    server = await asyncio.start_unix_server(client, path=path, family=socket.AF_UNIX)
+    server = await asyncio.start_unix_server(client, path=path)
     loop = asyncio.get_running_loop()
     done = loop.create_future()
     for sig in (signal.SIGTERM, signal.SIGINT):
