@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 cd "$ROOT"
 python3 -B -m unittest discover -s tools/halo-e2e
+python3 -B -m unittest discover -s tools/halo-inference-led
 python3 -B -m unittest discover -s tools/repro
 python3 -B -m unittest discover -s nodeos/text/tests
 while IFS= read -r script; do bash -n "$script"; done < <(find nodeos/text tools/repro tools/halo-e2e -name '*.sh' -type f -print)
