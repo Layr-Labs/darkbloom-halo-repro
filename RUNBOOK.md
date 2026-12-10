@@ -353,6 +353,26 @@ The merged file is 32,897,838,240 bytes. If a `curl` try stops part way, run it
 again: `--continue-at -` resumes from the bytes on disk. Do not use `--retry`
 with `--continue-at`; a retried transfer starts again from byte 0.
 
+**Second recorded model: Gemma 4 26B A4B.** A Halo can serve
+[ggml-org gemma-4-26B-A4B-it GGUF revision](https://huggingface.co/ggml-org/gemma-4-26B-A4B-it-GGUF/tree/1ca99aae748b4b01f609fa51eb23682ee5f00b85)
+instead (Apache-2.0, not gated). Use its `Q4_0` file: ggml-org quantizes it
+from Google's quantization-aware-trained Q4_0 checkpoint, and it replaced the
+repository's Q4_K_M. It is one file, so there is no merge. The bridge renders
+Gemma's own chat template with thinking off (the `gemma4-26b-a4b-it-q4-0` row
+of the bridge's model table).
+
+```bash
+mkdir -p "$PRIVATE_HALO_MODEL"
+rev=1ca99aae748b4b01f609fa51eb23682ee5f00b85
+curl --fail --location --continue-at - --output "$PRIVATE_HALO_MODEL/model.gguf" \
+  "https://huggingface.co/ggml-org/gemma-4-26B-A4B-it-GGUF/resolve/$rev/gemma-4-26B-A4B-it-Q4_0.gguf"
+export TEXT_MODEL_SHA256=d208665ab1cd3a69f7a9a4bc59430e8448c8093d9b06334f566ac59d6d504a03
+printf '%s  %s\n' "$TEXT_MODEL_SHA256" "$PRIVATE_HALO_MODEL/model.gguf" | sha256sum --check
+```
+
+The file is 14,618,145,824 bytes. Below, set
+`TEXT_MODEL_ID=gemma4-26b-a4b-it-q4-0` in place of the Qwen4 ID.
+
 On the Halo, the text builder computes the model hash, pins installed package
 versions, builds the root and model verity trees, and constructs the unsigned
 UKI. The required systemd patch is a matched core/executor pair; the rootless
