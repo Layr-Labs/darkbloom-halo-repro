@@ -20,7 +20,7 @@ mod sanitize;
 
 pub use comfy::{Comfy, ComfyConfig, comfy_release};
 pub use fake::Fake;
-pub use llama::{Llama, LlamaConfig, MAX_RECYCLE_AGE, MAX_RECYCLE_JOBS, llama_release};
+pub use llama::{LLAMA_ENGINE, Llama, LlamaConfig, MAX_RECYCLE_AGE, MAX_RECYCLE_JOBS, PLASM_ENGINE, llama_release};
 pub use sanitize::{MAX_INPUT_PIXELS, MAX_INPUT_SIDE, sanitize_image};
 
 /// A finished generation. The content is zeroized on drop.

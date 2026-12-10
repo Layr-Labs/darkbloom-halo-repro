@@ -45,9 +45,20 @@ fn request_timeout() -> Duration {
     job_deadline(db_wire::MAX_TEXT_TOKENS)
 }
 
-/// A llama.cpp instance serving one pinned GGUF text model.
+/// The engine name of llama-server in the release and the attestation.
+pub const LLAMA_ENGINE: &str = "llama.cpp";
+/// The engine name of Plasm's Qwen4 engine (`qwen4_kfd`, serve build), which
+/// the same adapter drives through the same socket and request: the image's
+/// `plasm-engine.py` answers the contract's routes for it.
+pub const PLASM_ENGINE: &str = "plasm";
+
+/// A llama.cpp instance serving one pinned GGUF text model, or Plasm behind
+/// the same socket.
 #[derive(Debug, Clone)]
 pub struct LlamaConfig {
+    /// [`LLAMA_ENGINE`] or [`PLASM_ENGINE`]: the engine name the agent
+    /// attests, which the release must pin.
+    pub engine_name: String,
     /// llama-server's UNIX socket (absolute path), e.g.
     /// `/run/dbnode-llama/run/llama.sock`. llama-server has no other listener.
     pub socket: PathBuf,
@@ -172,6 +183,9 @@ impl Llama {
     /// Verifies the workflow and every GGUF byte, then requests and waits
     /// for a fresh supervised llama-server before serving consumer jobs.
     pub async fn connect(cfg: LlamaConfig) -> Result<Self, EngineError> {
+        if cfg.engine_name != LLAMA_ENGINE && cfg.engine_name != PLASM_ENGINE {
+            return Err(EngineError("text engine name is not llama.cpp or plasm".to_owned()));
+        }
         if !valid_model_id(&cfg.model_id) || !(1..=db_wire::MAX_TEXT_TOKENS).contains(&cfg.max_tokens) {
             return Err(EngineError("llama model ID or token limit is invalid".to_owned()));
         }
@@ -284,7 +298,7 @@ impl Llama {
 
 impl Engine for Llama {
     fn name(&self) -> String {
-        "llama.cpp".to_owned()
+        self.cfg.engine_name.clone()
     }
 
     fn workflows(&self) -> Vec<Artifact> {

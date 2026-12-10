@@ -2,21 +2,18 @@
   "v": 1,
   "about": "The text engine contract: the one owner of the boundary between jobs in llama-server (invariant J, warm-engine design rev 2.1). Only the agent can send llama-server a request, and every request is the one fixed request. Read by tests/test_engine_contract.py (the image source), scripts/check-image-grants.py (the built image), poc-rs/crates/engine/tests/llama.rs (every request the agent sends), scripts/stage-display.py (the kiosk budget) and scripts/test-engine-boundary.py (the pinned binary on a Halo GPU). Change it only with a new run of test-engine-boundary.py.",
   "unit": "dbnode-llama.service",
-  "program": "/usr/bin/llama-server",
+  "engine": "plasm",
+  "engine_note": "Plasm image (branch plasm-halo3): Plasm's Qwen4 35B-A3B engine (qwen4_kfd, serve build, MTP=3, greedy) from the fork commit that plasm-source.json pins, for gfx1151. It drives the GPU through /dev/kfd and has no HTTP server: plasm-engine.py answers the contract's two routes on the socket, starts Plasm at unit start (the model loads before /health answers 200), tokenizes the prompt with the image's llama-tokenize (the pinned llama.cpp build, vocabulary only, as llama-server does), sends Plasm the token ids, decodes its reply ids with the GGUF vocabulary, and serves one job per start (budget 1; the agent's warm-up is off on this image). Its context is 2,048 positions. Not run through test-engine-boundary.py (llama-server specific).",
+  "program": "/usr/bin/python3",
   "args": [
-    "--host", "/run/dbnode-llama/run/llama.sock",
-    "--model", "/usr/share/darkbloom/models/text/model.gguf",
-    "--alias", "${DB_TEXT_MODEL_ID}",
-    "--ctx-size", "${DB_TEXT_CONTEXT_SIZE}",
-    "--parallel", "1",
-    "--n-gpu-layers", "${DB_TEXT_GPU_LAYERS}",
-    "--threads", "${DB_TEXT_THREADS}",
-    "--no-webui",
-    "--no-slots",
-    "--no-cache-prompt",
-    "--no-cache-idle-slots",
-    "--cache-ram", "0",
-    "--log-disable"
+    "-I", "/usr/lib/darkbloom/engine/plasm-engine.py",
+    "--socket", "/run/dbnode-llama/run/llama.sock",
+    "--model-id", "${DB_TEXT_MODEL_ID}",
+    "--vocab", "/usr/share/darkbloom/models/text/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+    "--tokenizer", "/usr/bin/llama-tokenize",
+    "--context", "${DB_TEXT_CONTEXT_SIZE}",
+    "--",
+    "/usr/lib/darkbloom/plasm/qwen4_kfd"
   ],
   "denied_arg_prefixes_note": "Never in args (D7: no speculative decoding while a budget is above 1; no route, cache or slot flag that reaches or keeps another job's state).",
   "denied_arg_prefixes": [
@@ -30,7 +27,7 @@
   },
   "environment_file": "/usr/share/darkbloom/engine.env",
   "environment_file_keys": ["DB_TEXT_MODEL_ID", "DB_TEXT_CONTEXT_SIZE", "DB_TEXT_GPU_LAYERS", "DB_TEXT_THREADS"],
-  "denied_environment_prefixes": ["LLAMA_", "GGML_"],
+  "denied_environment_prefixes": ["LLAMA_", "GGML_", "HIP_", "HSA_", "ROCR_"],
   "socket": "/run/dbnode-llama/run/llama.sock",
   "socket_parent": {"path": "/run/dbnode-llama", "mode": "0750", "user": "root", "group": "dbjobs"},
   "runtime_directory": {"name": "dbnode-llama/run", "mode": "0750", "user": "dbengine", "group": "dbjobs"},
@@ -95,7 +92,7 @@
     "default": {"jobs": 1, "age": "10m"},
     "kiosk": {"jobs": 1, "age": "10m"}
   },
-  "memory_max": "16G",
-  "memory_max_note": "D5: the peak over 200 jobs with these flags plus 25 %, rounded up to whole GiB. Measured 2026-12-09 on a Halo GPU (scripts/test-engine-boundary.py --memory-jobs 200, 206 jobs in one process, the image's llama-server and the merged Qwen4 35B-A3B Q4_K_M): peak VmHWM 12,914,118,656 bytes (12.03 GiB), plus 25 % 15.03 GiB, so 16G. GPU (GTT) memory in use was 21,703,118,848 bytes; it is not counted in VmHWM and may not count toward MemoryMax=. The calibration boot confirms the value with MemoryCurrent.",
+  "memory_max": "48G",
+  "memory_max_note": "Plasm image: Plasm reads shard 1 through a file mapping while it copies the weights to GPU memory (GTT, not counted in the memory cgroup) and maps shard 2 (11.5 GiB, the per-token embedding table) for host lookups, so its file pages can reach the size of both shards. 48G (as the Inkling image) keeps that load from reclaim stalls; not measured with test-engine-boundary.py",
   "runtime_max": "15min"
 }
