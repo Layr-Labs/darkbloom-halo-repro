@@ -750,7 +750,11 @@ class NoAssetsImageTests(unittest.TestCase):
             self.assertEqual(list(base.rglob("seatd*")), [])
             self.assertEqual(list(base.rglob("kiosk*")), [])
         agent = unit(TEXT / "rootfs/etc/systemd/system/dbnode.service")["Service"]
-        self.assertEqual(words(agent["ReadWritePaths"]), {"/run/dbnode-engine", "/run/dbnode-control"})
+        self.assertEqual(words(agent["ReadWritePaths"]), {
+            "/run/dbnode-engine", "/run/dbnode-control",
+            "-/sys/class/leds/amd_halo:multicolor:status/brightness",
+            "-/sys/class/leds/amd_halo:multicolor:status/multi_intensity",
+        })
         self.assertEqual(words(agent["SupplementaryGroups"]), {"tss", "dbjobs"})
         self.assertNotIn("-display-dir", agent["ExecStart"][0])
 

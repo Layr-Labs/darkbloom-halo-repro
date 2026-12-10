@@ -228,6 +228,8 @@ async fn start_flow_display(
             display_unit: None,
             display_stderr: None,
             display_proof: None,
+            led_dir: None,
+            led_theme: db_node::led::Theme::Darkbloom,
             logger: agent_log,
         },
         att.clone(),

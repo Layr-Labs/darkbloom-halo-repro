@@ -2,6 +2,7 @@
 //! credential activation), answers attestation challenges with quotes that
 //! bind a per-session job key and receipt key, and serves sealed jobs.
 
+use crate::led::{self, BurstKind, LedHandle};
 use crate::status::collect_status;
 use db_engine::Engine;
 use db_gojson::GoTime;
@@ -76,6 +77,9 @@ pub struct Config {
     /// (`/run/darkbloom/display-proof/frame.png`). Each new complete capture
     /// is sent as a `screen` message; `None`: never.
     pub display_proof: Option<PathBuf>,
+    /// Halo multicolor LED sysfs directory.
+    pub led_dir: Option<PathBuf>,
+    pub led_theme: led::Theme,
     /// Logger.
     pub logger: Logger,
 }
@@ -117,6 +121,7 @@ pub struct Agent {
     display_hash: String,
     /// The kiosk feed's writes (kiosk images), reported in telemetry.
     feed: crate::live::FeedStats,
+    led: LedHandle,
     log: Logger,
 }
 
@@ -153,7 +158,17 @@ impl Agent {
         let status = cfg.status.clone().unwrap_or_else(|| Arc::new(collect_status));
         let log = cfg.logger.clone();
         let display_hash = display_hash(cfg.display_manifest.as_deref());
-        Arc::new(Self { cfg, status, att, engine, agent_hash: self_hash(), display_hash, feed: crate::live::FeedStats::default(), log })
+        Arc::new(Self {
+            cfg,
+            status,
+            att,
+            engine,
+            agent_hash: self_hash(),
+            display_hash,
+            feed: crate::live::FeedStats::default(),
+            led: LedHandle::new(),
+            log,
+        })
     }
 
     /// SHA-256 of the running agent binary.
@@ -166,8 +181,24 @@ impl Agent {
     /// fresh job and receipt keys, so keys from a previous session cannot
     /// open new jobs. Returns an error only for fatal TPM failures.
     pub async fn run(self: Arc<Self>, shutdown: CancellationToken) -> Result<(), FatalError> {
+        let led_token = shutdown.child_token();
+        let cancel_on_drop = led_token.clone().drop_guard();
+        let animator = self.cfg.led_dir.clone().map(|dir| {
+            tokio::spawn(led::run_animator(dir, self.cfg.led_theme, self.led.clone(), true, led_token.clone(), self.log.clone()))
+        });
+        let result = self.run_sessions(shutdown).await;
+        led_token.cancel();
+        if let Some(animator) = animator {
+            let _ = animator.await;
+        }
+        drop(cancel_on_drop);
+        result
+    }
+
+    async fn run_sessions(self: Arc<Self>, shutdown: CancellationToken) -> Result<(), FatalError> {
         let mut backoff = Duration::from_secs(1);
         loop {
+            self.led.set_connecting();
             let res = self.clone().session(shutdown.clone()).await;
             if shutdown.is_cancelled() {
                 return Ok(());
@@ -391,6 +422,7 @@ impl Session {
         let a = self.agent.clone();
         match t.msg_type.as_str() {
             wire::msg::WELCOME => {
+                a.led.set_attesting();
                 let w: wire::Welcome = db_gojson::from_slice(data).map_err(SessionError::other)?;
                 if w.provider_id != a.att.provider_id() {
                     return Err(SessionError::other("coordinator derived a different provider ID"));
@@ -407,6 +439,7 @@ impl Session {
                 *lock(&self.welcome) = w;
             }
             wire::msg::CREDENTIAL_CHALLENGE => {
+                a.led.set_attesting();
                 let ch: wire::CredentialChallenge = db_gojson::from_slice(data).map_err(SessionError::other)?;
                 let att = a.att.clone();
                 let (id_object, enc_secret) = (ch.id_object, ch.enc_secret);
@@ -429,6 +462,7 @@ impl Session {
                 .await?;
             }
             wire::msg::ATTEST_CHALLENGE => {
+                a.led.set_attesting();
                 let ch: wire::AttestChallenge = db_gojson::from_slice(data).map_err(SessionError::other)?;
                 if lock(&self.welcome).session_id.is_empty() {
                     return Err(SessionError::other("attestation challenge before welcome"));
@@ -462,6 +496,7 @@ impl Session {
             wire::msg::LEASE => match record_lease(&self.release, data) {
                 None => logf!(a.log, "ignoring malformed lease"),
                 Some((l, true)) => {
+                    a.led.set_leased();
                     logf!(a.log, "lease granted: tier={} release={} until {}", l.tier, l.release, l.expires_at.rfc3339());
                     // Enrollment is over, so the coordinator now reads any frame type.
                     self.clone().start_telemetry();
@@ -533,6 +568,9 @@ impl Session {
                     _ = tick.tick() => {}
                 }
                 let mut report = crate::live::read_telemetry(Path::new(crate::live::DRM_CLASS));
+                if let Some(ref r) = report {
+                    self.agent.led.update_gpu_busy(r.gpu_busy_pct);
+                }
                 if let Some(unit) = self.agent.cfg.display_unit.as_deref()
                     && let Some((kiosk, device)) = crate::live::read_kiosk(unit).await
                 {
@@ -647,15 +685,18 @@ impl Session {
 
     async fn run_job(&self, j: wire::Job, token: CancellationToken) {
         let a = &self.agent;
+        let mut led_job = a.led.job_queued();
         let meta: wire::JobMeta = match db_gojson::from_slice(&j.meta) {
             Ok(m) if m_job_ok(&m, &j) => m,
             _ => {
+                led_job.mark_failed();
                 self.fail(&j.job_id, wire::codes::BAD_META, "job metadata does not parse or names another job").await;
                 return;
             }
         };
         let session_id = lock(&self.welcome).session_id.clone();
         if meta.provider_id != a.att.provider_id() || meta.session_id != session_id {
+            led_job.mark_failed();
             self.fail(&j.job_id, wire::codes::WRONG_SESSION, "job was sealed for another provider session").await;
             return;
         }
@@ -663,12 +704,20 @@ impl Session {
         // most one job's plaintext exists in this process at any time. The
         // slot is held until the job ends.
         let _gpu = tokio::select! {
-            p = self.gpu.acquire() => match p { Ok(p) => p, Err(_) => return },
+            p = self.gpu.acquire() => match p {
+                Ok(p) => p,
+                Err(_) => {
+                    led_job.mark_failed();
+                    return;
+                }
+            },
             () = token.cancelled() => {
+                led_job.mark_failed();
                 self.fail(&j.job_id, wire::codes::CANCELLED, "cancelled while queued").await;
                 return;
             }
         };
+        led_job.mark_running();
         let info = db_sealbox::info(&meta.provider_id, &meta.session_id);
         let bound = lock(&self.bound).clone();
         let opened = match bound {
@@ -692,6 +741,7 @@ impl Session {
         let (plain, result_key) = match opened {
             Ok(v) => v,
             Err(e) => {
+                led_job.mark_failed();
                 self.fail(&j.job_id, wire::codes::DECRYPT, &e).await;
                 return;
             }
@@ -700,12 +750,14 @@ impl Session {
             Ok(r) => r,
             Err(e) => {
                 drop(plain);
+                led_job.mark_failed();
                 self.fail(&j.job_id, wire::codes::BAD_REQUEST, &e.to_string()).await;
                 return;
             }
         };
         drop(plain);
         if let Err(e) = req.check_against(&meta) {
+            led_job.mark_failed();
             self.fail(&j.job_id, wire::codes::META_MISMATCH, &e.to_string()).await;
             return;
         }
@@ -717,6 +769,7 @@ impl Session {
             match clean {
                 Ok(clean) => req.input_image = clean,
                 Err(e) => {
+                    led_job.mark_failed();
                     self.fail(&j.job_id, wire::codes::BAD_REQUEST, &e.to_string()).await;
                     return;
                 }
@@ -724,11 +777,13 @@ impl Session {
         }
         let accepted = wire::JobAccepted { msg_type: wire::msg::JOB_ACCEPTED.to_owned(), job_id: j.job_id.clone() };
         if self.send(&accepted).await.is_err() {
+            led_job.mark_failed();
             return;
         }
         let started = GoTime::now_utc();
         let job_id = j.job_id.clone();
         let progress = |step: i64, total: i64| {
+            a.led.trigger_burst(BurstKind::TokenPulse);
             self.try_send(&wire::JobProgress { msg_type: wire::msg::JOB_PROGRESS.to_owned(), job_id: job_id.clone(), step, total });
         };
         let out = a.engine.generate(&req, &progress, token.clone()).await;
@@ -743,6 +798,7 @@ impl Session {
                 } else {
                     wire::codes::ENGINE
                 };
+                led_job.mark_failed();
                 self.fail(&j.job_id, code, &e.to_string()).await;
                 return;
             }
@@ -750,6 +806,7 @@ impl Session {
         let chunks = match db_sealbox::seal_result(&result_key, &j.job_id, &out.data) {
             Ok(c) => c,
             Err(e) => {
+                led_job.mark_failed();
                 self.fail(&j.job_id, wire::codes::SEAL, &e.to_string()).await;
                 return;
             }
@@ -761,6 +818,7 @@ impl Session {
             let chunk =
                 wire::JobChunk { msg_type: wire::msg::JOB_CHUNK.to_owned(), job_id: j.job_id.clone(), seq: seq as u64, data: c.clone() };
             if self.send(&chunk).await.is_err() {
+                led_job.mark_failed();
                 return;
             }
         }
@@ -783,12 +841,17 @@ impl Session {
             started_at: started,
             finished_at: GoTime::now_utc(),
         };
-        let Ok(rb) = wire::marshal(&receipt) else { return };
+        let Ok(rb) = wire::marshal(&receipt) else {
+            led_job.mark_failed();
+            return;
+        };
         let sig = self.receipt_key.sign(&rb).to_bytes().to_vec();
         let done = wire::JobDone { msg_type: wire::msg::JOB_DONE.to_owned(), job_id: j.job_id.clone(), receipt: rb, receipt_sig: sig };
         if self.send(&done).await.is_err() {
+            led_job.mark_failed();
             return;
         }
+        led_job.mark_done();
         logf!(
             self.log(),
             "job {} done: {} {}x{} {} steps in {}ms ({} sealed chunks)",
