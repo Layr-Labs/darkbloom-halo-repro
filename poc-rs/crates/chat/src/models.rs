@@ -103,6 +103,33 @@ pub static TABLE: &[ModelSpec] = &[
         job_timeout: Duration::from_secs(300),
         template: Template::Inkling2EffortNone,
     },
+    // Plasm's Qwen4 engine (MTP=3, greedy) behind the llama text adapter's
+    // request (`llama-text-greedy-v1`, /v1/completions with the prompt
+    // rendered here). The model is Qwen4 35B A3B, so the template is Qwen4's
+    // with thinking off. The file is Unsloth's: `unsloth/Qwen4-35B-A3B-GGUF`
+    // revision `3260a77d6f04ad2a5b227b1915b6a1d148140fad`,
+    // `UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` (SHA-256
+    // `d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433`)
+    // and `-00002-of-00002.gguf` (SHA-256
+    // `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4`).
+    // `tools/text-model/gguf-special-tokens.py` gives the same 33 special
+    // tokens for it as `qwen4-special-tokens.txt`.
+    //
+    // Plasm's context is 2,048 tokens, prompt and reply together. A prompt
+    // fits when its estimate plus `max_tokens` plus the margin fit the
+    // context, so 1,024 reply tokens leave 960 estimated prompt tokens
+    // (about 2,880 bytes, older messages trimmed first). The job time limit
+    // is Qwen4's: Plasm loads its model again when the engine restarts,
+    // which is after a job, not in it.
+    ModelSpec {
+        id: "qwen4-35b-a3b-plasm-ud-q4-k-m",
+        display_name: "Qwen4 35B A3B · Plasm",
+        workflow: "llama-text-greedy-v1",
+        context_tokens: 2048,
+        max_tokens: 1024,
+        job_timeout: Duration::from_secs(300),
+        template: Template::Qwen4ThinkingOff,
+    },
 ];
 
 /// Rows for the tests only: a second model with another template, for the
@@ -210,11 +237,36 @@ mod tests {
     }
 
     #[test]
+    fn the_release_table_has_qwen4_on_plasm_with_a_2048_token_context() {
+        use crate::template::{DEFAULT_SYSTEM_PROMPT, Message, Role, TooLong, build_prompt};
+        let p = lookup("qwen4-35b-a3b-plasm-ud-q4-k-m").unwrap();
+        assert_eq!(p.template, lookup("qwen4-35b-a3b-q4-k-m").unwrap().template);
+        assert_eq!(
+            (p.display_name, p.workflow, p.context_tokens, p.max_tokens, p.job_timeout),
+            ("Qwen4 35B A3B · Plasm", "llama-text-greedy-v1", 2048, 1024, Duration::from_secs(300))
+        );
+        // With the bridge's system prompt, a 2 KB question fits with the
+        // whole reply; a 3 KB one does not.
+        let ask = |n: usize| {
+            let m = [Message::new(Role::User, "a".repeat(n))];
+            build_prompt(p.template, &m, p.max_tokens, p.context_tokens, DEFAULT_SYSTEM_PROMPT).map(|b| b.trimmed)
+        };
+        assert_eq!(ask(2000), Ok(0));
+        assert_eq!(ask(3000), Err(TooLong));
+    }
+
+    #[test]
     fn the_release_table_order_starts_with_qwen4() {
         // Qwen4 stays first, so it stays the default model.
         assert_eq!(
             TABLE.iter().map(|m| m.id).collect::<Vec<_>>(),
-            ["qwen4-35b-a3b-q4-k-m", "deepseek-v4.1-flash-1017-q2", "gemma4-26b-a4b-it-q4-0", "inkling2-mini"]
+            [
+                "qwen4-35b-a3b-q4-k-m",
+                "deepseek-v4.1-flash-1017-q2",
+                "gemma4-26b-a4b-it-q4-0",
+                "inkling2-mini",
+                "qwen4-35b-a3b-plasm-ud-q4-k-m"
+            ]
         );
     }
 
