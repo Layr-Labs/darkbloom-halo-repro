@@ -254,7 +254,6 @@ mod tests {
         assert_eq!(ask(9000), Err(TooLong));
     }
 
-
     #[test]
     fn the_release_table_order_starts_with_qwen4() {
         // Qwen4 stays first, so it stays the default model.
