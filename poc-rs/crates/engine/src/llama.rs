@@ -84,8 +84,10 @@ pub struct LlamaConfig {
 ///
 /// Between the jobs of one process, llama.cpp's request code, not a process
 /// boundary, separates them: every request is the contract's one fixed
-/// request (`cache_prompt: false`, one slot, no speculation), and only the
-/// agent and the supervisor can reach the socket. llama.cpp offers no
+/// request (`cache_prompt: false`, one slot), and only the agent and the
+/// supervisor can reach the socket. The contract allows speculative decoding
+/// (the model's MTP draft) only while every budget is 1 job (D7): its draft
+/// state is not reset between the requests of one process. llama.cpp offers no
 /// isolation between the requests of one process (its SECURITY.md); a memory
 /// bug in it would reach the later jobs of the same process. The budget
 /// bounds that, and kiosk images, which serve booth traffic only, are the

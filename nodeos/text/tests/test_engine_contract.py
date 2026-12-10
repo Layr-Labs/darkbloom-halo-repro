@@ -11,6 +11,7 @@ poc-rs/crates/engine/tests/llama.rs; the pinned binary by
 scripts/test-engine-boundary.py on a Halo GPU.
 """
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -115,7 +116,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(CONTRACT["budget"]["kiosk"]["jobs"], 1)
 
     def test_denied_arguments_and_environment_fail(self):
-        for arg in ("--spec-default", "--slots", "--metrics", "--port", "--cache-reuse", "--model-draft", "--mtp"):
+        for arg in ("--slots", "--metrics", "--port", "--cache-reuse", "--cache-prompt", "--slot-save-path", "--props"):
             bad = copy.deepcopy(CONTRACT)
             bad["args"].append(arg)
             self.assertTrue(EC.contract_errors(bad), arg)
@@ -128,6 +129,101 @@ class ContractTests(unittest.TestCase):
         bad = copy.deepcopy(CONTRACT)
         bad["budget"]["kiosk"]["age"] = "90m"
         self.assertTrue(EC.contract_errors(bad))
+
+
+class SpeculationTests(unittest.TestCase):
+    """D7: speculative decoding only while every budget is 1 job, and only with
+    the pinned MTP draft model (draft-model.json)."""
+
+    PIN = json.loads((TEXT / "draft-model.json").read_text())
+
+    def test_the_contract_loads_the_pinned_mtp_draft_at_budget_1(self):
+        args = CONTRACT["args"]
+        self.assertEqual(args[args.index("--spec-draft-model") + 1], self.PIN["image_path"])
+        self.assertEqual(args[args.index("--spec-type") + 1], "draft-mtp")
+        self.assertEqual(args[args.index("--spec-draft-n-max") + 1], "3")
+        self.assertEqual(EC.draft_errors(CONTRACT, self.PIN), [])
+        self.assertTrue(all(b["jobs"] == 1 for b in CONTRACT["budget"].values()))
+
+    def test_speculation_fails_with_a_budget_above_1(self):
+        for kind in ("kiosk", "default"):
+            bad = copy.deepcopy(CONTRACT)
+            bad["budget"][kind]["jobs"] = 2
+            with self.subTest(kind):
+                self.assertTrue([e for e in EC.contract_errors(bad) if "D7" in e])
+        for arg in ("--spec-default", "--model-draft", "--mtp", "--draft-max", "-md", "--lookup-cache-static"):
+            bad = self.without_speculation()
+            bad["args"].append(arg)
+            bad["budget"]["kiosk"]["jobs"] = 16
+            with self.subTest(arg):
+                self.assertTrue([e for e in EC.contract_errors(bad) if "D7" in e])
+        # Without speculation a budget above 1 keeps only the other rules.
+        plain = self.without_speculation()
+        plain["budget"]["kiosk"]["jobs"] = 16
+        self.assertEqual(EC.contract_errors(plain), [])
+
+    @staticmethod
+    def without_speculation():
+        contract = copy.deepcopy(CONTRACT)
+        i = contract["args"].index("--spec-draft-model")
+        del contract["args"][i:i + 8]
+        assert not [a for a in contract["args"] if a.startswith("--spec-")]
+        return contract
+
+    def test_another_draft_model_or_type_fails(self):
+        for flag, value in (("--spec-draft-model", "/run/dbnode-llama/run/x.gguf"), ("--spec-type", "ngram-mod")):
+            bad = copy.deepcopy(CONTRACT)
+            bad["args"][bad["args"].index(flag) + 1] = value
+            with self.subTest(flag):
+                self.assertTrue(EC.draft_errors(bad, self.PIN))
+                self.assertTrue(EC.image_errors(views()["plain"], bad, KG, members()))
+
+    def test_the_draft_pin_is_the_published_file_and_build_stages_it(self):
+        self.assertEqual(self.PIN["kind"], "draft-mtp")
+        self.assertRegex(self.PIN["sha256"], r"^[0-9a-f]{64}$")
+        self.assertRegex(self.PIN["target_model_sha256"], r"^[0-9a-f]{64}$")
+        self.assertIn(f"/resolve/{self.PIN['revision']}/{self.PIN['name']}", self.PIN["url"])
+        self.assertRegex(self.PIN["image_path"], r"^/usr/share/darkbloom/models/text/[a-z0-9]+\.gguf$")
+        build = (TEXT / "build.sh").read_text()
+        self.assertIn('check-draft-model.py" "$DRAFT_PIN" "$actual_model" "$TEXT_DRAFT_MODEL"', build)
+        self.assertIn('"$WORK/models-stage/text/${draft_path##*/}"', build)
+
+
+class DraftModelCheckTests(unittest.TestCase):
+    CHECK = load("check_draft_model", SCRIPTS / "check-draft-model.py")
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.base = Path(self.dir.name)
+        self.draft = self.base / "mtp.gguf"
+        self.draft.write_bytes(b"GGUF" + b"\0" * 60)
+        self.sha = hashlib.sha256(self.draft.read_bytes()).hexdigest()
+        self.target = "ab" * 32
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def pin(self, **changes):
+        path = self.base / "draft-model.json"
+        pin = dict(kind="draft-mtp", bytes=64, sha256=self.sha, target_model_sha256=self.target,
+                   image_path="/usr/share/darkbloom/models/text/mtp.gguf")
+        pin.update(changes)
+        path.write_text(json.dumps(pin))
+        return path
+
+    def test_the_pinned_file_passes(self):
+        self.assertEqual(self.CHECK.check(self.pin(), self.target, self.draft), self.sha)
+
+    def test_size_digest_and_target_are_checked(self):
+        with self.assertRaisesRegex(SystemExit, "bytes"):
+            self.CHECK.check(self.pin(bytes=65), self.target, self.draft)
+        with self.assertRaisesRegex(SystemExit, "differs"):
+            self.CHECK.check(self.pin(sha256="0" * 64), self.target, self.draft)
+        with self.assertRaisesRegex(SystemExit, "target model"):
+            self.CHECK.check(self.pin(), "cd" * 32, self.draft)
+        self.draft.write_bytes(b"XXXX" + b"\0" * 60)
+        with self.assertRaisesRegex(SystemExit, "GGUF"):
+            self.CHECK.check(self.pin(), self.target, self.draft)
 
 
 class SourceImageTests(unittest.TestCase):

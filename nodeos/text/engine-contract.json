@@ -16,14 +16,20 @@
     "--no-cache-prompt",
     "--no-cache-idle-slots",
     "--cache-ram", "0",
+    "--spec-draft-model", "/usr/share/darkbloom/models/text/mtp.gguf",
+    "--spec-type", "draft-mtp",
+    "--spec-draft-ngl", "99",
+    "--spec-draft-n-max", "3",
     "--log-disable"
   ],
-  "denied_arg_prefixes_note": "Never in args (D7: no speculative decoding while a budget is above 1; no route, cache or slot flag that reaches or keeps another job's state).",
+  "denied_arg_prefixes_note": "Never in args: no route, cache or slot flag that reaches or keeps another job's state.",
   "denied_arg_prefixes": [
-    "--spec-", "--draft", "-md", "--model-draft", "--mtp", "--lookup", "--prompt-cache", "--slots", "--slot-",
+    "--prompt-cache", "--slots", "--slot-",
     "--metrics", "--props", "--cache-prompt", "--cache-reuse", "--cache-idle-slots", "--api-", "--port", "--webui",
     "--embedding", "--rerank", "--lora", "--control-vector", "--mmproj", "--path"
   ],
+  "speculation_arg_prefixes_note": "D7: speculative decoding only while every budget is 1 job. The n-gram pools and the MTP draft row (pending_h) are never reset between the jobs of one process (common/speculative.cpp), so a later job's draft acceptance, and its speed, would depend on an earlier job's text; with a restart after every job no process serves a second job. The draft is the MTP layer of the served model (draft-model.json, in models.erofs under dm-verity), at most 3 tokens per step; with temperature 0 the target model checks every drafted token, so the text is the target's own greedy text.",
+  "speculation_arg_prefixes": ["--spec-", "--draft", "-md", "--model-draft", "--mtp", "--lookup"],
   "environment": {
     "HOME": "/run/dbnode-llama/run",
     "TMPDIR": "/tmp"

@@ -2,7 +2,7 @@
 """Real-binary test of the boundary between text jobs in one llama-server process.
 
 Usage:
-  test-engine-boundary.py --image IMAGE --model GGUF [--memory-jobs N]
+  test-engine-boundary.py --image IMAGE --model GGUF [--draft-model GGUF] [--memory-jobs N]
   test-engine-boundary.py --server-cmd 'CMD ...'          (self-test only)
 
 The gate for every llama.cpp pin, flag or contract change (warm-engine design
@@ -11,6 +11,8 @@ rev 2.1, "Real binary"). Run it on a Halo in factory Linux after
 /usr/bin/llama-server in Podman with the GPU (/dev/kfd, the render node),
 no network, and exactly nodeos/text/engine-contract.json's arguments and
 environment (engine.env read from the image), listening on a UNIX socket.
+When the arguments load a draft model (--spec-draft-model), --draft-model
+names the file that is mounted at that path (draft-model.json).
 
 1. Three fresh processes: each answers probe P once (32 tokens, the top-10
    log-probabilities of each, n_probs is a test-only field) and its prompt
@@ -124,6 +126,8 @@ class Server:
                             "--device=/dev/kfd", f"--device={render}:/dev/dri/renderD128", "--group-add=keep-groups",
                             "--security-opt=label=disable", *env,
                             f"--volume={opts.model}:/usr/share/darkbloom/models/text/model.gguf:ro",
+                            *([f"--volume={opts.draft_model}:{args[args.index('--spec-draft-model') + 1]}:ro"]
+                              if "--spec-draft-model" in args else []),
                             f"--volume={self.dir}:{inside}", opts.image, contract["program"], *args],
                            check=True, stdout=subprocess.DEVNULL)
         self.wait_ready()
@@ -321,11 +325,14 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("--image", default="localhost/darkbloom-nodeos-text-rootfs")
     parser.add_argument("--model")
+    parser.add_argument("--draft-model")
     parser.add_argument("--memory-jobs", type=int, default=0)
     parser.add_argument("--server-cmd")
     opts = parser.parse_args(argv)
     if not opts.server_cmd and not (opts.model and Path(opts.model).is_file()):
         parser.error("--model GGUF is required")
+    if not opts.server_cmd and "--spec-draft-model" in EC.load()["args"] and not (opts.draft_model and Path(opts.draft_model).is_file()):
+        parser.error("--draft-model GGUF is required: the contract loads a draft model")
     return run(opts)
 
 

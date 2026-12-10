@@ -297,8 +297,9 @@ generated-token limit of 1–1024.
 
 [`engine-contract.json`](engine-contract.json) is the one owner of the
 boundary between text jobs in llama-server. It fixes llama-server's exact
-arguments (one slot, no prompt cache, no slot, metrics or props route, no
-speculative decoding), its environment, its UNIX socket, the two routes and the
+arguments (one slot, no prompt cache, no slot, metrics or props route, and
+speculative decoding only with the model's pinned MTP draft while every
+budget is 1 job), its environment, its UNIX socket, the two routes and the
 one request the agent sends (`cache_prompt: false`), the job deadline and the
 restart budget per image kind. Its checks: `tests/test_engine_contract.py` on
 this source, `scripts/check-image-grants.py` on the built root file system,
@@ -307,6 +308,31 @@ the agent's `poc-rs/crates/engine/tests/llama.rs` on every request, and
 ([runbook step 2](../../RUNBOOK.md#2-start-the-mac-side-mock-coordinator-and-build-the-image)).
 Change the contract, the llama.cpp pin or a flag only with a new passing run
 of that last test.
+
+Speculative decoding (D7): llama-server loads the model's multi-token
+prediction (MTP) layer as a draft model (`--spec-draft-model
+/usr/share/darkbloom/models/text/mtp.gguf --spec-type draft-mtp
+--spec-draft-n-max 3`) and drafts up to 3 tokens per step. With temperature 0
+the target model checks every drafted token, so the text is the target's own
+greedy text; the draft changes only the speed. That speed depends on how well
+the draft predicts the text (code and repeated text decode faster than free
+prose), so a job's decode time, which the coordinator receives and the kiosk
+can observe as GPU load, shows that rate: a coarse property of the text, not
+the text. The draft file is
+[`draft-model.json`](draft-model.json): ggml-org's `mtp-Qwen4-35B-A3B-Q4_0.gguf`
+at the pinned revision, pinned by size and SHA-256 and to the target model's
+SHA-256. `build.sh prepare` checks it (`TEXT_DRAFT_MODEL`,
+`scripts/check-draft-model.py`) and records it in `build-inputs.json`;
+`build.sh models` checks it again and puts it beside `model.gguf` in
+`models.erofs`, so dm-verity and the measured UKI cover it like the model.
+It adds one read-only file to what the engine reads, and no device, route,
+environment or socket. The draft state (llama.cpp's MTP `pending_h` row and
+draft context) is not reset between the requests of one process, so a later
+job's draft acceptance would depend on an earlier job's text. The contract
+therefore allows speculation only while every budget is 1 job:
+`scripts/engine_contract.py` fails a contract with any speculation argument
+and a budget above 1. To raise the kiosk budget, first remove the speculation
+arguments, or map the draft state and pass the real-binary test with them.
 
 Only `dbnode` and the root supervisor (both in group `dbjobs`) can reach
 llama-server. It listens on `/run/dbnode-llama/run/llama.sock`: `run/` is the

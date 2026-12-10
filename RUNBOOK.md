@@ -353,6 +353,17 @@ The merged file is 32,897,838,240 bytes. If a `curl` try stops part way, run it
 again: `--continue-at -` resumes from the bytes on disk. Do not use `--retry`
 with `--continue-at`; a retried transfer starts again from byte 0.
 
+The engine also loads the model's MTP layer as a draft model
+(`nodeos/text/draft-model.json`, 1,087,188,640 bytes, from the same revision).
+Fetch it on the Halo and check it against the pin and the merged model:
+
+```bash
+export TEXT_DRAFT_MODEL="$PRIVATE_HALO_MODEL/mtp.gguf"
+curl --fail --location --continue-at - --output "$TEXT_DRAFT_MODEL" \
+  "$(python3 -c 'import json; print(json.load(open("nodeos/text/draft-model.json"))["url"])')"
+python3 -I nodeos/text/scripts/check-draft-model.py nodeos/text/draft-model.json "$TEXT_MODEL_SHA256" "$TEXT_DRAFT_MODEL"
+```
+
 On the Halo, the text builder computes the model hash, pins installed package
 versions, builds the root and model verity trees, and constructs the unsigned
 UKI. The required systemd patch is a matched core/executor pair; the rootless
@@ -371,6 +382,7 @@ export CA_CERT="$PRIVATE_HALO_STAGE/ca.pem"
 export PAIRING_TOKEN_FILE="$PRIVATE_HALO_STAGE/pairing-token"
 export TEXT_MODEL="$PRIVATE_HALO_MODEL/model.gguf"
 export TEXT_MODEL_ID=qwen4-35b-a3b-q4-k-m
+export TEXT_DRAFT_MODEL="$PRIVATE_HALO_MODEL/mtp.gguf"
 if [ "$WIFI_MODE" = tpm-sealed ]; then export RETURN_AFTER=5min; fi
 # Optional booth display: a private directory with index.html. Leave unset for no display.
 # export DARKBLOOM_DISPLAY_ASSETS="$PRIVATE_HALO_STAGE/display"
@@ -387,7 +399,7 @@ bash nodeos/text/scripts/test-network-policy.sh
 # The text engine's job boundary on the pinned binary (needs the GPU; run it
 # with no other GPU work on the box). It must pass before a release with a
 # kiosk budget above 1 job; at budget 1 record its result.
-python3 -I nodeos/text/scripts/test-engine-boundary.py --model "$TEXT_MODEL"
+python3 -I nodeos/text/scripts/test-engine-boundary.py --model "$TEXT_MODEL" --draft-model "$TEXT_DRAFT_MODEL"
 bash nodeos/text/build.sh models
 bash nodeos/text/build.sh initrd
 ID="$NEW_INSTALL_ID" bash nodeos/text/build.sh options

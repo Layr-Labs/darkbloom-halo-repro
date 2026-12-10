@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 
 CONTRACT_PATH = Path(__file__).resolve().parents[1] / "engine-contract.json"
+DRAFT_PIN_PATH = Path(__file__).resolve().parents[1] / "draft-model.json"
 # Capabilities that let a root process open, re-own or re-mode a file it has
 # no permission bits for, or reach another process's view of one.
 DAC_CAPS = {"CAP_DAC_OVERRIDE", "CAP_DAC_READ_SEARCH", "CAP_FOWNER", "CAP_CHOWN", "CAP_SYS_ADMIN", "CAP_SYS_PTRACE",
@@ -44,6 +45,24 @@ def budget_flags(contract, kind):
     return ["-engine-recycle-jobs", str(budget["jobs"]), "-engine-recycle-age", budget["age"]]
 
 
+def draft_errors(contract, pin):
+    """The draft model in the arguments is the pinned one (draft-model.json):
+    the path that build.sh stages it to and the speculation type of its kind."""
+    args = contract["args"]
+    if "--spec-draft-model" not in args:
+        return []
+    errors = []
+
+    def value(flag):
+        i = args.index(flag) + 1 if flag in args else len(args)
+        return args[i] if i < len(args) else None
+    if value("--spec-draft-model") != pin["image_path"]:
+        errors.append(f"contract: --spec-draft-model must be the pinned draft model {pin['image_path']}")
+    if value("--spec-type") != pin["kind"]:
+        errors.append(f"contract: --spec-type must be the pinned draft model's kind {pin['kind']}")
+    return errors
+
+
 def words(values):
     return [w for v in values for w in v.split()]
 
@@ -61,9 +80,12 @@ def contract_errors(contract):
     """The contract's own rules (D7, D1, D2)."""
     errors = []
     args = contract["args"]
+    warm = any(budget["jobs"] > 1 for budget in contract["budget"].values())
     for arg in args:
         if any(arg == p or arg.startswith(p) for p in contract["denied_arg_prefixes"]):
             errors.append(f"contract: llama-server argument {arg} is denied")
+        if warm and any(arg == p or arg.startswith(p) for p in contract["speculation_arg_prefixes"]):
+            errors.append(f"contract: speculative decoding ({arg}) is denied while a budget is above 1 job (D7)")
     if args[args.index("--host") + 1] != contract["socket"] or not contract["socket"].endswith(".sock"):
         errors.append("contract: --host must be the contract socket (a .sock path)")
     if args.count("--parallel") != 1 or args[args.index("--parallel") + 1] != "1":
@@ -256,7 +278,8 @@ def budget_errors(view, contract, kg, kiosk):
 
 def image_errors(view, contract, kg, members, image=False):
     """Every rule that the image source or the built image can show."""
-    errors = contract_errors(contract) + unit_errors(view, contract, kg) + system_conf_errors(view, kg)
+    errors = contract_errors(contract) + draft_errors(contract, load(DRAFT_PIN_PATH))
+    errors += unit_errors(view, contract, kg) + system_conf_errors(view, kg)
     errors += tmpfiles_errors(view, contract)
     errors += reach_errors(view, contract, kg, members, image)[0]
     return errors

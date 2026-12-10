@@ -49,14 +49,15 @@ prepare)
       "${TEXT_MODEL_ID:?model identifier}" "${TEXT_WORKFLOW:?approved text workflow JSON}" \
       "${SYSTEMD_CORE:?reviewed confidentiality-compatible libsystemd-core-257.so}" \
       "${DEVICE_CONFIG:?explicit per-device device.json; see tools/halo-e2e}" \
-      "${LLAMA_SOURCE:?llama.cpp source tarball named in llama-source.json}"
+      "${LLAMA_SOURCE:?llama.cpp source tarball named in llama-source.json}" \
+      "${TEXT_DRAFT_MODEL:?MTP draft GGUF named in draft-model.json}"
     python3 -I "$DEVICE_TOOL" check "$DEVICE_CONFIG"
     install -m 0600 "$DEVICE_CONFIG" "$OUT/device.json"
     DEVICE_CONFIG_SHA256=$(sha256sum "$OUT/device.json" | cut -d' ' -f1)
     SYSTEMD_EXECUTOR=${SYSTEMD_EXECUTOR:-$(dirname "$SYSTEMD_CORE")/systemd-executor}
     [[ $COORDINATOR =~ ^wss://[A-Za-z0-9.:-]+/v1/provider/ws$ ]] || die 'Only a named/direct-LAN wss:// coordinator is accepted'
     [[ $TEXT_MODEL_ID =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || die 'Invalid text model ID'
-    for file in "$AGENT" "$CA_CERT" "$PAIRING_TOKEN_FILE" "$TEXT_MODEL" "$LLAMA_SOURCE" "$TEXT_WORKFLOW" "$SYSTEMD_CORE" "$SYSTEMD_CORE.sha256" "$SYSTEMD_EXECUTOR" "$SYSTEMD_EXECUTOR.sha256"; do test -s "$file" || die "Missing input: $file"; done
+    for file in "$AGENT" "$CA_CERT" "$PAIRING_TOKEN_FILE" "$TEXT_MODEL" "$TEXT_DRAFT_MODEL" "$LLAMA_SOURCE" "$TEXT_WORKFLOW" "$SYSTEMD_CORE" "$SYSTEMD_CORE.sha256" "$SYSTEMD_EXECUTOR" "$SYSTEMD_EXECUTOR.sha256"; do test -s "$file" || die "Missing input: $file"; done
     [[ $WIFI_MODE != embedded ]] || test -s "$WIFI_PROFILE" || die 'Missing private Wi-Fi profile'
     # Optional booth time sync: the time CA, the public CA of the NTS
     # certificate of the coordinator's host. Unset: no time daemon (the clock
@@ -93,6 +94,11 @@ prepare)
     fi
     actual_model=$(sha256sum "$TEXT_MODEL" | cut -d' ' -f1)
     if [[ -n ${TEXT_MODEL_SHA256:-} ]]; then [[ ${TEXT_MODEL_SHA256,,} == "$actual_model" ]] || die 'Model SHA-256 differs from supplied pin'; fi
+    # The engine contract loads the model's MTP layer as a draft model
+    # (--spec-draft-model). draft-model.json pins its size, SHA-256 and the
+    # target model it belongs to.
+    DRAFT_PIN=$PROFILE/draft-model.json
+    actual_draft=$(python3 -I "$PROFILE/scripts/check-draft-model.py" "$DRAFT_PIN" "$actual_model" "$TEXT_DRAFT_MODEL") || die 'MTP draft model differs from draft-model.json'
     # The engine is built from the pinned llama.cpp source (Containerfile,
     # llama-build stage) against the host's AMD ROCm version.
     LLAMA_PIN=$PROFILE/llama-source.json
@@ -240,10 +246,10 @@ EOF
     find "$B/generated" -type f -exec chmod 0644 {} +
     chmod 0700 "$B/secrets/etc/NetworkManager/system-connections"
     chmod 0755 "$B/modules" "$B/kiosk"
-    python3 - "$OUT/build-inputs.json" "$TEXT_MODEL" "$actual_model" "$TEXT_MODEL_ID" "$LLAMA_PIN" "$ROCM_VERSION|$THEROCK_VERSION" "$KVER" "$RETURN_AFTER" "$MICROCODE_VERSION" "$B/generated/usr/share/darkbloom/amdtee-firmware.json" "$SYSTEMD_CORE_SHA256" "$SYSTEMD_PACKAGE_VERSION" "$SYSTEMD_EXECUTOR_SHA256" "$DEVICE_CONFIG_SHA256" "$WIFI_MODE" "$DISPLAY_KIOSK" "$OUT/display-assets.json" "$DISPLAY_PROOF" "$TIME_SERVER" "$TIME_CA_SHA256" "$TIME_FILES_SHA256" <<'PY'
+    python3 - "$OUT/build-inputs.json" "$TEXT_MODEL" "$actual_model" "$TEXT_MODEL_ID" "$TEXT_DRAFT_MODEL" "$DRAFT_PIN" "$LLAMA_PIN" "$ROCM_VERSION|$THEROCK_VERSION" "$KVER" "$RETURN_AFTER" "$MICROCODE_VERSION" "$B/generated/usr/share/darkbloom/amdtee-firmware.json" "$SYSTEMD_CORE_SHA256" "$SYSTEMD_PACKAGE_VERSION" "$SYSTEMD_EXECUTOR_SHA256" "$DEVICE_CONFIG_SHA256" "$WIFI_MODE" "$DISPLAY_KIOSK" "$OUT/display-assets.json" "$DISPLAY_PROOF" "$TIME_SERVER" "$TIME_CA_SHA256" "$TIME_FILES_SHA256" <<'PY'
 import json, pathlib, sys
-out, model, digest, model_id, llama_pin, rocm, kernel, return_after, microcode, firmware, systemd_core, systemd_package, systemd_executor, device_config, wifi_mode, display_kiosk, display_assets, display_proof, time_server, time_ca_sha256, time_files_sha256 = sys.argv[1:]
-pathlib.Path(out).write_text(json.dumps(dict(profile='text-uki',model_source=str(pathlib.Path(model).resolve()),model_sha256=digest,model_id=model_id,llama_source=json.loads(pathlib.Path(llama_pin).read_text()),rocm_version=rocm.split('|')[0],therock_version=rocm.split('|')[1],kernel=kernel,return_after=return_after,microcode_version=microcode,amdtee_firmware=json.loads(pathlib.Path(firmware).read_text()),systemd_core_sha256=systemd_core,systemd_package_version=systemd_package,systemd_executor_sha256=systemd_executor,device_config_sha256=device_config,wifi_mode=wifi_mode,display_kiosk=int(display_kiosk),display_assets=json.loads(pathlib.Path(display_assets).read_text()),**({'display_proof':1} if display_proof=='1' else {}),time_sync=dict(server=time_server,ca_sha256=time_ca_sha256,files_sha256=time_files_sha256) if time_server else None),indent=2)+'\n')
+out, model, digest, model_id, draft, draft_pin, llama_pin, rocm, kernel, return_after, microcode, firmware, systemd_core, systemd_package, systemd_executor, device_config, wifi_mode, display_kiosk, display_assets, display_proof, time_server, time_ca_sha256, time_files_sha256 = sys.argv[1:]
+pathlib.Path(out).write_text(json.dumps(dict(profile='text-uki',model_source=str(pathlib.Path(model).resolve()),model_sha256=digest,model_id=model_id,draft_model=dict(json.loads(pathlib.Path(draft_pin).read_text()),source=str(pathlib.Path(draft).resolve())),llama_source=json.loads(pathlib.Path(llama_pin).read_text()),rocm_version=rocm.split('|')[0],therock_version=rocm.split('|')[1],kernel=kernel,return_after=return_after,microcode_version=microcode,amdtee_firmware=json.loads(pathlib.Path(firmware).read_text()),systemd_core_sha256=systemd_core,systemd_package_version=systemd_package,systemd_executor_sha256=systemd_executor,device_config_sha256=device_config,wifi_mode=wifi_mode,display_kiosk=int(display_kiosk),display_assets=json.loads(pathlib.Path(display_assets).read_text()),**({'display_proof':1} if display_proof=='1' else {}),time_sync=dict(server=time_server,ca_sha256=time_ca_sha256,files_sha256=time_files_sha256) if time_server else None),indent=2)+'\n')
 PY
     python3 -I "$PROFILE/scripts/package-locks.py" record "$OUT/build-inputs.json" "$B/packages" "$PROFILE/Containerfile" "$ROCM_VERSION" "$THEROCK_VERSION" "$MICROCODE_VERSION" "$SYSTEMD_PACKAGE_VERSION" || die 'Package locks do not match the host'
     printf 'out/\nmodels-stage/\n*.log\n' >"$WORK/.containerignore"
@@ -348,8 +354,15 @@ models)
     rm -rf "$WORK/models-stage"
     mkdir -p "$WORK/models-stage/text"
     chmod 0755 "$WORK/models-stage" "$WORK/models-stage/text"
+    draft=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["draft_model"]["source"])' "$OUT/build-inputs.json")
+    draft_path=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["draft_model"]["image_path"])' "$OUT/build-inputs.json")
+    [[ $draft_path == /usr/share/darkbloom/models/text/*.gguf ]] || die 'Invalid draft model path'
+    python3 -I "$PROFILE/scripts/check-draft-model.py" "$PROFILE/draft-model.json" "$expected" "$draft" >/dev/null || die 'Source draft model changed after prepare'
+    cmp -s <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["draft_model"]; d.pop("source"); print(json.dumps(d,sort_keys=True))' "$OUT/build-inputs.json") \
+        <(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])),sort_keys=True))' "$PROFILE/draft-model.json") || die 'draft-model.json changed after prepare'
     cp --reflink=auto "$model" "$WORK/models-stage/text/model.gguf"
-    chmod 0644 "$WORK/models-stage/text/model.gguf"
+    cp --reflink=auto "$draft" "$WORK/models-stage/text/${draft_path##*/}"
+    chmod 0644 "$WORK/models-stage/text/model.gguf" "$WORK/models-stage/text/${draft_path##*/}"
     ensure_builder
     rm -f "$OUT/models.erofs"
     builder mkfs.erofs --quiet --all-root out/models.erofs models-stage
